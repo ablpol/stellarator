@@ -7,6 +7,8 @@ on:
   push:
     branches: [main]
   workflow_call:
+  # By hand, on any branch, from the Actions tab.
+  workflow_dispatch:
 
 permissions: {}
 
