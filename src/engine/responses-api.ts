@@ -166,28 +166,19 @@ function failureOf(error: unknown): { message: string; code?: number } {
   return typeof record.code === 'number' ? { message, code: record.code } : { message }
 }
 
-/**
- * `data:` frames of an event stream, parsed; `:` comments skipped; the stream ends at `[DONE]`. When `signal`
- * aborts, the read is cancelled and its reason thrown.
- */
-export async function* sseFrames(
-  body: ReadableStream<Uint8Array>,
-  signal?: AbortSignal,
-): AsyncGenerator<ResponseEvent> {
-  for await (const data of readSseData(body, signal)) yield JSON.parse(data) as ResponseEvent
+/** `data:` frames of an event stream, parsed; `:` comments skipped; the stream ends at `[DONE]`. */
+export async function* sseFrames(body: ReadableStream<Uint8Array>): AsyncGenerator<ResponseEvent> {
+  for await (const data of readSseData(body)) yield JSON.parse(data) as ResponseEvent
 }
 
 /**
  * The terminal response of an answer: its events go to `onEvent`, each one restarting `idle`, or
- * it is JSON with `output`. `signal` ends the read here, not only in the send: a send's stream hears
- * `request.signal`, which stops following `signal` once the Request is collected, and the read
- * would then never end.
+ * it is JSON with `output`.
  */
 async function readAnswer(
   response: Response,
   options: PostOptions,
   idle: NodeJS.Timeout,
-  signal: AbortSignal,
 ): Promise<WireResponse> {
   const type = response.headers.get('content-type') ?? ''
   if (type.includes('application/json')) {
@@ -201,7 +192,7 @@ async function readAnswer(
     await response.body?.cancel().catch(() => {})
     throw new ResponsesError('Unexpected response type from the model API')
   }
-  for await (const event of sseFrames(response.body, signal)) {
+  for await (const event of sseFrames(response.body)) {
     idle.refresh()
     await options.onEvent(event)
     // The answer is whole here; a connection that drops before [DONE] must not lose it.
@@ -266,7 +257,7 @@ export async function postResponse(options: PostOptions): Promise<WireResponse> 
         if (Date.now() - started > RETRY.totalMs) throw error
       }
       if (response && response.status < 500) {
-        if (response.ok) return await readAnswer(response, options, idle, signal)
+        if (response.ok) return await readAnswer(response, options, idle)
         const text = await response.text()
         throw new ResponsesError(`The model API answered ${response.status}`, response.status, text)
       }
