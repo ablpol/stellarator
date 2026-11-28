@@ -3,8 +3,6 @@ import {
   existsSync,
   mkdirSync,
   mkdtempSync,
-  readdirSync,
-  readFileSync,
   realpathSync,
   rmSync,
   writeFileSync,
@@ -17,6 +15,7 @@ import type { FunctionTool } from '../../src/engine/tool.js'
 import { type AskRequest, headlessAsker } from '../../src/safety/ask.js'
 import { type Guard, openContainment } from '../../src/safety/containment.js'
 import { shellTools } from '../../src/tools/shell.js'
+import { running } from '../platform.js'
 
 // The shell with the real containment: bubblewrap (or Seatbelt) and the proxy. Its folders live outside the
 // temporary directory, which commands may write.
@@ -97,18 +96,6 @@ const groupExists = (pgid: number) => {
   }
 }
 
-/** Processes on this machine whose command line is exactly `argv`. */
-const running = (...argv: string[]) =>
-  readdirSync('/proc').filter((n) => {
-    try {
-      return (
-        /^\d+$/.test(n) && readFileSync(`/proc/${n}/cmdline`, 'utf8') === `${argv.join('\0')}\0`
-      )
-    } catch {
-      return false
-    }
-  })
-
 const until = async (check: () => boolean, ms: number) => {
   for (const end = Date.now() + ms; !check() && Date.now() < end; ) {
     await new Promise((r) => setTimeout(r, 50))
@@ -159,9 +146,12 @@ describe('the sandboxed shell', () => {
     it('runs a command sandboxed', async () => {
       make()
       expect(await call('bash', { command: 'echo hi' })).toBe('exit code: 0\nhi\n')
-      // It sees only its own processes and cannot write the home folder.
-      const procs = await call('bash', { command: "ls /proc | grep -c '^[0-9]'" })
-      expect(Number(procs.split('\n')[1])).toBeLessThan(6)
+      // It sees only its own processes (Linux: a PID namespace, which macOS has not) and cannot write the home
+      // folder.
+      if (process.platform === 'linux') {
+        const procs = await call('bash', { command: "ls /proc | grep -c '^[0-9]'" })
+        expect(Number(procs.split('\n')[1])).toBeLessThan(6)
+      }
       expect(await call('bash', { command: `touch ${home}/x` })).toMatch(/^exit code: 1\n/)
       expect(existsSync(join(home, 'x'))).toBe(false)
     })
@@ -205,9 +195,15 @@ describe('the sandboxed shell', () => {
         command: `cat ${join(stateDir, 'job-1.log')}; ls ${stateDir}; cd sub`,
       })
       expect(out).not.toContain('log-canary-41')
-      expect(out).toMatch(/job-1\.log: No such file or directory/)
-      // Of the session's folder, only this command's own file is there.
-      expect(out).toMatch(/\njob-2\.cwd\n$/)
+      if (process.platform === 'darwin') {
+        // Seatbelt refuses the read, and the listing of the session's folder.
+        expect(out).toMatch(/job-1\.log: Operation not permitted/)
+        expect(out).toContain(`\nls: ${stateDir}: Operation not permitted\n`)
+      } else {
+        expect(out).toMatch(/job-1\.log: No such file or directory/)
+        // Of the session's folder, only this command's own file is there.
+        expect(out).toMatch(/\njob-2\.cwd\n$/)
+      }
       expect(out).not.toMatch(/job-1\.(log|pid|cwd)\n/)
       expect(await call('bash', { command: 'pwd' })).toBe(`exit code: 0\n${join(project, 'sub')}\n`)
     })

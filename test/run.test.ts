@@ -21,6 +21,7 @@ import { compactAt, receipt, runTurn, type ToolEvent, type TurnResult, turnOf } 
 import { openContainment } from '../src/safety/containment.js'
 import { exportSession } from '../src/session/export.js'
 import { openSession } from '../src/session/session.js'
+import { WRITE_REFUSED } from './platform.js'
 
 // A rewrite of a log can be made to fail; every other write goes through as it is.
 const failing = vi.hoisted(() => ({ rewrite: false }))
@@ -178,7 +179,8 @@ test('in the sandbox a command sees <home>/auth empty, and neither the legacy to
     inOrder([
       [
         call('bash', {
-          command: `echo "auth holds $(ls -A "${home}/auth" | wc -l)"; cat "${home}"/credentials.json*; echo end`,
+          // BSD's wc pads its count. (On macOS the listing is refused, on Linux the folder is shown empty.)
+          command: `echo "auth holds $(ls -A "${home}/auth" | wc -l | tr -d ' ')"; cat "${home}"/credentials.json*; echo end`,
         }),
       ],
       [reply('Done.')],
@@ -763,9 +765,11 @@ test('a turn refuses a session whose folder is not <home>/sessions/<project>/<id
 })
 
 test('a turn with no containment given runs its commands in the sandbox', async (context) => {
-  const { send, bodies } = scripted(
-    inOrder([[call('bash', { command: 'readlink /proc/self/ns/pid' })], [reply('ok')]]),
-  )
+  // Linux: the command has a PID namespace of its own. macOS has none: there the profile refuses a write to
+  // Stellarator's folder, which any command outside the sandbox could make.
+  const linux = process.platform === 'linux'
+  const command = linux ? 'readlink /proc/self/ns/pid' : `touch "${home}/written"`
+  const { send, bodies } = scripted(inOrder([[call('bash', { command })], [reply('ok')]]))
   await turn(send)
   const tools = JSON.stringify(bodies[0]?.tools)
   if (tools.includes('The sandbox cannot run here')) {
@@ -775,8 +779,13 @@ test('a turn with no containment given runs its commands in the sandbox', async 
     context.skip()
   }
   expect(tools).toContain('Commands run in a sandbox.')
-  const own = execFileSync('readlink', ['/proc/self/ns/pid'], { encoding: 'utf8' }).trim()
   const output = JSON.stringify(bodies[1]?.input)
+  if (!linux) {
+    expect(output).toContain(WRITE_REFUSED)
+    expect(existsSync(join(home, 'written'))).toBe(false)
+    return
+  }
+  const own = execFileSync('readlink', ['/proc/self/ns/pid'], { encoding: 'utf8' }).trim()
   expect(output).toMatch(/pid:\[\d+\]/)
   expect(output).not.toContain(own)
 })
@@ -912,7 +921,7 @@ test('plan mode: edit and write are not offered, a note says so, and a command c
   expect(result.text).toBe('The plan.')
   expect(toolNames(bodies[0])).toEqual(['bash', 'bash_output', 'read'])
   expect(JSON.stringify(bodies[0]?.input)).toContain('Plan mode')
-  expect(JSON.stringify(bodies[1]?.input)).toContain('Read-only file system')
+  expect(JSON.stringify(bodies[1]?.input)).toContain(WRITE_REFUSED)
   expect(existsSync(join(work, 'x'))).toBe(false)
   // The next turn, out of plan mode, has every tool again.
   const next = scripted(inOrder([[reply('ok')]]))

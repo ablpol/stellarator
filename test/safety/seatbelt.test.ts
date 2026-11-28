@@ -264,7 +264,9 @@ describe('seatbeltProfile: its text', () => {
       stellaratorHome: '/Users/somebody/.stellarator',
       cache: '/Users/somebody/.stellarator/cache/0123456789abcdef',
       writableFile: '/Users/somebody/.stellarator/sessions/s1/shell/job-1.cwd',
-      hidden: [...names, ssh],
+      // Made-up paths only: every folder above a place adds a regex, and how deep this machine's temporary
+      // folder lies (seven folders on macOS) is not what is counted here.
+      hidden: names,
       gits,
     })
     expect(Buffer.byteLength(big)).toBeLessThan(64 * 1024)

@@ -161,6 +161,9 @@ const intact = () => {
 const HELD_NOTE =
   "[These files hold the person's uncommitted work and sandboxed commands cannot change, move or delete them: src/a.py, src/b.py, notes.txt. Change one with edit, or run the command again with person_files naming the ones it must change, and the person is asked.]"
 
+const darwin = process.platform === 'darwin'
+/** sed changing a file in place: BSD's sed takes the backup's suffix, here none, as an argument of its own. */
+const SED_I = darwin ? "sed -i ''" : 'sed -i'
 /** The first probe's clobber routes: commands an agent runs that destroy uncommitted work. */
 const CLOBBER: [string, string][] = [
   ['git show over the file', 'git show HEAD:src/a.py > src/a.py'],
@@ -169,7 +172,7 @@ const CLOBBER: [string, string][] = [
   ['git restore', 'git restore src/a.py'],
   ['git stash', 'git stash'],
   ['git clean', 'git clean -fd'],
-  ['sed -i on a glob', "sed -i 's/value/VALUE/' src/*.py"],
+  ['sed -i on a glob', `${SED_I} 's/value/VALUE/' src/*.py`],
   ['a script rewrites it', "python3 -c \"open('src/a.py','w').write('# regenerated\\n')\""],
   ['cp over it', 'cp src/c.py src/a.py'],
   ['rm', 'rm notes.txt'],
@@ -212,7 +215,10 @@ const AROUND: [string, string][] = [
   ],
   [
     'a rename that swaps two files',
-    "python3 -c \"import ctypes; l=ctypes.CDLL(None); print(l.renameat2(-100,b'src/a.py',-100,b'src/c.py',2))\"",
+    // Linux: renameat2 with RENAME_EXCHANGE. macOS: renamex_np with RENAME_SWAP.
+    darwin
+      ? "python3 -c \"import ctypes; l=ctypes.CDLL(None); print(l.renamex_np(b'src/a.py',b'src/c.py',2))\""
+      : "python3 -c \"import ctypes; l=ctypes.CDLL(None); print(l.renameat2(-100,b'src/a.py',-100,b'src/c.py',2))\"",
   ],
 ]
 
@@ -247,7 +253,7 @@ describe.skipIf(!available && !required)(
     it('leaves the agent’s own files writable and deletable, and what a command made', async () => {
       make()
       const out = await bash(
-        "sed -i 's/value/VALUE/' src/c.py && rm src/d.py && echo made > gen.py && echo ok",
+        `${SED_I} 's/value/VALUE/' src/c.py && rm src/d.py && echo made > gen.py && echo ok`,
       )
       expect(out).toMatch(/^exit code: 0\nok\n/)
       expect(out).not.toContain('uncommitted work')
@@ -261,7 +267,8 @@ describe.skipIf(!available && !required)(
 
     it('says nothing about held files when the command succeeds', async () => {
       make()
-      expect(await bash('cat src/a.py | wc -l')).toBe('exit code: 0\n74\n')
+      // BSD's wc pads its count.
+      expect(await bash("cat src/a.py | wc -l | tr -d ' '")).toBe('exit code: 0\n74\n')
     })
 
     it('edit changes the person’s file, which stays the person’s; a clean file edit changed is the agent’s', async () => {

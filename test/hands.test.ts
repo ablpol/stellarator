@@ -17,6 +17,7 @@ import { runTurn } from '../src/run.js'
 import { type Asker, type AskRequest, headlessAsker } from '../src/safety/ask.js'
 import { openContainment } from '../src/safety/containment.js'
 import { openSession } from '../src/session/session.js'
+import { WRITE_REFUSED } from './platform.js'
 
 /**
  * The hands-off guard end to end: a whole turn (the real session, sandbox and tools) with a scripted model that
@@ -174,7 +175,7 @@ describe.skipIf(!available && !required)(
       expect(outputs[0]).toContain(
         "[These files hold the person's uncommitted work and sandboxed commands cannot change, move or delete them: src/a.py. Change one with edit, or run the command again with person_files naming the ones it must change, and the person is asked.]",
       )
-      expect(outputs[3]).toContain('Read-only file system')
+      expect(outputs[3]).toContain(WRITE_REFUSED)
       expect(outputs[4]).toEqual({
         error:
           'The person did not allow this command to change those files. Leave them as they are, change one with edit, or ask the person.',

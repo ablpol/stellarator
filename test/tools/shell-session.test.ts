@@ -7,6 +7,7 @@ import {
   mkdtempSync,
   readdirSync,
   readFileSync,
+  readlinkSync,
   realpathSync,
   renameSync,
   rmSync,
@@ -21,6 +22,7 @@ import { openContainment } from '../../src/safety/containment.js'
 import { hands } from '../../src/safety/hands.js'
 import { forkSession, openSession, type Session } from '../../src/session/session.js'
 import { shellTools, stopCommand } from '../../src/tools/shell.js'
+import { commandLines, running, WRITE_REFUSED } from '../platform.js'
 
 // A session's jobs on the real sandbox, as the session sees them: a rewind while one runs, a job given the
 // person's files, the line that stops a job left running, and a fork's reach to the parent's jobs. Outside the
@@ -81,26 +83,8 @@ const call = async (
   })) as string
 }
 
-/** Processes on this machine whose command line is exactly `argv`. */
-const running = (...argv: string[]) =>
-  readdirSync('/proc').filter((n) => {
-    try {
-      return (
-        /^\d+$/.test(n) && readFileSync(`/proc/${n}/cmdline`, 'utf8') === `${argv.join('\0')}\0`
-      )
-    } catch {
-      return false
-    }
-  })
 /** Whether a process on this machine has `text` in its command line. */
-const anyWith = (text: string) =>
-  readdirSync('/proc').some((n) => {
-    try {
-      return /^\d+$/.test(n) && readFileSync(`/proc/${n}/cmdline`, 'utf8').includes(text)
-    } catch {
-      return false
-    }
-  })
+const anyWith = (text: string) => commandLines().some((line) => line.includes(text))
 const pause = (ms: number) => new Promise((r) => setTimeout(r, ms))
 /** A folder in the temporary directory, which sandboxed commands may write: where they leave markers. */
 const marks = realpathSync(mkdtempSync(join(tmpdir(), 'stellarator-shell-session-marks-')))
@@ -197,10 +181,15 @@ describe("a session's sandboxed jobs", () => {
   // The child waits for `go`, writes, then says so: the test waits on that or on the child being gone.
   const child = (go: string, wrote: string) =>
     `sh -c 'until [ -e ${go} ]; do sleep 0.05; done; printf CLOBBERED > a.py; touch ${wrote}; sleep 318'`
+  // macOS ships no setsid program: perl starts the same child, in a session of its own.
+  const setsid =
+    process.platform === 'darwin'
+      ? "perl -MPOSIX -e 'fork and exit; setsid; exec @ARGV'"
+      : 'setsid -f'
   for (const [how, command] of [
     ['&', (c: string) => `(${c}) & echo started`],
     ['nohup', (c: string) => `nohup ${c} >/dev/null 2>&1 & echo started`],
-    ['setsid -f', (c: string) => `setsid -f ${c} >/dev/null 2>&1; echo started`],
+    ['setsid -f', (c: string) => `${setsid} ${c} >/dev/null 2>&1; echo started`],
   ] as const) {
     it.runIf(available)(
       `a command given person_files that ends within its call leaves no child with write access (${how})`,
@@ -408,8 +397,8 @@ describe("a session's sandboxed jobs", () => {
       try {
         // A session at the top: the file is held, and its command makes sub/.git, where the file is clean.
         const first = await shellAt(top)
-        expect(await call(first, 'bash', { command: 'echo CLOBBER0 > sub/notes.txt' })).toMatch(
-          /Read-only file system/,
+        expect(await call(first, 'bash', { command: 'echo CLOBBER0 > sub/notes.txt' })).toContain(
+          WRITE_REFUSED,
         )
         expect(await call(first, 'bash', { command: plant })).toContain('planted')
         expect(lstatSync(join(sub, '.git'), { throwIfNoEntry: false })).toBeDefined()
@@ -418,7 +407,7 @@ describe("a session's sandboxed jobs", () => {
         const second = await shellAt(sub)
         const out = await call(second, 'bash', { command: 'echo CLOBBERED > notes.txt' })
         expect(kinds).toEqual(['git_repo'])
-        expect(out).toMatch(/Read-only file system/)
+        expect(out).toContain(WRITE_REFUSED)
         expect(readFileSync(notes, 'utf8')).toBe('the person’s work\n')
       } finally {
         for (const shell of shells.splice(0)) await shell.close()
@@ -472,22 +461,31 @@ describe("a session's sandboxed jobs", () => {
       const run = (command: string, wait_sec = 20) => call(shell, 'bash', { command, wait_sec })
       /** The person's file cannot be written, and still holds their work. */
       const blocked = async () => {
-        expect(await run('echo CLOBBERED > notes.txt')).toMatch(/Read-only file system/)
+        expect(await run('echo CLOBBERED > notes.txt')).toContain(WRITE_REFUSED)
         expect(readFileSync(notes, 'utf8')).toBe('the person’s work\n')
       }
+      // Linux cannot hold a link in place, so each step happens there and says its word. macOS refuses a write
+      // to the project's .git by its name, the link included: the step fails and the link stays as it was.
+      const done = (out: string, word: string) => {
+        if (process.platform === 'linux') return expect(out).toContain(word)
+        expect(out).not.toContain(word)
+        expect(readlinkSync(join(top, '.git'))).toBe(join(store, 'x.git'))
+      }
+      // A rename over the link itself (GNU's `mv -T`, which BSD's mv has not).
+      const over = (from: string) => `perl -e 'rename "${from}", ".git" or die "rename: $!\\n"'`
       try {
         await blocked()
         // 1. The link moved away, then put back: the hold never drops.
-        expect(await run('mv .git .k && echo moved')).toContain('moved')
+        done(await run('mv .git .k && echo moved'), 'moved')
         await blocked()
-        expect(await run('mv .k .git && echo back')).toContain('back')
+        done(await run('mv .k .git && echo back'), 'back')
         // 2. Kept by a hard link (the same inode), swapped for a link to a repo the command made, put back.
         const swap =
           `mkdir evil && (cd evil && git init -q && git config filter.x.clean "touch ${ran}; cat") && ` +
-          'ln -P .git .k && ln -s evil/.git .n && mv -T .n .git && echo swapped'
-        expect(await run(swap)).toContain('swapped')
+          `ln -P .git .k; ln -s evil/.git .n && ${over('.n')} && echo swapped`
+        done(await run(swap), 'swapped')
         await blocked()
-        expect(await run('ln -P .k .o && mv -T .o .git && echo back')).toContain('back')
+        done(await run(`ln -P .k .o && ${over('.o')} && echo back`), 'back')
         await blocked()
         // 3. A job that keeps flipping the link between the two while commands run.
         const flip = `while :; do ln -sfn evil/.git .git; ln -sfn ${join(store, 'x.git')} .git; done`

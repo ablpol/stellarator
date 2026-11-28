@@ -809,8 +809,11 @@ describe('read', () => {
     await expect(guard.read(join(project, 'k'), live())).rejects.toThrow(
       `${join(project, 'k')} is where credentials are kept; commands and read cannot see it. Ask the person to do this themselves.`,
     )
+    // Where there is no /proc (macOS), there is nothing to read.
     await expect(guard.read('/proc/self/environ', live())).rejects.toThrow(
-      'read does not open /proc. Use bash.',
+      process.platform === 'linux'
+        ? 'read does not open /proc. Use bash.'
+        : 'There is no file at /proc/self/environ.',
     )
     await expect(guard.read(join(project, 'none'), live())).rejects.toThrow(/There is no file/)
   })
@@ -1035,7 +1038,8 @@ describe('read: the sessions folder, credentials by identity, letter case', () =
   })
 
   it('on macOS, whose disks ignore letter case, refuses .SSH as .ssh and asks for .ENV and .envrc', async () => {
-    mkdirSync(join(home, '.SSH'))
+    // On a disk that ignores letter case .SSH is the .ssh already there.
+    mkdirSync(join(home, '.SSH'), { recursive: true })
     writeFileSync(join(home, '.SSH', 'id_ed25519'), 'CANARY')
     for (const name of ['.ENV', '.envrc', '.dev.vars']) writeFileSync(join(project, name), 'A=1')
     const platform = Object.getOwnPropertyDescriptor(process, 'platform') as PropertyDescriptor

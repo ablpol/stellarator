@@ -7,6 +7,7 @@ import {
   mkdtempSync,
   readdirSync,
   readFileSync,
+  readlinkSync,
   realpathSync,
   renameSync,
   rmSync,
@@ -316,8 +317,11 @@ describe('the repo first seen', () => {
     expect((await guardOf((await shellOf()).shell).person()).files).toEqual(mine)
     renameSync(join(project, '.k'), link)
     // Kept by a hard link of it, swapped for a link to a repo a command made, then put back: the repo read is
-    // the trusted one throughout, and the command's own never.
-    linkSync(link, join(project, '.k'))
+    // the trusted one throughout, and the command's own never. (macOS's link(2) follows a link, and a folder
+    // takes no hard link: there the link is made again.)
+    const again = (from: string, to: string) =>
+      process.platform === 'darwin' ? symlinkSync(readlinkSync(from), to) : linkSync(from, to)
+    again(link, join(project, '.k'))
     const evil = join(project, 'evil')
     mkdirSync(evil)
     plant(evil)
@@ -326,7 +330,7 @@ describe('the repo first seen', () => {
     const during = await guardOf(shell).person()
     expect(during.files).toEqual(expect.arrayContaining(mine))
     expect(during.untrusted).toBeUndefined()
-    linkSync(join(project, '.k'), join(project, '.o'))
+    again(join(project, '.k'), join(project, '.o'))
     renameSync(join(project, '.o'), link)
     expect((await guardOf(shell).person()).files).toEqual(expect.arrayContaining(mine))
     expect(existsSync(marker)).toBe(false)
