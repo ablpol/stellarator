@@ -19,7 +19,7 @@ import {
 import { createServer, type Server } from 'node:net'
 import { homedir, tmpdir } from 'node:os'
 import { dirname, join } from 'node:path'
-import { afterAll, afterEach, describe, expect, it } from 'vitest'
+import { afterAll, afterEach, describe, expect, it, vi } from 'vitest'
 import {
   hiddenNames,
   hiddenPaths,
@@ -49,6 +49,10 @@ describe('the seccomp program', () => {
 describe('hiddenPaths', () => {
   it('lists what exists, by its name and its real path, and the run and auth folders', () => {
     const root = realpathSync(mkdtempSync(join(tmpdir(), 'stellarator-hidden-')))
+    // The list also reads the machine's own $XDG_CONFIG_HOME and $XDG_RUNTIME_DIR (a CI runner
+    // sets both): this home has neither.
+    vi.stubEnv('XDG_CONFIG_HOME', undefined)
+    vi.stubEnv('XDG_RUNTIME_DIR', undefined)
     try {
       const home = join(root, 'home')
       const stHome = join(home, '.stellarator')
@@ -70,6 +74,7 @@ describe('hiddenPaths', () => {
       // The Polytrope device token's file, when there is no keychain.
       expect(hiddenNames(home, stHome)).toContain(join(stHome, 'credentials.json'))
     } finally {
+      vi.unstubAllEnvs()
       rmSync(root, { recursive: true, force: true })
     }
   })
@@ -821,7 +826,11 @@ describe.skipIf((!box && !required) || process.platform !== 'linux')(
       const longHome = join(root, 'h'.repeat(90))
       const longRun = join(longHome, 'run')
       mkdirSync(longRun, { recursive: true, mode: 0o700 })
+      // With a $XDG_RUNTIME_DIR of its own the socket goes there (tested above): this is the
+      // temporary directory's case, on a machine that sets none.
+      vi.stubEnv('XDG_RUNTIME_DIR', undefined)
       const sock = proxySocketPath(longRun)
+      vi.unstubAllEnvs()
       expect(sock.startsWith(realTmp) || sock.startsWith(tmpdir())).toBe(true)
       const real = createServer((c) =>
         c.end('HTTP/1.1 200 OK\r\nContent-Length: 4\r\nConnection: close\r\n\r\nreal'),

@@ -10,7 +10,7 @@ import {
 import { createServer } from 'node:net'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
-import { afterAll, afterEach, describe, expect, it } from 'vitest'
+import { afterAll, afterEach, describe, expect, it, vi } from 'vitest'
 import {
   dropStaleProfiles,
   gitPlaces,
@@ -247,10 +247,13 @@ describe('seatbeltProfile: its text', () => {
     const saved = Object.getOwnPropertyDescriptor(process, 'platform') as PropertyDescriptor
     Object.defineProperty(process, 'platform', { value: 'darwin' })
     let names: string[]
+    // A machine's own $XDG_CONFIG_HOME (a CI runner sets one) adds its folders to the list.
+    vi.stubEnv('XDG_CONFIG_HOME', undefined)
     try {
       names = hiddenNames('/Users/somebody', '/Users/somebody/.stellarator')
     } finally {
       Object.defineProperty(process, 'platform', saved)
+      vi.unstubAllEnvs()
     }
     const gits = Array.from({ length: 200 }, (_, i) => `${project}/packages/package-${i}/.git`)
     const big = seatbeltProfile({

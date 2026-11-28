@@ -130,6 +130,14 @@ test('first frame: the header, the input and the status line, drawn without clea
   expect(t.raw()).not.toContain('\x1b[?1049h')
 })
 
+// Ink draws nothing but its last frame where CI is set, terminal or not. A person's shell can carry
+// CI (a devcontainer, a CI job opened to debug), and GitHub's runners do, where these tests run.
+test('with CI set the interface still draws: the view opens only on a terminal', async () => {
+  const t = start([], { cols: 200, env: { CI: 'true' } })
+  await started(t)
+  expect(statusRows(t)).toHaveLength(1)
+})
+
 const hasGit = spawnSync('git', ['--version']).status === 0
 
 test.skipIf(!hasGit)(

@@ -231,6 +231,9 @@ export async function runInterface(o: {
         {
           exitOnCtrlC: false,
           incrementalRendering: true,
+          // This view opens only when input and output are terminals (plain mode otherwise). Left
+          // to itself Ink draws nothing but a last frame where CI is set, terminal or not.
+          interactive: true,
           // A terminal that answers the kitty keyboard query reports shift+enter apart from enter.
           // Ink asks, turns on only the disambiguated keys, and puts the mode back on the way out
           // and around ctrl+g's editor.
