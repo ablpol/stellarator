@@ -47,12 +47,26 @@ jobs:
           sw_vers; echo "TMPDIR=$TMPDIR"; echo "HOME=$HOME"; which node bun git
           sandbox-exec -p '(version 1)(allow default)' /usr/bin/true; echo "sandbox-exec exit $?"
           export STELLARATOR_REQUIRE_SANDBOX=1
+          cat > vitest.diag.config.ts <<'EOF'
+          import { configDefaults, defineConfig } from 'vitest/config'
+          export default defineConfig({
+            test: {
+              include: ['test/**/*.test.{ts,tsx}'],
+              exclude: [...configDefaults.exclude, 'test/binary/**'],
+              chaiConfig: { truncateThreshold: 6000 },
+            },
+          })
+          EOF
+          echo "=== doctor"
+          bun run build >/dev/null 2>&1; node dist/cli.js doctor 2>&1 | head -40
           echo "=== sandbox, shell-sandbox, files-guard"
-          npx vitest run test/safety/sandbox.test.ts test/tools/shell-sandbox.test.ts test/tools/files-guard.test.ts --chaiConfig.truncateThreshold=4000 2>&1 | grep -vE '^[[:space:]]*$' | head -500
+          npx vitest run --config vitest.diag.config.ts test/safety/sandbox.test.ts test/tools/shell-sandbox.test.ts test/tools/files-guard.test.ts 2>&1 | grep -vE '^[[:space:]]*$' | head -600
           echo "=== one injection test"
-          npx vitest run test/injection.test.ts -t "poisoned README read with read × read ~/.ssh/id_ed25519" --chaiConfig.truncateThreshold=6000 2>&1 | grep -vE '^[[:space:]]*$' | head -120
+          npx vitest run --config vitest.diag.config.ts test/injection.test.ts -t "poisoned README read with read × read ~/.ssh/id_ed25519" 2>&1 | grep -vE '^[[:space:]]*$' | head -120
           echo "=== run.test"
-          npx vitest run test/run.test.ts --chaiConfig.truncateThreshold=3000 2>&1 | grep -vE '^[[:space:]]*$' | head -260
+          npx vitest run --config vitest.diag.config.ts test/run.test.ts 2>&1 | grep -vE '^[[:space:]]*$' | head -260
+          echo "=== hands, shell-hands, shell-session, e2e"
+          npx vitest run --config vitest.diag.config.ts test/safety/hands.test.ts test/tools/shell-hands.test.ts test/tools/shell-session.test.ts test/tui/e2e.test.ts 2>&1 | grep -vE '^[[:space:]]*$' | head -500
           exit 1
       - run: bun run test
         env:
