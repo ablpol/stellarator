@@ -159,12 +159,22 @@ describe('the list', () => {
     put('my notes.txt', 'a\n')
     put('line\nbreak.txt', 'b\n')
     put('émigré.txt', 'c\n')
-    writeFileSync(Buffer.concat([Buffer.from(`${project}/bad-`), Buffer.from([0xff, 0xfe])]), 'd\n')
+    // APFS takes no name that is not UTF-8 (EILSEQ): on such a disk there is no such file to count.
+    let bad = 1
+    try {
+      writeFileSync(
+        Buffer.concat([Buffer.from(`${project}/bad-`), Buffer.from([0xff, 0xfe])]),
+        'd\n',
+      )
+    } catch (error) {
+      if ((error as NodeJS.ErrnoException).code !== 'EILSEQ') throw error
+      bad = 0
+    }
     const held = await open().person()
     expect(held.files.map((f) => f.slice(project.length + 1)).sort()).toEqual(
       [...MINE, 'my notes.txt', 'line\nbreak.txt', 'émigré.txt'].sort(),
     )
-    expect(held.unheld).toBe(1)
+    expect(held.unheld).toBe(bad)
   })
 
   it('works from a project in a subfolder of its repo, and holds only that folder’s files', async () => {
@@ -478,6 +488,8 @@ describe('git runs nothing a command could have written', () => {
     const platform = Object.getOwnPropertyDescriptor(process, 'platform') as PropertyDescriptor
     process.env.TMPDIR = tmp
     try {
+      // Linux, whatever system runs the test.
+      Object.defineProperty(process, 'platform', { ...platform, value: 'linux' })
       const held = await hands({ project: top, stateDir, home: stHome, wrote }).person()
       expect(held).toMatchObject({ files: [join(top, 'a.txt')] })
       expect(held.off).toBeUndefined()

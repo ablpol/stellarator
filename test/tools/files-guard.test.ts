@@ -393,10 +393,13 @@ describe('opening a checked file', () => {
     const NOFOLLOW_ANY = 0x20000000
     const darwin = openFlags(constants.O_RDONLY, 'darwin')
     expect(darwin & NOFOLLOW_ANY).toBe(NOFOLLOW_ANY)
+    // Alone: macOS refuses the open (EINVAL) when O_NOFOLLOW is set beside it.
+    expect(darwin & constants.O_NOFOLLOW).toBe(0)
     const linux = openFlags(constants.O_WRONLY | constants.O_CREAT, 'linux')
     expect(linux & NOFOLLOW_ANY).toBe(0)
+    expect(linux & constants.O_NOFOLLOW).toBe(constants.O_NOFOLLOW)
     for (const flags of [darwin, linux]) {
-      for (const flag of [constants.O_NOFOLLOW, constants.O_NONBLOCK, constants.O_NOCTTY]) {
+      for (const flag of [constants.O_NONBLOCK, constants.O_NOCTTY]) {
         expect(flags & flag).toBe(flag)
       }
     }

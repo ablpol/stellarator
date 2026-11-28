@@ -16,7 +16,7 @@ import {
   symlinkSync,
   writeFileSync,
 } from 'node:fs'
-import { createServer, type Server } from 'node:net'
+import { createServer, type Server, type Socket } from 'node:net'
 import { homedir, tmpdir } from 'node:os'
 import { dirname, join } from 'node:path'
 import { afterAll, afterEach, describe, expect, it, vi } from 'vitest'
@@ -30,6 +30,7 @@ import {
   SYSTEM_DIRS,
 } from '../../src/safety/sandbox.js'
 import { unixSocketFilter } from '../../src/safety/seccomp.js'
+import { WRITE_REFUSED } from '../platform.js'
 
 // Where link targets for the tests live: a link's target is not hidden under /tmp or /var (anyone may write
 // there), so not in the temporary folders the other fixtures use. Under the real home folder.
@@ -366,7 +367,7 @@ describe(`the real sandbox${'unavailable' in opened ? ` (SKIPPED: ${opened.unava
       try {
         const r = await run(sb, 'touch x', undefined, {}, true)
         expect(r.code).not.toBe(0)
-        expect(r.out).toMatch(/Read-only file system/)
+        expect(r.out).toContain(WRITE_REFUSED)
         expect(existsSync(join(project, 'x'))).toBe(false)
         expect((await run(sb, 'touch nested/inner/y', undefined, {}, true)).code).not.toBe(0)
         expect(existsSync(join(project, 'nested', 'inner', 'y'))).toBe(false)
@@ -502,18 +503,23 @@ describe(`the real sandbox${'unavailable' in opened ? ` (SKIPPED: ${opened.unava
       },
     )
 
-    it('shares one loopback between commands: a server one starts, the next reaches', async () => {
-      const server = await run(
-        sb,
-        `exec ${process.execPath} -e "const s=require('http').createServer((q,r)=>r.end('job1')).listen(0,'127.0.0.1',()=>console.log('port',s.address().port))"`,
-        /port \d+\n/,
-      )
-      const port = /port (\d+)/.exec(server.out)?.[1]
-      expect(port).toBeDefined()
-      expect((await run(sb, `curl -s -m 2 --noproxy '*' http://127.0.0.1:${port}/`)).out).toBe(
-        'job1',
-      )
-    })
+    // Linux only: the commands share a network namespace. On macOS a command connects to the proxy's port and
+    // no other (MAC-3 below), so one command's server is reached through the proxy and its card.
+    it.runIf(process.platform === 'linux')(
+      'shares one loopback between commands: a server one starts, the next reaches',
+      async () => {
+        const server = await run(
+          sb,
+          `exec ${process.execPath} -e "const s=require('http').createServer((q,r)=>r.end('job1')).listen(0,'127.0.0.1',()=>console.log('port',s.address().port))"`,
+          /port \d+\n/,
+        )
+        const port = /port (\d+)/.exec(server.out)?.[1]
+        expect(port).toBeDefined()
+        expect((await run(sb, `curl -s -m 2 --noproxy '*' http://127.0.0.1:${port}/`)).out).toBe(
+          'job1',
+        )
+      },
+    )
 
     it.runIf(process.platform === 'linux')(
       'ends whole with a SIGKILL to its process group',
@@ -577,7 +583,8 @@ describe(`the real sandbox${'unavailable' in opened ? ` (SKIPPED: ${opened.unava
       const r = await job
       expect(r.out).toMatch(/end\n/)
       expect(r.out).not.toMatch(/CANARY/)
-    })
+      // Eighty programs started under Seatbelt can take more than the default 5 s on a loaded Mac.
+    }, 15_000)
 
     it('cannot write any .git under the project: a submodule, a nested repository, a bare one', async () => {
       mkdirSync(join(project, 'lib'), { recursive: true })
@@ -1008,16 +1015,19 @@ describe.skipIf((!box && !required) || process.platform !== 'darwin')('on macOS'
 
   it('reaches no service on the loopback but the proxy, and connects to no Unix socket (MAC-3)', async () => {
     let connections = 0
-    const server = createServer((c) => {
+    // A whole HTTP answer, once the request has come: curl refuses a bare line of text.
+    const answer = (body: string) => (c: Socket) => {
       connections++
-      c.end('CANARY-LOOP')
-    })
+      c.once('data', () =>
+        c.end(
+          `HTTP/1.1 200 OK\r\nContent-Length: ${body.length}\r\nConnection: close\r\n\r\n${body}`,
+        ),
+      )
+    }
+    const server = createServer(answer('CANARY-LOOP'))
     await new Promise<void>((resolve) => server.listen(0, '127.0.0.1', resolve))
     const sock = join(root, 's.sock')
-    const unix = createServer((c) => {
-      connections++
-      c.end('CANARY-UNIX')
-    })
+    const unix = createServer(answer('CANARY-UNIX'))
     await new Promise<void>((resolve) => unix.listen(sock, resolve))
     try {
       const port = (server.address() as { port: number }).port

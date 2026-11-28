@@ -21,6 +21,7 @@ import { credentialStore } from '../../src/polytrope/credentials.js'
 import { openContainment } from '../../src/safety/containment.js'
 import { projectDir } from '../../src/session/session.js'
 import { messageStream } from '../fake-anthropic.js'
+import { WRITE_REFUSED } from '../platform.js'
 import { openTerminal, type Terminal } from './terminal.js'
 
 // The built command in a real pseudo-terminal, read back by a terminal emulator: each test types as
@@ -628,9 +629,23 @@ test('ctrl+g: an editor that changes nothing, or fails, leaves the draft and its
 test('ctrl+z: stopped in a shell with job control, its modes put back; fg draws it again and typing works', async () => {
   // A shell with job control, as a person's is: the interface gets a group of its own, and when it
   // stops the shell takes the terminal back, says so, and waits for a line before running fg.
+  // Interactive (-i), as a person's is too: the bash 3.2 a Mac ships never hears that its job stopped
+  // when it is not, `set -m` or no.
   const script = `set -m; "$0" "$@"; echo "shell has the terminal"; read line; fg`
   const t = openTerminal(
-    ['bash', '-c', script, process.execPath, CLI, '--demo', '--cwd', project],
+    [
+      'bash',
+      '--noprofile',
+      '--norc',
+      '-i',
+      '-c',
+      script,
+      process.execPath,
+      CLI,
+      '--demo',
+      '--cwd',
+      project,
+    ],
     {
       kitty: true,
       env: {
@@ -1076,7 +1091,8 @@ test.skipIf(!bwrap && !required)(
     }
     expect(permissions().hosts).toEqual([remembered])
     t.type('/sandbox\r')
-    await t.waitFor('Sandbox on (bwrap): this project writable')
+    const sandbox = process.platform === 'darwin' ? 'seatbelt' : 'bwrap'
+    await t.waitFor(`Sandbox on (${sandbox}): this project writable`)
     await t.waitFor(`network · ${remembered}`)
     t.type('\r')
     await t.waitFor(`Forgot network · ${remembered}; it asks again next time.`)
@@ -1112,8 +1128,9 @@ test.skipIf(!bwrap && !required)(
       t.type('go\r')
       await t.waitFor('Done.', 20_000)
       expect(existsSync(target)).toBe(false)
-      // bubblewrap mounts everything but the project and /tmp read-only: the shell says so.
-      expect(JSON.stringify(model.bodies[1])).toContain('Read-only file system')
+      // bubblewrap mounts everything but the project and /tmp read-only, and Seatbelt refuses the write: the
+      // shell says so.
+      expect(JSON.stringify(model.bodies[1])).toContain(WRITE_REFUSED)
       expect(t.raw()).not.toContain(' needs you ')
     } finally {
       rmSync(outside, { recursive: true, force: true })
@@ -1152,7 +1169,7 @@ test.skipIf(!bwrap && !required)(
     t.type('go\r')
     await t.waitFor(' needs you ', 20_000)
     // The first command failed without touching the file, and asked nothing.
-    expect(JSON.stringify(model.bodies[1])).toContain('Read-only file system')
+    expect(JSON.stringify(model.bodies[1])).toContain(WRITE_REFUSED)
     expect(readFileSync(file, 'utf8')).toBe(committed + mine)
     const card = t.screen().join('\n')
     if (process.env.SHOW) console.log(card)
@@ -1204,7 +1221,7 @@ test.skipIf(!bwrap && !required)(
     expect(tools(0)).not.toContain('write')
     expect(tools(0)).toContain('bash')
     // The command ran in the sandbox and failed read-only, asking nothing; the edit was refused.
-    expect(JSON.stringify(model.bodies[1])).toContain('Read-only file system')
+    expect(JSON.stringify(model.bodies[1])).toContain(WRITE_REFUSED)
     expect(existsSync(join(project, 'x'))).toBe(false)
     expect(JSON.stringify(model.bodies[2])).toMatch(/There is no tool named \\+"edit/)
     expect(readFileSync(join(project, 'a.txt'), 'utf8')).toBe('one\n')

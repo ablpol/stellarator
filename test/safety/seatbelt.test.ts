@@ -186,10 +186,12 @@ const project = '/private/tmp/w"e\\ird/proj'
 const stHome = `${home}/.stellarator`
 const cache = `${stHome}/cache/0123456789abcdef`
 const writableFile = `${stHome}/sessions/s1/shell/job-1.cwd`
+const output = `${stHome}/sessions/s1/shell/job-1.log`
 const base = {
   project,
   stellaratorHome: stHome,
   writableFile,
+  output,
   tmpdir: '/private/var/folders/xy/T',
   hidden: [ssh, netrc],
   gits: [`${project}/.git`, `${project}/lib/sub/.git`, `${project}/bare.git`],
@@ -228,6 +230,7 @@ describe('seatbeltProfile: its text', () => {
       'signal target=same-sandbox',
       'process-info* target=same-sandbox',
       'file-read*',
+      `file-read-metadata literal=${output}`,
       `file-write* subpath=${project} subpath=/private/tmp subpath=/private/var/folders/xy/T literal=/dev/null literal=/dev/tty subpath=/dev/fd`,
       `file-read* file-write* subpath=${cache}`,
       `file-write-data literal=${writableFile}`,
@@ -261,7 +264,9 @@ describe('seatbeltProfile: its text', () => {
       stellaratorHome: '/Users/somebody/.stellarator',
       cache: '/Users/somebody/.stellarator/cache/0123456789abcdef',
       writableFile: '/Users/somebody/.stellarator/sessions/s1/shell/job-1.cwd',
-      hidden: [...names, ssh],
+      // Made-up paths only: every folder above a place adds a regex, and how deep this machine's temporary
+      // folder lies (seven folders on macOS) is not what is counted here.
+      hidden: names,
       gits,
     })
     expect(Buffer.byteLength(big)).toBeLessThan(64 * 1024)
@@ -293,6 +298,20 @@ describe('seatbeltProfile: what a command may do (MAC-1, MAC-2, MAC-3, MAC-8, MA
   const write = (p: string) => allowed(profile, 'file-write-data', p)
   const create = (p: string) => allowed(profile, 'file-write-create', p)
   const unlink = (p: string) => allowed(profile, 'file-write-unlink', p)
+
+  it('lets a command ask what its output file is (fstat) and read none of it: cat and Node ask that of their stdout', () => {
+    const sessions = `${stHome}/sessions`
+    mkdirSync(sessions, { recursive: true })
+    const hidden = [...base.hidden, sessions]
+    const held = seatbeltProfile({ ...base, hidden })
+    expect(allowed(held, 'file-read-metadata', output)).toBe(true)
+    expect(allowed(held, 'file-read-data', output)).toBe(false)
+    expect(allowed(held, 'file-read-metadata', `${sessions}/s1/shell/job-0.log`)).toBe(false)
+    const { output: _, ...without } = base
+    expect(allowed(seatbeltProfile({ ...without, hidden }), 'file-read-metadata', output)).toBe(
+      false,
+    )
+  })
 
   it('writes the project, /tmp and the temporary directory, but no .git and nothing in the Stellarator folder', () => {
     expect(write(`${project}/src/a.ts`)).toBe(true)

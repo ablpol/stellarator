@@ -155,14 +155,15 @@ const O_NOFOLLOW_ANY = 0x20000000
 /**
  * The flags a checked file is opened with: no link followed at the end (on macOS, anywhere), and
  * never blocking or taking a terminal, should a pipe or a device be put there after the check.
+ * macOS takes O_NOFOLLOW_ANY alone: with O_NOFOLLOW beside it every open fails (EINVAL), and
+ * "anywhere" covers the end.
  */
 export function openFlags(flags: number, platform: NodeJS.Platform = process.platform): number {
   return (
     flags |
-    constants.O_NOFOLLOW |
     constants.O_NONBLOCK |
     constants.O_NOCTTY |
-    (platform === 'darwin' ? O_NOFOLLOW_ANY : 0)
+    (platform === 'darwin' ? O_NOFOLLOW_ANY : constants.O_NOFOLLOW)
   )
 }
 

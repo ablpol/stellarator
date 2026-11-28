@@ -85,8 +85,10 @@ folder you started it in, and your own `~/.stellarator/AGENTS.md`.
 
 Version 0.1, before its first release.
 
-- **macOS is unproven.** The Seatbelt sandbox is written and tested with the platform injected on
-  Linux, but nothing has run on a Mac yet. Where it cannot start, every command asks first.
+- **macOS is new.** The test suite passes on GitHub's Mac runners with the sandbox required, but
+  nobody has used it day to day on a Mac yet. A background process that leaves its process group is
+  not stopped with its command there ([SECURITY.md](SECURITY.md)). Where the sandbox cannot start,
+  every command asks first.
 - **No benchmark results yet.** None has been run, so this page claims no ranking.
 - Windows is not supported.
 

@@ -231,6 +231,13 @@ export async function postResponse(options: PostOptions): Promise<WireResponse> 
     options.timeoutMs,
   )
   const signal = AbortSignal.any([options.signal, silence.signal, AbortSignal.timeout(limitMs)])
+  // Node's Request follows `signal` only while the Request itself is alive (undici holds that link weakly), and
+  // a provider keeps `request.signal`, not the Request: once it is collected, an interrupt or a timeout would
+  // never reach the call. A listener on `signal`, which Node keeps while it can still abort, holds every Request
+  // until the answer is read. (Bun keeps the link.)
+  const held: Request[] = []
+  const hold = () => held
+  signal.addEventListener('abort', hold)
   try {
     const sleep = options.sleep ?? ((ms: number) => new Promise((done) => setTimeout(done, ms)))
     const random = options.random ?? Math.random
@@ -239,19 +246,19 @@ export async function postResponse(options: PostOptions): Promise<WireResponse> 
     for (let attempt = 0; ; attempt++) {
       let response: Response | undefined
       try {
-        response = await options.send(
-          new Request(`${options.baseUrl}/responses`, {
-            method: 'POST',
-            headers: {
-              authorization: `Bearer ${options.apiKey}`,
-              'content-type': 'application/json',
-              accept: 'text/event-stream',
-              ...ATTRIBUTION_HEADERS,
-            },
-            body,
-            signal,
-          }),
-        )
+        const request = new Request(`${options.baseUrl}/responses`, {
+          method: 'POST',
+          headers: {
+            authorization: `Bearer ${options.apiKey}`,
+            'content-type': 'application/json',
+            accept: 'text/event-stream',
+            ...ATTRIBUTION_HEADERS,
+          },
+          body,
+          signal,
+        })
+        held.push(request)
+        response = await options.send(request)
       } catch (error) {
         if (signal.aborted || !isConnectionError(error)) throw error
         if (Date.now() - started > RETRY.totalMs) throw error
@@ -273,6 +280,7 @@ export async function postResponse(options: PostOptions): Promise<WireResponse> 
     }
   } finally {
     clearTimeout(idle)
+    signal.removeEventListener('abort', hold)
   }
 }
 

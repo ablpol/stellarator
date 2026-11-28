@@ -453,6 +453,12 @@ export interface Sandbox {
   spec(o: {
     cwd: string
     writableFile: string
+    /**
+     * The file the command's output goes to, when it is one in a hidden place (a job's log). On macOS the
+     * command may then ask what its output is (`fstat`), nothing more: refused that, `cat` fails and Node aborts
+     * as it starts. Linux checks nothing on a file that is already open.
+     */
+    output?: string
     argv: string[]
     env: NodeJS.ProcessEnv
     /** Files (real paths in the project) this command may read but not change, move or delete (hands.ts). */
@@ -1146,6 +1152,8 @@ export function seatbeltProfile(o: {
   project: string
   stellaratorHome: string
   writableFile: string
+  /** The file the command's output goes to: its kind and size may be asked, its bytes not read. */
+  output?: string
   /** Left out when it must not be writable (see writableTmp). */
   tmpdir?: string
   hidden: string[]
@@ -1200,6 +1208,7 @@ export function seatbeltProfile(o: {
     // The credential places, every project's cache, and the terminals: a command could read the person's
     // keystrokes from another terminal's /dev/ttys*. So no pseudo-terminal either (`script`, `expect` fail).
     `(deny file-read* ${deny([...hidden, [dirname(o.cache), true]])} (regex "^/dev/ttys[0-9]+$"))`,
+    ...(o.output ? [`(allow file-read-metadata (literal ${str(o.output)}))`] : []),
     `(allow file-write* (subpath ${str(o.project)}) (subpath "/private/tmp")${o.tmpdir ? ` (subpath ${str(o.tmpdir)})` : ''}` +
       ' (literal "/dev/null") (literal "/dev/tty") (subpath "/dev/fd"))',
     // The hidden paths too: a project that is the home folder would otherwise let a command write ~/.ssh.
@@ -1277,6 +1286,8 @@ async function openSeatbelt(
         project,
         stellaratorHome: real(o.stellaratorHome),
         writableFile: real(c.writableFile),
+        // Made after this: its folder's real path, and its own name.
+        ...(c.output && { output: join(real(dirname(c.output)), basename(c.output)) }),
         tmpdir: writableTmp(project),
         hidden: hiddenFromCommands(o.stellaratorHome, project),
         gits: gitPlaces(project),

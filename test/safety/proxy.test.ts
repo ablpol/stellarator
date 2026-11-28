@@ -552,8 +552,9 @@ describe('addresses on this machine or its local network', () => {
     verdict = { public: true, local: true }
     const echo = await echoUpstream()
     const up = await httpUpstream()
-    // Nothing listens on 127.0.0.3 at those ports.
-    names.table.set('two.example', ['127.0.0.3', '127.0.0.1'])
+    // Nothing listens on ::1 at those ports. (Not 127.0.0.3: only Linux answers for the whole of 127/8; on
+    // macOS a connection there waits until it times out.)
+    names.table.set('two.example', ['::1', '127.0.0.1'])
     const { head } = await rawConnect(proxy, `two.example:${echo.port}`, auth(proxy))
     expect(head).toMatch(/^HTTP\/1.1 200/)
     const r = await get(proxy, `http://two.example:${up.port}/y`, {
@@ -561,8 +562,8 @@ describe('addresses on this machine or its local network', () => {
     })
     expect(r).toMatchObject({ status: 200, body: 'hello GET /y' })
     expect(asked.filter(([, , l]) => l.length).map(([, , l]) => l)).toEqual([
-      ['127.0.0.3', '127.0.0.1'],
-      ['127.0.0.3', '127.0.0.1'],
+      ['::1', '127.0.0.1'],
+      ['::1', '127.0.0.1'],
     ])
   })
 

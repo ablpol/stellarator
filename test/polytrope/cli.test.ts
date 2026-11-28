@@ -366,10 +366,12 @@ describe('a device token an earlier version kept in the keychain, as base64 of t
     JSON.stringify({ token: TOKEN, deviceId: 'dev-1', deviceName: 'ada-laptop' }),
   ).toString('base64')
   /**
-   * The command, started with a stand-in Linux keychain whose secret-tool answers the old value. The
-   * value is in the stand-in's source, so no variable of the command's environment holds it.
+   * The command, started with a stand-in keychain whose program (Linux's secret-tool, macOS's security)
+   * answers the old value. The value is in the stand-in's source, so no variable of the command's
+   * environment holds it.
    */
   const withKeychain = async (args: string[], stdin = '') => {
+    const darwin = process.platform === 'darwin'
     const lookup = `process.stdout.write(${JSON.stringify(`${OLD}\n`)})`
     const preload = join(work, 'keychain.mjs')
     await writeFile(
@@ -378,13 +380,13 @@ describe('a device token an earlier version kept in the keychain, as base64 of t
         "import cp from 'node:child_process'",
         "import fs from 'node:fs'",
         "import { syncBuiltinESMExports } from 'node:module'",
-        "const TOOL = '/usr/bin/secret-tool'",
+        `const TOOL = '/usr/bin/${darwin ? 'security' : 'secret-tool'}'`,
         `const LOOKUP = ${JSON.stringify(lookup)}`,
         'const exists = fs.existsSync',
         'fs.existsSync = (p) => p === TOOL || exists(p)',
         'const spawn = cp.spawn',
         'cp.spawn = (cmd, args, o) => cmd === TOOL',
-        "  ? spawn(process.execPath, ['-e', args[0] === 'lookup' ? LOOKUP : ''], o)",
+        `  ? spawn(process.execPath, ['-e', args[0] === '${darwin ? 'find-generic-password' : 'lookup'}' ? LOOKUP : ''], o)`,
         '  : spawn(cmd, args, o)',
         'syncBuiltinESMExports()',
         '',

@@ -7,7 +7,7 @@ says exactly what the sandbox does and does not protect.
 ## Sandbox
 
 **Commands run in a sandbox** by default: bubblewrap on Linux (install `bubblewrap`; `nsenter` and `setsid`
-come with util-linux), Seatbelt on macOS (not yet run on a Mac: unproven). `SECURITY.md` says exactly what is and is not protected.
+come with util-linux), Seatbelt on macOS (new: the tests pass on a Mac, nobody has used it day to day yet). `SECURITY.md` says exactly what is and is not protected.
 `--no-sandbox` turns it off, for throwaway containers and CI. In the interface (`stellarator` with no `-p`)
 what the sandbox refuses shows as a card for you to answer (`y` once, `a` always for this project where it
 is offered, `n` no, `tab` no and what to do instead; a key, or in plain mode a line, entered within 400 ms of the

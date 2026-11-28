@@ -23,7 +23,8 @@ case "$(uname -s)" in Linux) host="linux-$host" ;; Darwin) host="darwin-$host" ;
 
 out="$TMP/out1"
 bash "$RELEASE/build.sh" 1.2.3 "$out" "$host" >/dev/null
-check "builds the host target" "$(ls "$out")" "$(printf 'VERSION\nstellarator-%s' "$host")"
+# LC_ALL=C: where ls sorts by the language's rules, the lower-case name comes first.
+check "builds the host target" "$(LC_ALL=C ls "$out")" "$(printf 'VERSION\nstellarator-%s' "$host")"
 check "the binary runs" "$("$out/stellarator-$host" a b)" "a b"
 check "VERSION" "$(cat "$out/VERSION")" "1.2.3"
 
@@ -59,7 +60,7 @@ if [ "${FULL:-}" = 1 ]; then
   all="$TMP/all"
   bash "$RELEASE/build.sh" 1.2.3 "$all" >/dev/null
   bash "$RELEASE/sums.sh" "$all"
-  check "six binaries and the two files" "$(ls "$all" | tr '\n' ' ')" "SHA256SUMS VERSION stellarator-darwin-arm64 stellarator-darwin-x64 stellarator-linux-arm64 stellarator-linux-arm64-musl stellarator-linux-x64 stellarator-linux-x64-musl "
+  check "six binaries and the two files" "$(LC_ALL=C ls "$all" | tr '\n' ' ')" "SHA256SUMS VERSION stellarator-darwin-arm64 stellarator-darwin-x64 stellarator-linux-arm64 stellarator-linux-arm64-musl stellarator-linux-x64 stellarator-linux-x64-musl "
   check "sorted sums" "$(awk '{print $2}' "$all/SHA256SUMS" | tr '\n' ' ')" "stellarator-darwin-arm64 stellarator-darwin-x64 stellarator-linux-arm64 stellarator-linux-arm64-musl stellarator-linux-x64 stellarator-linux-x64-musl "
   if command -v file >/dev/null; then
     file "$all/stellarator-darwin-arm64" | grep -q 'Mach-O 64-bit arm64' && ok || no "darwin-arm64 format"

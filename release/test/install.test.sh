@@ -22,6 +22,10 @@ if [ -z "${FAKE_URL:-}" ]; then
   FAKE_URL="http://127.0.0.1:$(cat "$TMP/port")"
 fi
 
+# Where the installer puts PATH for bash: .bashrc, and on macOS the profile its login shells read.
+PROFILE=.bashrc
+if [ "$(uname -s)" = Darwin ]; then PROFILE=.profile; fi
+
 pass=0; fail=0
 ok() { pass=$((pass + 1)); }
 no() { fail=$((fail + 1)); echo "FAIL $1"; }
@@ -109,8 +113,8 @@ has "good: says what it installed" "Installed stellarator 1.1.0" "$OUT"
 has "good: verify line 1" "gh attestation verify" "$OUT"
 has "good: verify names the repo" "--repo ablpol/stellarator" "$OUT"
 has "good: verify sums" "--ignore-missing -c SHA256SUMS" "$OUT"
-has "good: profile" "# >>> stellarator >>>" "$(cat "$H/.bashrc")"
-has "good: profile path" 'export PATH="$HOME/.local/bin:$PATH"' "$(cat "$H/.bashrc")"
+has "good: profile" "# >>> stellarator >>>" "$(cat "$H/$PROFILE")"
+has "good: profile path" 'export PATH="$HOME/.local/bin:$PATH"' "$(cat "$H/$PROFILE")"
 is "good: no temp files left in bin" "$(ls -A "$H/.local/bin" | tr '\n' ' ')" "stella stellarator "
 
 # 2. A newer version: the links flip, the previous version stays; the profile is not touched twice.
@@ -119,7 +123,7 @@ run --
 is "update: exit" "$CODE" 0
 is "update: link flips" "$(link stellarator)" "$H/.local/share/stellarator/versions/1.2.0/stellarator"
 is "update: both kept" "$(versions)" "1.1.0 1.2.0 "
-is "update: one block" "$(grep -c '# >>> stellarator >>>' "$H/.bashrc")" 1
+is "update: one block" "$(grep -c '# >>> stellarator >>>' "$H/$PROFILE")" 1
 has "update: profile already set" "already" "$OUT"
 
 # 3. A third version: the oldest goes, the previous stays.
@@ -136,7 +140,7 @@ run -- 1.1.0
 run -- 1.1.0
 is "same version twice" "$CODE" 0
 is "same version twice keeps it" "$(link stellarator)" "$H/.local/share/stellarator/versions/1.1.0/stellarator"
-is "same version twice: one block" "$(grep -c '# >>> stellarator >>>' "$H/.bashrc")" 1
+is "same version twice: one block" "$(grep -c '# >>> stellarator >>>' "$H/$PROFILE")" 1
 
 # 4. A corrupted download fails closed: nothing new on disk, the links unchanged.
 before="$(link stellarator)"
@@ -291,10 +295,10 @@ fresh
 run SHELL=/bin/sh --
 has "sh: profile" "# >>> stellarator >>>" "$(cat "$H/.profile" 2>/dev/null)"
 fresh
-printf 'alias ll="ls -l"\n# >>> stellarator >>>\nexport PATH="$HOME/.local/bin:$PATH"\n# <<< stellarator <<<\n' > "$H/.bashrc"
+printf 'alias ll="ls -l"\n# >>> stellarator >>>\nexport PATH="$HOME/.local/bin:$PATH"\n# <<< stellarator <<<\n' > "$H/$PROFILE"
 run --
-is "block already there: once" "$(grep -c '# >>> stellarator >>>' "$H/.bashrc")" 1
-has "block already there: rest kept" 'alias ll="ls -l"' "$(cat "$H/.bashrc")"
+is "block already there: once" "$(grep -c '# >>> stellarator >>>' "$H/$PROFILE")" 1
+has "block already there: rest kept" 'alias ll="ls -l"' "$(cat "$H/$PROFILE")"
 
 # 13. A file of someone else's where the link goes.
 fresh
@@ -327,7 +331,7 @@ for cut in $cuts; do
   head -c "$cut" "$INSTALL" > "$TMP/cut.sh"
   env -i HOME="$H" PATH="$BASEPATH" SHELL=/bin/bash STELLARATOR_DOWNLOAD_URL="$FAKE_URL/releases" \
     bash -c "cat '$TMP/cut.sh' | bash -s -- --no-modify-path 1.0.0" >/dev/null 2>&1
-  if [ -e "$H/.local" ] || [ -e "$H/.bashrc" ]; then ran=$((ran + 1)); echo "ran at byte $cut"; fi
+  if [ -e "$H/.local" ] || [ -e "$H/$PROFILE" ]; then ran=$((ran + 1)); echo "ran at byte $cut"; fi
 done
 is "truncated: nothing installed at any cut" "$ran" 0
 fresh

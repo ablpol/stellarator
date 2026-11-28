@@ -1780,10 +1780,13 @@ const LEAVE_WAIT = `perl -MPOSIX -e 'if (my $p = fork) { waitpid $p, 0; exit } P
 
 test('a !command whose child left its process group ends when the command does', async () => {
   const { store } = await makeStore(scripted([]).send)
-  store.submit(`!${LEAVE} sh -c 'echo $$; sleep 30' &`)
+  // The command ends once its child has written its pid: read from the command's output, the pid was missing
+  // whenever the command ended before the child had run.
+  store.submit(
+    `!${LEAVE} sh -c 'echo $$ > left.pid; sleep 30' & until [ -s left.pid ]; do sleep 0.02; done`,
+  )
   await waitFor(store, (s) => !s.busy)
-  const shell = store.get().items.find((i) => i.kind === 'shell')
-  const pid = Number(shell?.kind === 'shell' ? shell.output.trim() : '')
+  const pid = Number(await readFile(join(work, 'left.pid'), 'utf8'))
   expect(pid).toBeGreaterThan(0)
   process.kill(pid, 'SIGKILL')
 })

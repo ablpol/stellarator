@@ -268,6 +268,8 @@ function hangingSend(headers = true) {
   const fetch = (_url: unknown, init?: RequestInit) =>
     new Promise<Response>((resolve, reject) => {
       const signal = init?.signal
+      // As fetch does: a signal that has aborted already rejects at once.
+      if (signal?.aborted) return reject(signal.reason)
       if (!headers) {
         signal?.addEventListener('abort', () => reject(signal.reason), { once: true })
         return
