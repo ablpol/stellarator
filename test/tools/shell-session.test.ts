@@ -181,15 +181,14 @@ describe("a session's sandboxed jobs", () => {
   // The child waits for `go`, writes, then says so: the test waits on that or on the child being gone.
   const child = (go: string, wrote: string) =>
     `sh -c 'until [ -e ${go} ]; do sleep 0.05; done; printf CLOBBERED > a.py; touch ${wrote}; sleep 318'`
-  // macOS ships no setsid program: perl starts the same child, in a session of its own.
-  const setsid =
-    process.platform === 'darwin'
-      ? "perl -MPOSIX -e 'fork and exit; setsid; exec @ARGV'"
-      : 'setsid -f'
+  // A child in a session of its own is stopped on Linux only (its PID namespace ends with the command). macOS
+  // ends a command by its process group, which such a child has left: SECURITY.md, "macOS background processes".
   for (const [how, command] of [
     ['&', (c: string) => `(${c}) & echo started`],
     ['nohup', (c: string) => `nohup ${c} >/dev/null 2>&1 & echo started`],
-    ['setsid -f', (c: string) => `${setsid} ${c} >/dev/null 2>&1; echo started`],
+    ...(process.platform === 'linux'
+      ? ([['setsid -f', (c: string) => `setsid -f ${c} >/dev/null 2>&1; echo started`]] as const)
+      : []),
   ] as const) {
     it.runIf(available)(
       `a command given person_files that ends within its call leaves no child with write access (${how})`,

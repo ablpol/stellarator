@@ -41,10 +41,11 @@ places listed below: hiding is a list, so a credential kept anywhere else is rea
 programs, Stellarator included. It reaches the network only through Stellarator's own proxy, which lets it reach
 package registries and the hosts you allowed for this project. When a command needs more, you are asked first.
 
-**Nothing about macOS has been proven by a run.** No Mac has run Stellarator's sandbox, and no CI job that runs
-on macOS has run in this repository (see "What the tests prove, and where"). Every macOS claim below is marked
-*(unproven on macOS)*. Where the macOS profile does not compile, the sandbox is unavailable and every command asks:
-that much fails closed.
+**macOS was first run on 2026-11-28**, by this repository's CI, which now runs the whole suite on a Mac with the
+sandbox required (see "What the tests prove, and where"). The marks *(unproven on macOS)* below were written before
+that run and have not each been matched to a test since: read a marked claim as unproven until its mark is gone.
+No person has used Stellarator day to day on a Mac yet. Where the macOS profile does not compile, the sandbox is
+unavailable and every command asks: that much fails closed.
 
 `--no-sandbox` turns all of this off. It is meant for throwaway containers and CI, where the container is the
 boundary.
@@ -423,7 +424,9 @@ file read-only (never "always"); or outside the sandbox, where the card says how
 For the last two a copy of each file is taken first, and the result says how many of your lines are gone; what
 you save while the card is open is yours too, since the files are listed again once you answer. A sandboxed
 command given `person_files` that still runs when its call returns is stopped then, with everything it started
-(`&`, `nohup`, `setsid -f`), so its write access ends with the call. A command outside the sandbox cannot lose its
+(`&`, `nohup`, and on Linux `setsid -f`), so its write access ends with the call. On macOS a process the command
+put in a session of its own (`setsid`) is not stopped: it keeps that access to the files you named until it ends
+(a Mac run showed one write the file after the call; see "macOS background processes"). A command outside the sandbox cannot lose its
 access that way, and its card says `/rewind` puts the copies back if it ends within its call. `/rewind` of that
 turn puts the file back as you left it before the command, even when the agent edited it earlier in the session or
 the turn (`test/hands.test.ts`); where something else changed the file after the command, `/rewind` leaves it and
@@ -536,7 +539,8 @@ as the person's own, in plan mode too.
   `127.0.0.1:8085`) *(unproven on macOS)*.
 - **macOS background processes.** A process that leaves its process group (`setsid`, `nohup` with `setsid`) is not
   ended with its command; it keeps running, still sandboxed, after the command, the session and Stellarator have
-  exited *(unproven on macOS)*. On Linux every process a command starts shares its PID namespace, so stopping or
+  exited (seen on a Mac, 2026-11-28: macOS has no PID namespace, and Stellarator ends a command by its process
+  group). On Linux every process a command starts shares its PID namespace, so stopping or
   interrupting the command ends them all (`test/run.test.ts` looks for the interrupted command's own process); a
   background process keeps its job counted as running until it ends: run a server as its own command.
 - **macOS hard links.** Whether a command can hard-link a hidden file or a file in `.git` into `/tmp` and read or
@@ -555,7 +559,9 @@ the reason in a verbose reporter) shows it. A few tests run only as root (anothe
 with `python3`.
 
 - **This repository's CI** (`.github/workflows/test.yml`) runs the tests on Linux and macOS, with bubblewrap
-  installed and `STELLARATOR_REQUIRE_SANDBOX=1`. It had not run when this was written (2026-11-27), so no macOS
-  test has ever run: the macOS profile is checked as text and by a small evaluator of its rules on Linux, and the
-  macOS-only tests are written and were skipped there. Until that workflow's macOS job has passed, read every
-  macOS claim as unproven.
+  installed and `STELLARATOR_REQUIRE_SANDBOX=1`. Its macOS job first ran on 2026-11-28. That run found two faults,
+  fixed since (the file tools could open no file, and a command could not ask what its own output file was, so
+  `cat` failed and Node aborted), and many tests that assumed Linux, which now say the same thing on both systems.
+  A test runs on Linux only where what it checks does not exist on macOS (namespaces, `/proc`, bubblewrap,
+  seccomp, one loopback shared between commands, stopping a process that left its process group); each says so
+  where it is marked. The macOS profile is also checked as text and by a small evaluator of its rules on Linux.
