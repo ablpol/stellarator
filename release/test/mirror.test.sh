@@ -23,7 +23,9 @@ MONO="$TMP/mono" PUBLIC="$TMP/public.git"
 git init -q -b main "$MONO"
 mkdir -p "$MONO/packages/stellarator" "$MONO/apps"
 # The copy starts without a lockfile, whether or not the package has one, so the refusal below is tested.
-tar -C "$PKG" --exclude=node_modules --exclude=dist --exclude=bun.lock -cf - . | tar -C "$MONO/packages/stellarator" -xf -
+# Nor its own .git: in the public repository's checkout this package is the root, and a repository
+# inside the monorepo would keep its files out of every commit made there.
+tar -C "$PKG" --exclude=node_modules --exclude=dist --exclude=bun.lock --exclude=./.git -cf - . | tar -C "$MONO/packages/stellarator" -xf -
 # The copy starts private, whatever the package says now, so that refusal is tested too.
 node -e 'const f=process.argv[1],p=require(f);p.private=true;require("fs").writeFileSync(f,JSON.stringify(p,null,2)+"\n")' "$MONO/packages/stellarator/package.json"
 echo private > "$MONO/apps/secret.txt"
