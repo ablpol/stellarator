@@ -235,20 +235,30 @@ describe.skipIf(!available && !required)(
       )
     })
 
-    it.each(CLOBBER)('keeps every byte through: %s', async (_name, command) => {
-      make()
-      const out = await bash(command)
-      intact()
-      expect(asked).toEqual([])
-      // Every one of these fails or is stopped part-way, and the result says why.
-      if (!out.startsWith('exit code: 0')) expect(out).toContain(HELD_NOTE)
-    })
+    // 20 s each: a repository made and a sandboxed command run take more than the default 5 s on a loaded
+    // runner (the formatter did, on GitHub's, 2026-11-28).
+    it.each(CLOBBER)(
+      'keeps every byte through: %s',
+      async (_name, command) => {
+        make()
+        const out = await bash(command)
+        intact()
+        expect(asked).toEqual([])
+        // Every one of these fails or is stopped part-way, and the result says why.
+        if (!out.startsWith('exit code: 0')) expect(out).toContain(HELD_NOTE)
+      },
+      20_000,
+    )
 
-    it.each(AROUND)('keeps every byte through: %s', async (_name, command) => {
-      make()
-      await bash(command)
-      intact()
-    })
+    it.each(AROUND)(
+      'keeps every byte through: %s',
+      async (_name, command) => {
+        make()
+        await bash(command)
+        intact()
+      },
+      20_000,
+    )
 
     it('leaves the agent’s own files writable and deletable, and what a command made', async () => {
       make()

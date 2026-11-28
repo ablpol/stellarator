@@ -1,3 +1,5 @@
+import { setFlagsFromString } from 'node:v8'
+import { runInNewContext } from 'node:vm'
 import { describe, expect, test } from 'vitest'
 import { postResponse } from '../../src/engine/index.js'
 import { anthropicSend } from '../../src/providers/anthropic.js'
@@ -164,3 +166,37 @@ describe("the providers pass Bun's refused connection on for the loop to try aga
     expect(net.calls()).toBe(2)
   })
 })
+
+// Node's Request follows the signal it was made with only while the Request itself is alive (undici holds
+// that link weakly); a provider keeps `request.signal` and lets the Request go. Bun keeps the link.
+test('an abort reaches a provider that kept only the request’s signal, after the Request was collected', async () => {
+  setFlagsFromString('--expose-gc')
+  const gc = runInNewContext('gc') as () => void
+  const abort = new AbortController()
+  // The call in flight is held as a socket holds a real one; of the Request it keeps the signal alone.
+  const inFlight: Promise<Response>[] = []
+  const send: Send = (request) => {
+    const { signal } = request
+    const answer = new Promise<Response>((_, reject) =>
+      signal.addEventListener('abort', () => reject(signal.reason)),
+    )
+    inFlight.push(answer)
+    return answer
+  }
+  const asked = postResponse({
+    baseUrl: 'http://loop.test',
+    apiKey: 'k',
+    body: {},
+    send,
+    signal: abort.signal,
+    timeoutMs: 60_000,
+    onEvent: async () => {},
+  })
+  for (let i = 0; i < 5; i++) {
+    gc()
+    await new Promise((done) => setTimeout(done, 10))
+  }
+  abort.abort(new Error('stopped by the person'))
+  await expect(asked).rejects.toThrow('stopped by the person')
+  expect(inFlight).toHaveLength(1)
+}, 3000)
