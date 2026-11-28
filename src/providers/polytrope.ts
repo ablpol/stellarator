@@ -391,19 +391,21 @@ export function polytropeSend(o: {
       if (kinds.some((k) => !told.has(k))) o.onShrunk?.(fitted.left)
       for (const k of kinds) told.add(k)
     }
-    const response = await fetch(
-      new Request(`${o.server}/v1/gateway/responses`, {
-        method: 'POST',
-        headers: {
-          authorization: `Bearer ${o.token}`,
-          'content-type': 'application/json',
-          accept: 'text/event-stream',
-        },
-        body,
-        signal: request.signal,
-        redirect: 'error',
-      }),
-    )
+    const sent = new Request(`${o.server}/v1/gateway/responses`, {
+      method: 'POST',
+      headers: {
+        authorization: `Bearer ${o.token}`,
+        'content-type': 'application/json',
+        accept: 'text/event-stream',
+      },
+      body,
+      signal: request.signal,
+      redirect: 'error',
+    })
+    // Node's Request follows `request.signal` only while it is itself alive (see `postResponse`), and nothing
+    // else keeps this one: the call in flight keeps its signal, whose listener keeps the Request.
+    sent.signal.addEventListener('abort', () => sent)
+    const response = await fetch(sent)
     if (response.status === 401 && o.onSignedOut) {
       const body = await response
         .clone()

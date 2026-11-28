@@ -3,6 +3,8 @@ import { createServer } from 'node:http'
 import type { AddressInfo } from 'node:net'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
+import { setFlagsFromString } from 'node:v8'
+import { runInNewContext } from 'node:vm'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import { HARNESS_NOTE_PREFIX, IMAGE_STUB, ResponsesError } from '../../src/engine/index.js'
 import {
@@ -1096,4 +1098,41 @@ describe("a connection Bun's fetch refuses", () => {
     expect(result).toMatchObject({ status: 'done', text: 'Hello.' })
     expect(calls).toBe(2)
   }, 10_000)
+})
+
+// Node's Request follows the signal it was made with only while the Request itself is alive (undici holds that
+// link weakly). The loop keeps the Request it made (postResponse); the one this provider makes for the gateway
+// was kept by nobody, so once it was collected an interrupt never reached a call still waiting for its answer.
+it('an abort reaches a gateway call in flight after its Request was collected (a real connection)', async () => {
+  setFlagsFromString('--expose-gc')
+  const gc = runInNewContext('gc') as () => void
+  // The gateway takes the call and never answers.
+  const server = createServer(() => {})
+  await new Promise<void>((done) => server.listen(0, '127.0.0.1', done))
+  try {
+    const stop = new AbortController()
+    const first = new Request('https://provider.local/responses', {
+      method: 'POST',
+      body: '{}',
+      signal: stop.signal,
+    })
+    const port = (server.address() as AddressInfo).port
+    const answer = polytropeSend({ server: `http://127.0.0.1:${port}`, token: 'tok' })(first).then(
+      () => 'the call was answered',
+      (error: Error) => error.message,
+    )
+    for (let i = 0; i < 5; i++) {
+      await new Promise((done) => setTimeout(done, 20))
+      gc()
+    }
+    stop.abort(new Error('stopped by the person'))
+    const late = new Promise<string>((done) =>
+      setTimeout(() => done('the abort never reached the call'), 1500),
+    )
+    expect(await Promise.race([answer, late])).toBe('stopped by the person')
+    expect(first.method).toBe('POST')
+  } finally {
+    server.closeAllConnections()
+    server.close()
+  }
 })
