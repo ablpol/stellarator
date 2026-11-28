@@ -1068,6 +1068,108 @@ describe.runIf(process.platform === 'linux')('programs a folder on PATH plants',
   })
 })
 
+// Ubuntu 24.04's AppArmor profile for bwrap undoes --die-with-parent for what bwrap starts: on
+// GitHub's runner the keeper's bridge outlived its bwrap, held the pipes, and no command ever exited.
+// A bwrap that drops the flag stands in for it here.
+describe.skipIf((!box && !required) || process.platform !== 'linux')(
+  'a keeper whose bridge does not die with it',
+  () => {
+    it('is still ended whole when the sandbox closes', async () => {
+      const bin = join(root, 'undying-system-bin')
+      mkdirSync(bin, { recursive: true })
+      const pidFile = join(root, 'undying-keeper.pid')
+      const real = ['/usr/bin/bwrap', '/bin/bwrap', '/usr/local/bin/bwrap'].find(existsSync)
+      writeFileSync(
+        join(bin, 'bwrap'),
+        `#!/bin/bash
+case " $* " in *" --unshare-net --die-with-parent "*) echo $$ > "${pidFile}" ;; esac
+args=()
+for a in "$@"; do [ "$a" = --die-with-parent ] || args+=("$a"); done
+exec ${real} "\${args[@]}"
+`,
+        { mode: 0o755 },
+      )
+      const childrenOf = (pid: string) =>
+        readdirSync('/proc').filter((entry) => {
+          if (!/^\d+$/.test(entry)) return false
+          try {
+            // The fields after the command's closing bracket: state, then the parent's pid.
+            const stat = readFileSync(`/proc/${entry}/stat`, 'utf8')
+            return stat.slice(stat.lastIndexOf(')') + 2).split(' ')[1] === pid
+          } catch {
+            return false
+          }
+        })
+      SYSTEM_DIRS.unshift(bin)
+      let bridge: string[] = []
+      try {
+        const r = await openSandbox({
+          project,
+          stellaratorHome: stHome,
+          runDir,
+          proxy: { socketPath: proxyPath },
+          proxyToken: 'tok123',
+        })
+        if ('unavailable' in r) throw new Error(r.unavailable)
+        bridge = childrenOf(readFileSync(pidFile, 'utf8').trim())
+        expect(bridge).toHaveLength(1)
+        await r.close()
+      } finally {
+        SYSTEM_DIRS.shift()
+      }
+      // Ended at once (gone, or dead and not yet reaped), not after its own check a second later:
+      // the program that closed the sandbox is about to leave.
+      const running = (pid: string) => {
+        try {
+          const stat = readFileSync(`/proc/${pid}/stat`, 'utf8')
+          return stat.slice(stat.lastIndexOf(')') + 2)[0] !== 'Z'
+        } catch {
+          return false
+        }
+      }
+      expect(bridge.filter(running)).toEqual([])
+    })
+
+    it('ends by itself within seconds when its keeper is killed from outside', async () => {
+      const pidFile = join(root, 'undying-keeper.pid')
+      const bin = join(root, 'undying-system-bin')
+      SYSTEM_DIRS.unshift(bin)
+      try {
+        const r = await openSandbox({
+          project,
+          stellaratorHome: stHome,
+          runDir,
+          proxy: { socketPath: proxyPath },
+          proxyToken: 'tok123',
+        })
+        if ('unavailable' in r) throw new Error(r.unavailable)
+        const keeper = readFileSync(pidFile, 'utf8').trim()
+        const [bridge] = readdirSync('/proc').filter((entry) => {
+          try {
+            const stat = readFileSync(`/proc/${entry}/stat`, 'utf8')
+            return (
+              /^\d+$/.test(entry) && stat.slice(stat.lastIndexOf(')') + 2).split(' ')[1] === keeper
+            )
+          } catch {
+            return false
+          }
+        })
+        expect(bridge).toBeDefined()
+        // Only the keeper, as when the harness itself is killed and bwrap dies with it.
+        process.kill(Number(keeper), 'SIGKILL')
+        const until = Date.now() + 5000
+        while (existsSync(`/proc/${bridge}`) && Date.now() < until) {
+          await new Promise((done) => setTimeout(done, 100))
+        }
+        expect(existsSync(`/proc/${bridge}`)).toBe(false)
+        await r.close()
+      } finally {
+        SYSTEM_DIRS.shift()
+      }
+    })
+  },
+)
+
 describe.runIf(process.platform === 'linux')('a bwrap that cannot start', () => {
   it('makes the sandbox unavailable, saying why', async () => {
     // A system folder searched first, holding a bwrap that fails as one without user namespaces does.
