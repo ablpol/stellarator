@@ -58,7 +58,7 @@ out="$(mirror)"; is "no arguments: exit" "$?" 1
 has "no arguments: usage" "usage" "$out"
 # A file that names the private repository stops the publish, and says where. The names are split
 # here so that this test is not itself such a file; the engine's own id prefix alone is no such name.
-for name in "mis""ix" "apps""/api/src/x.ts" "packages/sha""red" "docs/20""26-01-01-plan/a.md" "resea""rch/notes.md"; do
+for name in "mis""ix" "apps""/api/src/x.ts" "packages/sha""red" "docs/20""26-01-01-plan/a.md" "resea""rch/notes.md" "ben""ch/tbench/x.py"; do
   echo "// see $name" > "$MONO/packages/stellarator/src/leak.ts"
   commit "A comment that names $name"
   out="$(mirror ablpol/stellarator "$version")"; is "names $name: exit" "$?" 1
@@ -98,7 +98,8 @@ echo 9.9.9 > "$MONO/packages/stellarator/release/channels/stable"; commit "Stabl
 out="$(mirror ablpol/stellarator)"; is "stable without a release: exit" "$?" 1
 has "stable without a release: says so" "9.9.9" "$out"
 echo "$version" > "$MONO/packages/stellarator/release/channels/stable"; commit "Stable"
-out="$(mirror ablpol/stellarator)"; is "promote stable: exit" "$?" 0
+out="$(MIRROR_MESSAGE="Promote $version to stable" mirror ablpol/stellarator)"; is "promote stable: exit" "$?" 0
+is "promote stable: the subject given" "$(git -C "$PUBLIC" log -1 --format=%s main)" "Promote $version to stable"
 is "promote stable: no new tag" "$(refs)" "refs/heads/main refs/tags/v$version "
 is "promote stable: the file" "$(git -C "$PUBLIC" show main:release/channels/stable)" "$version"
 is "promote stable: on top of the release" "$(git -C "$PUBLIC" rev-list --count main)" 2

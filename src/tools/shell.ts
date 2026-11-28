@@ -24,7 +24,7 @@ import { outsideEnv, type SandboxSpec, SYSTEM_DIRS, systemProgram } from '../saf
 import { childEnv, type PersonChanged, type ToolEnv } from './env.js'
 
 /**
- * The shell tools, a port of the benchmark's Terminal connector (bench/tbench/terminal.py):
+ * The shell tools, a port of the terminal connector of our benchmark runs:
  *
  *   bash         runs a command as a job, detached from the call, and waits for it. A command that
  *                outlives its wait is not stopped: it goes on, and the result says how to look again.

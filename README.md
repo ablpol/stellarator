@@ -74,6 +74,7 @@ folder you started it in, and your own `~/.stellarator/AGENTS.md`.
 
 ## Documentation
 
+- [How the code is laid out](docs/architecture.md): one turn from start to end, and what each file holds.
 - [The interface](docs/interface.md): the sandbox cards, plan mode, keys, sessions, rewind, jobs.
 - [Polytrope](docs/polytrope.md): signing in, running on your balance, talking to your hosted agents.
 - [Security](SECURITY.md): exactly what the sandbox protects and what it does not, and how to
@@ -90,6 +91,8 @@ Version 0.1, before its first release.
 - Windows is not supported.
 
 ## Layout
+
+The short version; [docs/architecture.md](docs/architecture.md) maps every file.
 
 | Path | What |
 | --- | --- |

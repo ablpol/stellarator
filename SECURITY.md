@@ -2,6 +2,30 @@
 
 What Stellarator protects you from, what it does not, and how to tell us about a problem.
 
+## Contents
+
+- [Reporting a problem](#reporting-a-problem)
+- [The short version](#the-short-version)
+- [What is protected](#what-is-protected)
+  - [The programs Stellarator starts](#the-programs-stellarator-starts)
+  - [The git Stellarator runs](#the-git-stellarator-runs)
+  - [Writing](#writing)
+  - [Reading credentials](#reading-credentials)
+  - [The sessions folder](#the-sessions-folder)
+  - [Your keys](#your-keys)
+  - [Logs on disk](#logs-on-disk)
+  - [Sockets and the kernel](#sockets-and-the-kernel)
+  - [The network](#the-network)
+  - [Stepping outside](#stepping-outside)
+  - [Provenance](#provenance)
+  - [Your `.env` files](#your-env-files)
+  - [Your uncommitted work](#your-uncommitted-work)
+  - [Headless runs](#headless-runs)
+  - [No silent fallback](#no-silent-fallback)
+  - [Plan mode](#plan-mode)
+- [What is not protected](#what-is-not-protected)
+- [What the tests prove, and where](#what-the-tests-prove-and-where)
+
 ## Reporting a problem
 
 Please report a security problem privately, not in a public issue:
@@ -27,6 +51,8 @@ boundary.
 
 ## What is protected
 
+### The programs Stellarator starts
+
 **The programs Stellarator starts.** Every program Stellarator itself runs outside the sandbox comes only from
 `/usr/bin`, `/bin`, `/usr/sbin`, `/sbin` and `/usr/local/bin` (macOS: `/usr/bin`, `/bin`, `/usr/sbin`, `/sbin`,
 `/opt/homebrew/bin`, *unproven on macOS*), never through your `PATH`: `bwrap`, `nsenter`, `setsid`, the `bash` that gathers the
@@ -51,6 +77,8 @@ A `!command` you type is yours and runs outside the sandbox as you typed it, in 
 `bash`, no secret variable, and your `PATH` without relative or empty entries and without folders inside the
 project, `/tmp` or the temporary folder. Run a project's tool by its path (`.venv/bin/pytest`) or activate the venv
 inside the command. `ctrl+g` looks up `$VISUAL` or `$EDITOR` the same way.
+
+### The git Stellarator runs
 
 **The git Stellarator runs.** The hands-off guard's `git status` (below), the `@` finder, `/diff`, `/rewind` and
 `/review` run `git` outside the sandbox. Every such `git` takes no lock, runs no file-watcher (`core.fsmonitor`),
@@ -113,6 +141,8 @@ read (`--git-dir`, `--work-tree`), so it never looks for another:
 - A project that had sessions before this record existed gets it at its next first look, which trusts the `.git`
   there then: one an older session's command planted before the upgrade is trusted that once.
 
+### Writing
+
 **Writing.** On Linux a sandboxed command can write only inside the project folder, `/tmp` and the project's own
 cache folder; its `TMPDIR` is `/tmp`, wherever yours points. On macOS it can also write your temporary folder
 (`$TMPDIR`), unless that is `/`, your home folder or above it, the project or above it, or a folder inside a dot
@@ -144,6 +174,8 @@ yourself. `/tmp` and `$TMPDIR` are written without asking unless that folder is 
 the project or above it, or inside a dot folder of your home; then a write there asks like any outside write. The
 copy kept for rewind is read from the same open file the tool checked (opened without following a link, its
 identity checked), never by name again; for a file that did not exist, nothing is read.
+
+### Reading credentials
 
 **Reading credentials.** Hiding is a list. These places, under your home folder, are hidden from commands and from
 the `read` tool: `.ssh`, `.gnupg`, `.aws`, `.azure`, `.kube`, `.config/gcloud`, `.config/gh`, `.npmrc`, `.netrc`,
@@ -217,12 +249,16 @@ command can unset it.
 A hosted agent's send or post is approved from the terminal only by a deliberate `y` typed in a terminal at least
 400 ms after its card showed; piped input never answers one (the card is printed and waits in Polytrope).
 
+### The sessions folder
+
 **The sessions folder.** It is hidden from commands and from the `read` tool, by name and by identity through any
 other mount. The `read` tool opens only this session's own job logs (`<session>/shell/job-N.log`), shows them
 redacted like any tool result, and does not count them as outside content. Other sessions, and this session's
 saved state, events and rewind copies, are refused. Anything else in `~/.stellarator` stays readable and read-only
 (today `AGENTS.md`, the `permissions` folder and the cache folders' parent, whose project folders are each visible
 only to their own project's commands). The `read` tool never opens anything under `/proc`.
+
+### Your keys
 
 **Your keys.** A command's environment has no variable that holds a secret by its name (`KEY`, `TOKEN`, `SECRET`,
 `PASSW`, `PASSPHRASE`, a name ending `_PASS`, `_PAT` or `_PWD`, `CREDENTIAL`, `COOKIE`, `DSN`, `AUTH` but not
@@ -249,9 +285,13 @@ output reaches results only in whole lines: a line that a size cut would split i
 a running job's unfinished line appears once it ends, so a key printed on one line is not split between results. A
 key the command itself splits (`cut`, `rev`, `base64`, two writes on separate lines) is not recognised.
 
+### Logs on disk
+
 **Logs on disk.** A job's log is rewritten redacted at the end of the turn it ends in. Two stay raw on disk,
 readable only by you and, through the `read` tool, redacted: a log over 64 MB, and the log of a job still running
 when its turn ends (so ending in a later turn, or after the session).
+
+### Sockets and the kernel
 
 **Sockets and the kernel.** On Linux a command cannot create a Unix socket that can reach another (`socket(AF_UNIX)`
 is refused; `socketpair` only as a connected stream or seqpacket pair), nor use `AF_VSOCK`, `io_uring` or i386
@@ -269,6 +309,8 @@ disturb another program's lock by its name, not read its data). A command cannot
 pseudo-terminal either, so `script`, `expect` and `node-pty` do not work in the macOS sandbox. Each command's
 profile is written to a private file in Stellarator's run folder, which commands cannot read; files a session that
 ended abruptly left there are removed, once over a minute old, when the next session starts.
+
+### The network
 
 **The network.** On Linux the commands of a session share a private loopback with nothing else on it: a server
 one command starts is reached by the next, and nothing outside reaches it. Their only way out is Stellarator's
@@ -299,6 +341,8 @@ and never asked about.
 Each project's commands have their own cache folder, `<Stellarator's folder>/cache/<hash of the project path>`
 (`XDG_CACHE_HOME`, npm, Go, bun's install cache, pnpm's store and, on macOS, clang's module cache), and cannot read
 or write another project's *(macOS part unproven on macOS)*.
+
+### Stepping outside
 
 **Stepping outside.** A command runs outside the sandbox only when the agent asks for it and you agree. The card
 shows the exact command with control characters, non-ASCII and long runs of spaces escaped, and so are the other
@@ -341,6 +385,8 @@ prefix never applies:
 - once the session holds outside content (Provenance);
 - while the sandbox cannot run.
 
+### Provenance
+
 **Provenance.** The session records where its context came from. Once the `read` tool has shown a file from
 outside the project, or `edit` has (a missed match shows the nearest lines), a remembered "run outside the
 sandbox" or "write outside the project" stops applying for the rest of the session: those ask again and name the
@@ -349,11 +395,15 @@ allowed. This is a fixed rule, not a model's judgement. `AGENTS.md` or `CLAUDE.m
 and the project (outside the project) are put in the system prompt and trusted like the project's own files; they
 are not recorded as sources.
 
+### Your `.env` files
+
 **Your `.env` files.** Commands can read the project's `.env` files (the app under work needs them), but the
 `read` and `edit` tools show one to the model only after you agree: `.env`, `.env.*` (not `.example`, `.sample`,
 `.template`, `.dist`), `.envrc`, `.dev.vars` and `.dev.vars.*`. A project's `.npmrc` and other tools' files are not on that list. A file you
 attach with `@path` in the interface is read by the same `read` tool, through the same guard: a `.env` asks,
 a credential place is refused, and a file from outside the project is a source as if the agent had read it.
+
+### Your uncommitted work
 
 **Your uncommitted work.** In a git project, a sandboxed command cannot change, move, delete or replace a file
 that holds your uncommitted work: a tracked file you changed, or a file git does not track and does not ignore.
@@ -385,17 +435,23 @@ whole or nothing, and a failed one is named and its copy kept.
 33 such commands are tested on Linux with the real sandbox (`test/tools/shell-hands.test.ts`); on macOS the
 rules are checked as text only *(unproven on macOS)*.
 
+### Headless runs
+
 **Headless runs.** With `-p`, anything that would ask is refused, and the refusal reaches the model as the tool's
 result, unless `--allow` named that kind (`write_outside`, `network_host`, `unsandboxed`, `read_secret`,
 `person_files`); even then
 only "once" is answered, so a local network address is never allowed headless. A git repository the guard does not
 trust is never trusted headless.
 
+### No silent fallback
+
 **No silent fallback.** Where the sandbox cannot run (bubblewrap or `nsenter` missing or outside the system
 folders, user namespaces turned off, an unknown processor, an unsupported system, a project that is or holds your
 home folder or a credential place, a project with more than 200 git repositories), Stellarator says so when it
 starts and asks before every command, one you allowed "always" before too; with `-p` every command is refused
 unless `--allow unsandboxed`. `--allow` with `--no-sandbox` is refused, since without the sandbox nothing asks.
+
+### Plan mode
 
 **Plan mode.** In plan mode (`/plan`, and every `/review` turn) a sandboxed command gets the project mounted
 read-only: on Linux bubblewrap binds it with `--ro-bind` and binds none of its folders writable again; on macOS

@@ -1,4 +1,4 @@
-// Code highlighting in weight and tone only (DESIGN.md law 1 keeps colour for what needs the
+// Code highlighting in weight and tone only (the design's first law keeps colour for what needs the
 // person): comments faint and italic, strings in the second tone, keywords bold. A small lexer per
 // language is enough for reading code in a terminal; it does not have to parse it.
 

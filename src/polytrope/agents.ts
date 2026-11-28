@@ -19,7 +19,7 @@ export interface RunEvent {
 /** The only categories the terminal answers; any other card (a payment, a deletion) waits for the app. */
 const TERMINAL_ANSWERS = new Set(['send', 'post'])
 /**
- * Polytrope's send and post verbs (its approvals/categories.ts), less those that run code. Polytrope
+ * Polytrope's send and post verbs, less those that run code. Polytrope
  * files a tool with no verb under post too, so the terminal answers only a name with one of these.
  */
 const SEND_POST_VERBS = new Set([

@@ -17,7 +17,7 @@ const FACTS_TIMEOUT_MS = 10_000
 const NO_FACTS = "The machine's facts could not be gathered."
 
 /**
- * The machine's facts, a port of `_FACTS` in bench/tbench/terminal.py: the system, the user,
+ * The machine's facts, the same ones our benchmark runs gather: the system, the user,
  * cgroup-aware processors and memory, free disk, the programs present and missing, and the working
  * directory with its first 40 entries, labelled as of the session's start (the system prompt is
  * kept for the session's later turns). No line can stop the rest; a number that is not whole

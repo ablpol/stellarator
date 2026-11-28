@@ -71,7 +71,7 @@ export function stepLine(o: {
   if (roomFor(right) < 8 && right.length > 1) right = right.slice(-1)
   if (roomFor(right) < 8) {
     // Too narrow for both: a failure's word takes the summary's place, so it is never told by the
-    // glyph's colour alone (DESIGN.md law 1).
+    // glyph's colour alone (the design's first law).
     const failed = right.at(-1)?.tone === 'warn' ? right.at(-1) : undefined
     if (failed) {
       return [...head, { text: truncate(failed.text, Math.max(1, total - used)), tone: 'warn' }]

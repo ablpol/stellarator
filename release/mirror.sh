@@ -12,7 +12,8 @@
 # with --frozen-lockfile), a package.json whose "private" is true (the switch that holds a
 # publish back; false since 2026-11-27), a version that is not package.json's or whose tag exists, and a
 # release/channels/stable that names a version with no release.
-# MIRROR_REMOTE overrides the remote (tests); MIRROR_DRY_RUN=1 does everything but push.
+# MIRROR_REMOTE overrides the remote (tests); MIRROR_DRY_RUN=1 does everything but push;
+# MIRROR_MESSAGE is the subject of a main-only commit, in place of "Update".
 set -euo pipefail
 
 fail() { echo "mirror: $*" >&2; exit 1; }
@@ -54,7 +55,7 @@ git -C "$root" archive "HEAD:$pkg" | tar -xf -
 # Only this package goes out: a file that names the private repository, another of its packages or
 # its documents stops the publish. The quotes are split so that this script does not name them; the
 # one id prefix the engine has always saved under is let through.
-private_names="mis""ix|apps/(api|mobile|landing)|packages/sha""red|docs/20[0-9]{2}-|resea""rch/"
+private_names="mis""ix|apps/(api|mobile|landing)|packages/sha""red|docs/20[0-9]{2}-|resea""rch/|ben""ch/tbench"
 named="$(grep -rnIiE --exclude-dir=.git "$private_names" . | sed 's/msg_mis''ixnote_//g' | grep -iE "$private_names" | head -n 5 || true)"
 [ -z "$named" ] || fail "the package names the private repository; remove these first:"$'\n'"$named"
 if [ -f release/channels/stable ]; then
@@ -73,7 +74,7 @@ if [ -n "$version" ]; then
   refs=(HEAD:refs/heads/main "refs/tags/v$version")
 else
   git diff --cached --quiet && { echo "mirror: nothing changed; nothing to push."; exit 0; }
-  git commit -qm "Update"
+  git commit -qm "${MIRROR_MESSAGE:-Update}"
   refs=(HEAD:refs/heads/main)
 fi
 git show --stat --format='%s' HEAD | tail -n 1

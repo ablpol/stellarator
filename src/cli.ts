@@ -44,7 +44,7 @@ const EFFORTS = ['low', 'medium', 'high', 'xhigh', 'max']
 /**
  * The default model, chosen for comparability and cost, not as the best coding model there is.
  * The same-model harness tables this project measures itself against (Terminal-Bench 2.0's sample
- * and 2.1, the "published" rows of bench/tbench/prereg-stellarator-*.json) are all on
+ * and 2.1) are all on
  * claude-haiku-5-5, so a run with the default stands beside them as it is; and it is the cheapest
  * current Claude model ($0.10 in, $0.50 out a million tokens up to a 100K prompt, prices.ts).
  */

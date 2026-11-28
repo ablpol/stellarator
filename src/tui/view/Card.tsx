@@ -1,5 +1,5 @@
 // The permission card: the only box in the interface, and the one place besides a failure only the
-// person can fix where H-alpha red appears, always with the dot and the words (DESIGN.md law 1).
+// person can fix where H-alpha red appears, always with the dot and the words (the design's first law).
 
 import type { AskAnswer } from '../../safety/ask.js'
 import { KIND_LABEL } from '../plain.js'

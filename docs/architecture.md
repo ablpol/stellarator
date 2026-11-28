@@ -1,0 +1,108 @@
+# How the code is laid out
+
+A map for reading the source. About 22,000 lines of code in `src/`, with a test folder beside it
+that mirrors it (`test/engine` tests `src/engine`, and so on).
+
+## One turn, start to end
+
+1. **`src/cli.ts`** reads the command line. With `-p` it runs one turn through `src/run.ts`;
+   without it, it opens the interface in `src/tui/`.
+2. **`src/run.ts`** puts the turn together: the system prompt (`src/prompt.ts`: the machine's
+   facts and your `AGENTS.md` files), the session's folder (`src/session/`), the sandbox and its
+   rules (`src/safety/`), the tools (`src/tools/`) and the model's adapter (`src/providers/`).
+3. **`src/engine/loop.ts`** is the agent loop. It sends the conversation to the model, runs the
+   tools the model calls, saves the state after every round, and stops at the answer, the budget,
+   the deadline or the step limit.
+4. Every tool call passes **`src/safety/`** before it touches the machine. What the sandbox refuses
+   becomes a card for you to answer, or a refusal the model reads when nobody is there to ask.
+
+## The folders
+
+### `src/engine/`: the loop
+
+| File | What it holds |
+| --- | --- |
+| `loop.ts` | The loop itself: requests, tool rounds, retries, steering, the finish check. |
+| `context.ts` | Estimating tokens and trimming old tool output so a request fits the model. |
+| `compact.ts` | Summarizing a long conversation, carrying your words and the newest round word for word. |
+| `doom.ts` | Detecting a run that repeats itself. |
+| `job.ts` | A run with a deadline: the clock the model is shown. |
+| `tool.ts` | What a tool is: its schema, its call, its result. |
+| `state.ts`, `saved-items.ts` | The conversation as it is saved and replayed. |
+| `responses-api.ts`, `sse.ts` | The request to the model API and the stream read back. |
+| `server-items.ts`, `shell-items.ts` | Reading tool output that a model API produced on its own side. |
+
+### `src/providers/`: the models
+
+The loop speaks one wire format. Each adapter turns that request into its API's and the answer back.
+
+| File | What it holds |
+| --- | --- |
+| `anthropic.ts` | Anthropic's Messages API. |
+| `openai-chat.ts` | Any OpenAI-compatible `/chat/completions` endpoint. |
+| `polytrope.ts` | Polytrope's gateway, on your account's balance. |
+| `prices.ts` | Model prices, for `/cost` and `--budget`. |
+| `shared.ts` | What the adapters share: refusals, waiting out a rate limit. |
+
+### `src/tools/`: what the agent can do
+
+| File | What it holds |
+| --- | --- |
+| `shell.ts` | `bash` and `bash_output`: commands, jobs that outlive their wait, their logs. |
+| `files.ts` | `read`, `edit` and `write`. |
+| `env.ts` | What the tools share, and the environment a command gets, with every secret left out. |
+
+### `src/safety/`: the hold on every command
+
+[SECURITY.md](../SECURITY.md) says what this protects and what it does not.
+
+| File | What it holds |
+| --- | --- |
+| `sandbox.ts` | The sandbox: bubblewrap on Linux, Seatbelt on macOS. |
+| `seccomp.ts` | The system-call filter the Linux sandbox installs. |
+| `proxy.ts` | The network proxy commands go through: registries and the hosts you allowed. |
+| `containment.ts` | One per session: decides what runs, what asks, what is refused. |
+| `hands.ts` | Keeping commands off files that hold your uncommitted work. |
+| `policy.ts`, `programs.ts` | Which folders are projects, and which system programs Stellarator itself may run. |
+| `ask.ts` | What a card asks. |
+| `redact.ts` | Taking keys out of text before it is shown or saved. |
+
+### `src/session/`: what is kept on disk
+
+| File | What it holds |
+| --- | --- |
+| `session.ts` | A folder per session: the conversation, the events, the copies `/rewind` restores. |
+| `permissions.ts` | The answers you gave "always", and the repository the session trusts. |
+| `sources.ts` | Where the session's context came from (files and addresses outside the project). |
+| `redact.ts`, `export.ts` | Redacting what is saved, and `stellarator export`. |
+
+### `src/polytrope/`: the Polytrope account
+
+| File | What it holds |
+| --- | --- |
+| `account.ts`, `credentials.ts` | Signing in with a device code, and keeping the token in the keychain. |
+| `api.ts` | The calls to Polytrope's API. |
+| `agents.ts` | Your hosted agents: sending a message, following a run, answering its cards. |
+| `commands.ts` | `login`, `logout`, `whoami`, `models`, `agents`, `agent`. |
+
+### `src/tui/`: the interface
+
+| File | What it holds |
+| --- | --- |
+| `index.ts` | The entry: starts the full-screen view or plain mode. |
+| `store.ts` | Everything on screen as one state, and how each event changes it. |
+| `commands.ts` | The slash commands. |
+| `view/` | The screen itself, in Ink: transcript, live region, input, cards, pickers, keys. |
+| `plain.ts` | Plain mode, for screen readers, logs and pipes. |
+| `editor.ts`, `external.ts`, `clipboard.ts` | The input's text and cursor, `ctrl+g`'s editor, pictures and `/copy`. |
+| `markdown.ts`, `highlight.ts`, `diff.ts`, `text.ts`, `theme.ts` | Drawing replies, code and diffs. |
+| `doctor.ts`, `review.ts`, `demo.ts` | `/doctor`, `/review` and `--demo`. |
+| `files.ts`, `fuzzy.ts`, `git.ts` | The `@` finder and the branch on the status line. |
+
+## Outside `src/`
+
+| Path | What it holds |
+| --- | --- |
+| `test/` | The tests, one folder per source folder. `test/injection.test.ts` runs hostile inputs against the real sandbox. |
+| `release/` | Building the binaries, the installer, the npm packages. See [release/README.md](../release/README.md). |
+| `.github/workflows/` | `test.yml` on every push; `release.yml` on a version tag. |
