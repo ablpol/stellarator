@@ -890,12 +890,14 @@ test('a plain --demo takes its sample project away when it leaves', async () => 
 const PTY = fileURLToPath(new URL('pty.py', import.meta.url))
 
 test('pty.py ignores a malformed resize line and still applies the next one', async () => {
-  // The command prints the size it is told of, so the resize is seen from inside.
+  // The command prints the size it is told of, so the resize is seen from inside. It writes with os.write:
+  // a resize sends the signal twice (the terminal's own, and pty.py's), and a print the second one interrupts
+  // raises "reentrant call" and ends the command with 1.
   const t = openTerminal([
     'python3',
     '-c',
     'import os, signal, sys\n' +
-      'signal.signal(signal.SIGWINCH, lambda *_: print("size", *os.get_terminal_size(0), flush=True))\n' +
+      'signal.signal(signal.SIGWINCH, lambda *_: os.write(1, b"size %d %d\\n" % tuple(os.get_terminal_size(0))))\n' +
       'print("ready", flush=True)\n' +
       'sys.stdin.readline()',
   ])

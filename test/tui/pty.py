@@ -85,9 +85,10 @@ def main():
                 break
             try:
                 write_all(1, data)
-            except BrokenPipeError:
-                # Whoever read the output is gone: the terminal is closed as a window is, and the
-                # command, hung up, is still waited for below.
+            except OSError:
+                # Whoever read the output is gone (a broken pipe; on macOS, where Node gives a
+                # socket, also "Socket is not connected"): the terminal is closed as a window is,
+                # and the command, hung up, is still waited for below.
                 hang_up()
                 os.close(master)
                 break
