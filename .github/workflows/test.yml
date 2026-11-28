@@ -57,35 +57,12 @@ jobs:
             },
           })
           EOF
-          echo "=== open flags"
-          cat > /tmp/flags.cjs <<'EOF'
-          const fs = require('fs'), c = fs.constants, ANY = 0x20000000
-          fs.rmSync('/private/tmp/of', { recursive: true, force: true })
-          fs.mkdirSync('/private/tmp/of/d', { recursive: true })
-          fs.writeFileSync('/private/tmp/of/f', 'x'); fs.writeFileSync('/private/tmp/of/d/f', 'y')
-          fs.symlinkSync('/private/tmp/of/f', '/private/tmp/of/lnk'); fs.symlinkSync('/private/tmp/of/d', '/private/tmp/of/dl')
-          for (const [name, fl] of [['NOFOLLOW|ANY', c.O_NOFOLLOW | ANY], ['ANY', ANY], ['ANY|NONBLOCK|NOCTTY', ANY | c.O_NONBLOCK | c.O_NOCTTY], ['NOFOLLOW', c.O_NOFOLLOW]])
-            for (const p of ['/private/tmp/of/f', '/private/tmp/of/lnk', '/private/tmp/of/dl/f', '/tmp/of/f'])
-              try { fs.closeSync(fs.openSync(p, c.O_RDONLY | fl)); console.log(name, p, 'ok') } catch (e) { console.log(name, p, e.code) }
-          EOF
-          node /tmp/flags.cjs
-          echo "=== fstat on an output file in a hidden place"
-          mkdir -p /private/tmp/hid
-          P='(version 1)(allow default)(deny file-read* (subpath "/private/tmp/hid"))'
-          P2="$P"'(allow file-read-metadata (literal "/private/tmp/hid/out"))'
-          N=$(which node)
-          sandbox-exec -p "$P" /bin/cat /etc/shells > /private/tmp/hid/out 2> /private/tmp/hid/err; echo "cat, refused: exit $?"; head -2 /private/tmp/hid/err
-          sandbox-exec -p "$P" /bin/echo hello > /private/tmp/hid/out 2> /private/tmp/hid/err; echo "echo, refused: exit $? wrote $(wc -c < /private/tmp/hid/out)"
-          sandbox-exec -p "$P" "$N" -e 'console.log(1)' > /private/tmp/hid/out 2> /private/tmp/hid/err; echo "node, refused: exit $?"; head -3 /private/tmp/hid/err
-          sandbox-exec -p "$P2" /bin/cat /etc/shells > /private/tmp/hid/out 2> /private/tmp/hid/err; echo "cat, metadata allowed: exit $? wrote $(wc -c < /private/tmp/hid/out)"; head -2 /private/tmp/hid/err
-          sandbox-exec -p "$P2" "$N" -e 'console.log(1)' > /private/tmp/hid/out 2> /private/tmp/hid/err; echo "node, metadata allowed: exit $? wrote $(cat /private/tmp/hid/out)"; head -3 /private/tmp/hid/err
-          sandbox-exec -p "$P2" /bin/cat /private/tmp/hid/out > /dev/null 2>&1; echo "reading it, metadata allowed: exit $? (must not be 0)"
-          echo "=== the whole suite, with the two fixes"
-          npx vitest run --config vitest.diag.config.ts > /tmp/suite.txt 2>&1
-          grep -E "^ (Test Files|     Tests)|Test Files |Tests  " /tmp/suite.txt | tail -3
-          grep -E "^ (❯|×) |^   (❯|×) |^     (×) |^       (×) |×" /tmp/suite.txt | grep -E "×|❯ test/" | cut -c1-200 | head -150
-          echo "=== first lines of each failure"
-          awk '/^ FAIL /{n=5} n>0{print; n--}' /tmp/suite.txt | grep -vE '^\s*$|^[-+] (Expected|Received)$' | cut -c1-600 | head -420
+          echo "=== the whole suite"
+          NO_COLOR=1 npx vitest run --config vitest.diag.config.ts > /tmp/suite.txt 2>&1
+          grep -E "Test Files |Tests  " /tmp/suite.txt | tail -3
+          grep -E "^ +(×|❯) " /tmp/suite.txt | cut -c1-220 | head -200
+          echo "=== failures, whole"
+          awk '/Failed Tests/{f=1} f' /tmp/suite.txt | grep -vE '^\s*$' | cut -c1-2500 | head -6000
           exit 1
       - run: bun run test
         env:

@@ -306,7 +306,9 @@ describe('seatbeltProfile: what a command may do (MAC-1, MAC-2, MAC-3, MAC-8, MA
     expect(allowed(held, 'file-read-data', output)).toBe(false)
     expect(allowed(held, 'file-read-metadata', `${sessions}/s1/shell/job-0.log`)).toBe(false)
     const { output: _, ...without } = base
-    expect(allowed(seatbeltProfile({ ...without, hidden }), 'file-read-metadata', output)).toBe(false)
+    expect(allowed(seatbeltProfile({ ...without, hidden }), 'file-read-metadata', output)).toBe(
+      false,
+    )
   })
 
   it('writes the project, /tmp and the temporary directory, but no .git and nothing in the Stellarator folder', () => {
