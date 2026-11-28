@@ -25,8 +25,10 @@ fi
 pass=0; fail=0
 ok() { pass=$((pass + 1)); }
 no() { fail=$((fail + 1)); echo "FAIL $1"; }
-has() { if printf '%s' "$3" | grep -qF -- "$2"; then ok; else no "$1: expected '$2' in: $3"; fi; }
-lacks() { if printf '%s' "$3" | grep -qF -- "$2"; then no "$1: did not expect '$2' in: $3"; else ok; fi; }
+# grep reads all of it: with -q it leaves at its first match, printf's next line then breaks the pipe,
+# and under pipefail a text that is there counts as missing.
+has() { if printf '%s' "$3" | grep -F -- "$2" >/dev/null; then ok; else no "$1: expected '$2' in: $3"; fi; }
+lacks() { if printf '%s' "$3" | grep -F -- "$2" >/dev/null; then no "$1: did not expect '$2' in: $3"; else ok; fi; }
 is() { if [ "$2" = "$3" ]; then ok; else no "$1: expected '$3', got '$2'"; fi; }
 
 TARGETS="linux-x64 linux-arm64 linux-x64-musl linux-arm64-musl darwin-x64 darwin-arm64"
