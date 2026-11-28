@@ -67,6 +67,8 @@ export interface Guard {
   spec(o: {
     cwd: string
     writableFile: string
+    /** The file the command's output goes to (sandbox.ts). */
+    output?: string
     argv: string[]
     env: NodeJS.ProcessEnv
     /** The person's files this command may not change (hands.ts). */

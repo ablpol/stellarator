@@ -158,6 +158,24 @@ test("a job's directory file replaced by a link is not followed, and its target 
   expect(shell.cwd()).toBe(project)
 })
 
+test("a sandboxed command's spec names the file its output goes to: macOS lets the command ask what that file is", async () => {
+  const spec: Guard['spec'] = (c) => ({
+    file: '/bin/sh',
+    args: ['-c', `echo "output=${c.output}"`],
+    env: { PATH: '/usr/bin:/bin' },
+    fds: [],
+  })
+  const stateDir = join(root, 'state-output')
+  shell = shellTools({ cwd: project, stateDir, guard: guardOf({ how: 'sandbox', spec }) })
+  const fn = shell.tools.find((t) => t.function.name === 'bash')?.function
+  if (!fn) throw new Error('no bash')
+  const out = (await fn.execute?.(fn.inputSchema.parse({ command: 'true' }), {
+    callId: 'c',
+    signal: new AbortController().signal,
+  })) as string
+  expect(out).toContain(`output=${join(stateDir, 'job-1.log')}\n`)
+})
+
 test('an outside command gets no library or module path a sandboxed command could plant into (review of group 5)', async () => {
   process.env.LD_PRELOAD = join(project, 'evil.so')
   process.env.LD_LIBRARY_PATH = `:/usr/lib:${project}:lib`

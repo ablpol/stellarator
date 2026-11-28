@@ -823,6 +823,7 @@ export function shellTools(env: ToolEnv): {
           spec = guard.spec({
             cwd: dir,
             writableFile: cwdOf,
+            output: log,
             argv: ['bash', '-c', START, '_', cwdOf, command],
             env: commandEnv(),
             ...(protect.length > 0 && { protect }),
