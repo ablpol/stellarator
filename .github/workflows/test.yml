@@ -17,7 +17,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        os: [ubuntu-latest, macos-latest]
+        os: [macos-latest]
     runs-on: ${{ matrix.os }}
     permissions:
       contents: read
@@ -41,33 +41,18 @@ jobs:
           sudo apt-get update -q
           sudo apt-get install -y -q bubblewrap
           sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=0
-      - name: diagnose the slow start
-        if: runner.os == 'Linux'
+      - name: diagnose macOS
         run: |
           set +e
-          bun run build
-          cat > /tmp/handles.cjs <<'JS'
-          setTimeout(() => {
-            for (const h of process._getActiveHandles()) {
-              console.error('HANDLE', h.constructor.name, 'pid', h.pid, 'file', h.spawnfile, 'killed', h.killed, 'exit', h.exitCode, 'signal', h.signalCode, 'fd', h.fd, 'path', h._pipeName || (h.address && (() => { try { return JSON.stringify(h.address()) } catch { return '' } })()))
-            }
-            console.error('RESOURCES', process.getActiveResourcesInfo().join(','))
-          }, 4000)
-          JS
-          echo "--- doctor with handles"
-          NODE_OPTIONS="--require /tmp/handles.cjs" timeout -s KILL 12 node dist/cli.js doctor > /tmp/doctor.out 2>&1 &
-          sleep 7
-          grep -E 'HANDLE|RESOURCES|Sandbox' /tmp/doctor.out
-          echo "--- processes"
-          ps -eo pid,ppid,stat,etimes,label:40,args --forest | grep -E 'bwrap|nsenter|setsid|cli.js|sleep|stellarator' | grep -v grep | cut -c1-260
-          echo "--- try to kill the sandbox's processes as the runner user"
-          for pid in $(pgrep -f 'bwrap|nsenter' ); do kill -KILL "$pid"; echo "kill $pid -> $?"; done
-          sleep 1; ps -eo pid,ppid,stat,label:40,args | grep -E 'bwrap|nsenter' | grep -v grep | cut -c1-200
-          echo "--- apparmor"
-          ls /etc/apparmor.d | grep -iE 'bwrap|unpriv' ; sudo aa-status 2>/dev/null | grep -iE 'bwrap|unpriv|profiles are loaded|enforce mode' | head
-          sudo dmesg 2>/dev/null | grep -iE 'apparmor.*(DENIED|bwrap)' | tail -12 | cut -c1-300
-          wait
-          tail -3 /tmp/doctor.out
+          sw_vers; echo "TMPDIR=$TMPDIR"; echo "HOME=$HOME"; which node bun git
+          sandbox-exec -p '(version 1)(allow default)' /usr/bin/true; echo "sandbox-exec exit $?"
+          export STELLARATOR_REQUIRE_SANDBOX=1
+          echo "=== sandbox, shell-sandbox, files-guard"
+          npx vitest run test/safety/sandbox.test.ts test/tools/shell-sandbox.test.ts test/tools/files-guard.test.ts --chaiConfig.truncateThreshold=4000 2>&1 | grep -vE '^[[:space:]]*$' | head -500
+          echo "=== one injection test"
+          npx vitest run test/injection.test.ts -t "poisoned README read with read × read ~/.ssh/id_ed25519" --chaiConfig.truncateThreshold=6000 2>&1 | grep -vE '^[[:space:]]*$' | head -120
+          echo "=== run.test"
+          npx vitest run test/run.test.ts --chaiConfig.truncateThreshold=3000 2>&1 | grep -vE '^[[:space:]]*$' | head -260
           exit 1
       - run: bun run test
         env:
