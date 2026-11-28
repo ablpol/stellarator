@@ -94,10 +94,13 @@ const REQUEST_LIMIT_MS = 360_000
 
 /**
  * How long one request may take in all, every try included: `timeoutMs`, plus `TOKEN_MS` for each
- * output token it may write, up to `REQUEST_LIMIT_MS`; never less than `timeoutMs` itself.
+ * output token it may write, up to `mostMs`; never less than `timeoutMs` itself.
  */
-export const requestLimitMs = (timeoutMs: number, maxOutputTokens: number) =>
-  Math.max(timeoutMs, Math.min(timeoutMs + maxOutputTokens * TOKEN_MS, REQUEST_LIMIT_MS))
+export const requestLimitMs = (
+  timeoutMs: number,
+  maxOutputTokens: number,
+  mostMs = REQUEST_LIMIT_MS,
+) => Math.max(timeoutMs, Math.min(timeoutMs + maxOutputTokens * TOKEN_MS, mostMs))
 
 export interface PostOptions {
   baseUrl: string
@@ -111,6 +114,8 @@ export interface PostOptions {
    * request, every try included, ends at `requestLimitMs` of it and the body's `max_output_tokens`.
    */
   timeoutMs: number
+  /** The whole request's limit, when the caller sets its own in place of that. */
+  limitMs?: number
   /** Every frame as sent, awaited in order. */
   onEvent(event: ResponseEvent): Promise<void>
   sleep?(ms: number): Promise<void>
@@ -223,7 +228,8 @@ async function readAnswer(
  */
 export async function postResponse(options: PostOptions): Promise<WireResponse> {
   const tokens = options.body.max_output_tokens
-  const limitMs = requestLimitMs(options.timeoutMs, typeof tokens === 'number' ? tokens : 0)
+  const limitMs =
+    options.limitMs ?? requestLimitMs(options.timeoutMs, typeof tokens === 'number' ? tokens : 0)
   // Only a data frame restarts it: OpenRouter's keep-alive comments go on while a provider hangs.
   const silence = new AbortController()
   const idle = setTimeout(

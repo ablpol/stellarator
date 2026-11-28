@@ -16,13 +16,14 @@ import {
   type ResponseEvent,
   ResponsesError,
   type ResponsesPart,
+  requestLimitMs,
   runLoop,
   type ToolEnd,
   compactAt as windowCompactAt,
 } from './engine/index.js'
 import { type FunctionTool, ImageResult, ToolError } from './engine/tool.js'
 import { machineFacts, projectInstructions, stellaratorHome, systemPrompt } from './prompt.js'
-import { priceOf, shortModel } from './providers/prices.js'
+import { KNOWN_MODELS, priceOf, shortModel } from './providers/prices.js'
 import type { Send } from './providers/shared.js'
 import { type Asker, headlessAsker } from './safety/ask.js'
 import { type Containment, type Guard, openContainment } from './safety/containment.js'
@@ -53,11 +54,22 @@ export interface Step {
 }
 
 const STEPS = 200
-const MAX_OUTPUT_TOKENS = 32_000
 /** Room for a provider's rate-limit waits, which only data frames, not waits, count against. */
 const REQUEST_TIMEOUT_MS = 180_000
 /** The address the loop posts to: the provider's `send` answers it and goes where it is set to. */
 const LOOP_URL = 'https://provider.local'
+
+/**
+ * The most one reply may write: 64,000 tokens on a current model asked of Anthropic's API (the id
+ * as Anthropic spells it), which all write that many (the claude-api skill's model table, read
+ * 2026-11-28), else 32,000: Polytrope's gateway takes no more, and another endpoint refuses more
+ * than its model writes. Haiku 4.5 keeps 32,000: its 200,000-token
+ * window does not hold the 160,000 compaction waits for and 64,000 more. A reply the limit cuts in
+ * the middle of a call loses the call. In a run of 89 Terminal-Bench tasks (2026-11-28, Haiku 5.5,
+ * the limit not applied) six of 1,703 replies passed 32,000 tokens and none 64,000.
+ */
+export const maxOutputOf = (model: string): number =>
+  KNOWN_MODELS.includes(model) && model !== 'claude-haiku-4-5' ? 64_000 : 32_000
 
 /**
  * Compaction at 90,000 tokens for a model whose price steps up at 100,000, else at 160,000; with
@@ -537,10 +549,16 @@ async function turnWith(o: TurnOptions, opening: Promise<Containment | null>): P
     request: () => ({
       model: o.model,
       ...(o.effort && { reasoning: { effort: o.effort } }),
-      maxOutputTokens: MAX_OUTPUT_TOKENS,
+      maxOutputTokens: maxOutputOf(o.model),
     }),
     send: o.send,
     requestTimeoutMs: REQUEST_TIMEOUT_MS,
+    // No 360 s bound here: a reply of 64,000 tokens took 278 s in that run, and slower models write.
+    requestLimitMs: requestLimitMs(
+      REQUEST_TIMEOUT_MS,
+      maxOutputOf(o.model),
+      Number.POSITIVE_INFINITY,
+    ),
     maxSteps: o.side ? 0 : (o.maxSteps ?? (job ? JOB_MAX_STEPS : STEPS)),
     capUsd: o.budgetUsd,
     spentUsd: () => spent + (o.spentElsewhere?.() ?? 0),

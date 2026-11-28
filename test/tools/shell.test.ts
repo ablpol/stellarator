@@ -367,3 +367,18 @@ test('kill ends every job at once, with no grace', async () => {
   await pause(200)
   expect(groupAlive(pidOf(out))).toEqual([])
 })
+
+// The shell's own command line holds nothing of the command. With the command there, the model's
+// `pkill -f <text>` matched the shell running it and ended the command itself, and `pgrep -f` counted it
+// (a benchmark run lost its sampler this way, 2026-11-28).
+test('a command that finds or ends processes by a pattern in its own text does not match itself', async () => {
+  const found = await call('bash', {
+    command: 'echo "found $(pgrep -f zzmarker9417 | wc -l | tr -d " ")"',
+  })
+  expect(found).toBe('exit code: 0\nfound 0\n')
+  const out = await call('bash', {
+    command: "sleep 300.417 & pkill -f 'sleep 300.417'; wait; echo survived",
+  })
+  expect(out).toMatch(/^exit code: 0\n/)
+  expect(out).toContain('survived')
+})

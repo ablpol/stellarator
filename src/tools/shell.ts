@@ -56,20 +56,22 @@ const SETTLE_MS = 300
 /**
  * One job's shell. The EXIT trap is written with the file it writes the directory to ($1, the
  * job's own) already in it, since the command may change $1. A job stopped by a signal ends with
- * the signal's exit code, as in a terminal. The command is the second argument, run by eval once
- * the arguments are cleared.
+ * the signal's exit code, as in a terminal. The command comes in a variable (COMMAND_VAR), taken
+ * out of the environment before it runs, and never as an argument: with its text on the shell's own
+ * command line, the command's `pkill -f <text>` ended the shell running it and `pgrep -f` counted it.
  */
+const COMMAND_VAR = 'STELLARATOR_COMMAND'
 const START =
   'trap "c=\\$?; (umask 077; pwd > $(printf %q "$1")) 2>/dev/null; exit \\$c" EXIT; ' +
   "trap 'exit 143' TERM; trap 'exit 130' INT; trap 'exit 129' HUP; " +
-  '__command=$2; set --; eval "$__command"'
+  `__command=$${COMMAND_VAR}; unset ${COMMAND_VAR}; set --; eval "$__command"`
 
 /**
- * START for a command outside the sandbox with a guard: it runs only in the folder the guard judged ($3, a real
+ * START for a command outside the sandbox with a guard: it runs only in the folder the guard judged ($2, a real
  * path). Node changes to the folder by name, so a link swapped in after the check would move it elsewhere.
  */
 const START_CHECKED =
-  '[ "$(pwd -P)" = "$3" ] || { echo "The folder $3 changed after it was checked; the command did not run." >&2; exit 126; }; ' +
+  '[ "$(pwd -P)" = "$2" ] || { echo "The folder $2 changed after it was checked; the command did not run." >&2; exit 126; }; ' +
   START
 
 /** The real path, in the on-disk letter case on macOS (as `pwd -P` gives it), or the path when it has none. */
@@ -824,8 +826,8 @@ export function shellTools(env: ToolEnv): {
             cwd: dir,
             writableFile: cwdOf,
             output: log,
-            argv: ['bash', '-c', START, '_', cwdOf, command],
-            env: commandEnv(),
+            argv: ['bash', '-c', START, '_', cwdOf],
+            env: { ...commandEnv(), [COMMAND_VAR]: command },
             ...(protect.length > 0 && { protect }),
           })
         } catch (error) {
@@ -852,17 +854,17 @@ export function shellTools(env: ToolEnv): {
               env: spec.env,
             })
           : guard
-            ? spawn(outsideBash as string, ['-c', START_CHECKED, '_', cwdOf, command, dir], {
+            ? spawn(outsideBash as string, ['-c', START_CHECKED, '_', cwdOf, dir], {
                 cwd: dir,
                 detached: true,
                 stdio: ['ignore', fd, fd],
-                env: outsideEnv(commandEnv(), realOr(env.cwd)),
+                env: { ...outsideEnv(commandEnv(), realOr(env.cwd)), [COMMAND_VAR]: command },
               })
-            : spawn('bash', ['-c', START, '_', cwdOf, command], {
+            : spawn('bash', ['-c', START, '_', cwdOf], {
                 cwd: dir,
                 detached: true,
                 stdio: ['ignore', fd, fd],
-                env: commandEnv(),
+                env: { ...commandEnv(), [COMMAND_VAR]: command },
               })
       } finally {
         closeSync(fd)
