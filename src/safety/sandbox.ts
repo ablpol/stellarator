@@ -872,6 +872,9 @@ async function openBwrap(
     } catch {
       // No one left in the group.
     }
+    // Where that signal does not reach the bridge it leaves by itself within a second; its pipes
+    // must not hold this program open until then.
+    for (const stream of keeper.stdio) stream?.destroy()
     await exited
     for (const fd of [userNs, netNs]) if (fd !== undefined) closeSync(fd)
     userNs = netNs = undefined

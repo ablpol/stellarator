@@ -1117,8 +1117,8 @@ exec ${real} "\${args[@]}"
       } finally {
         SYSTEM_DIRS.shift()
       }
-      // Ended at once (gone, or dead and not yet reaped), not after its own check a second later:
-      // the program that closed the sandbox is about to leave.
+      // Ended (gone, or dead and not yet reaped) by the close's signal, or where that does not reach
+      // it (GitHub's Ubuntu runner, 2026-11-28) by its own check within a second.
       const running = (pid: string) => {
         try {
           const stat = readFileSync(`/proc/${pid}/stat`, 'utf8')
@@ -1126,6 +1126,10 @@ exec ${real} "\${args[@]}"
         } catch {
           return false
         }
+      }
+      const until = Date.now() + 3000
+      while (bridge.some(running) && Date.now() < until) {
+        await new Promise((done) => setTimeout(done, 50))
       }
       expect(bridge.filter(running)).toEqual([])
     })
