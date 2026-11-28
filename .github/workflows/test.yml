@@ -42,6 +42,7 @@ jobs:
           sudo apt-get install -y -q bubblewrap
           sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=0
       - name: diagnose macOS
+        timeout-minutes: 25
         run: |
           set +e
           sw_vers; echo "TMPDIR=$TMPDIR"; echo "HOME=$HOME"; which node bun git
@@ -57,28 +58,6 @@ jobs:
             },
           })
           EOF
-          echo "=== programs"
-          for p in bash perl python3 truncate setsid timeout gtimeout; do echo "$p: $(which -a $p | tr '\n' ' ')"; done
-          bash --version | head -1; /bin/bash --version | head -1
-          echo "=== a link to a folder: hard link (ln -P), rename over it"
-          rm -rf /tmp/lk && mkdir -p /tmp/lk/d && cd /tmp/lk && ln -s d l
-          ln -P l k; echo "ln -P exit $?"; ls -l | cut -c1-80
-          ln -s d n && mv -h n l; echo "mv -h exit $?"
-          cd "$GITHUB_WORKSPACE"
-          echo "=== 127.0.0.3"
-          curl -sS -m 3 -o /dev/null http://127.0.0.3:9/; echo "curl 127.0.0.3 exit $?"
-          curl -sS -m 3 -o /dev/null http://[::1]:9/; echo "curl ::1 exit $?"
-          echo "=== setsid refused by a profile?"
-          sandbox-exec -p '(version 1)(allow default)' perl -MPOSIX -e 'my $r = setsid(); print "plain: ", (defined $r ? $r : "undef $!"), "\n"'
-          sandbox-exec -p '(version 1)(allow default)(deny syscall-unix (syscall-number SYS_setsid))' perl -MPOSIX -e 'my $r = setsid(); print "denied: ", (defined $r ? $r : "undef $!"), "\n"'; echo "exit $?"
-          sandbox-exec -p '(version 1)(allow default)(deny syscall-unix (syscall-number SYS_setsid) (syscall-number SYS_setpgid))' perl -MPOSIX -e 'my $r = setsid(); print "denied both: ", (defined $r ? $r : "undef $!"), "\n"; my $q = setpgid(0, 0); print "setpgid: ", (defined $q ? $q : "undef"), " $!\n"'; echo "exit $?"
-          echo "=== ctrl+z: does the shell get the terminal back when its job stops itself?"
-          for sh in /bin/bash /bin/zsh /bin/sh; do
-            echo "--- $sh"
-            ( sleep 3; ps -axo pid,ppid,pgid,tpgid,stat,command | grep -E "SIGTSTP|pty.py" | grep -v grep | cut -c1-150 > /tmp/ps.txt ) &
-            ( sleep 5; echo; sleep 2 ) | python3 test/tui/pty.py 80 24 -- "$sh" -c 'set -m; "$0" -e "setTimeout(() => { process.kill(process.pid, \"SIGTSTP\"); console.log(\"resumed\") }, 500)"; echo "shell has the terminal"; read line; fg; echo done' "$(which node)" 2>&1 | cat -v | head -12
-            wait; cat /tmp/ps.txt
-          done
           echo "=== the whole suite"
           cat > /tmp/patch.cjs <<'EOF'
           const fs = require('fs')
@@ -110,6 +89,19 @@ jobs:
           bash release/test/build.test.sh > /tmp/rel2.txt 2>&1; echo "build.test.sh exit $?"; tail -15 /tmp/rel2.txt
           /bin/bash release/test/install.test.sh > /tmp/rel3.txt 2>&1; echo "install.test.sh exit $?"; tail -15 /tmp/rel3.txt
           bash release/test/mirror.test.sh > /tmp/rel4.txt 2>&1; echo "mirror.test.sh exit $?"; tail -15 /tmp/rel4.txt
+          echo "=== ctrl+z: does the shell get the terminal back when its job stops itself?"
+          try() {
+            echo "--- $*"
+            ( sleep 6; echo; sleep 3 ) | python3 test/tui/pty.py 80 24 -- "$@" 'set -m; "$0" -e "setTimeout(() => { process.kill(process.pid, \"SIGTSTP\"); console.log(\"resumed\") }, 500)"; echo "shell has the terminal"; read line; fg; echo done' "$(which node)" > /tmp/cz.txt 2>&1 &
+            w=$!
+            sleep 12
+            kill $w 2>/dev/null; sleep 1; kill -9 $w 2>/dev/null
+            pkill -9 -f SIGTSTP 2>/dev/null
+            cat -v /tmp/cz.txt | head -12
+          }
+          try /bin/bash --noprofile --norc -i -c
+          try /bin/zsh -f -c
+          try /bin/zsh -f -i -c
           exit 1
       - run: bun run test
         env:

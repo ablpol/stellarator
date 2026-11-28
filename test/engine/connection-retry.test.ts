@@ -164,3 +164,34 @@ describe("the providers pass Bun's refused connection on for the loop to try aga
     expect(net.calls()).toBe(2)
   })
 })
+
+describe('an answer that goes silent', () => {
+  // A provider's stream listens to `request.signal`, which stops following the signal it was made from once the
+  // Request itself is collected (Node 24, measured). So the send here never hears the signal at all.
+  const silent: Send = async () =>
+    new Response(new ReadableStream<Uint8Array>(), {
+      headers: { 'content-type': 'text/event-stream' },
+    })
+  const post = (signal: AbortSignal, timeoutMs: number) =>
+    postResponse({
+      baseUrl: 'http://loop.test',
+      apiKey: 'k',
+      body: {},
+      send: silent,
+      signal,
+      timeoutMs,
+      onEvent: async () => {},
+    })
+
+  test('ends with the timeout, whether or not the send hears the signal', async () => {
+    const error = await post(new AbortController().signal, 50).catch((e) => e)
+    expect(error).toMatchObject({ name: 'TimeoutError' })
+  }, 2_000)
+
+  test("ends with the caller's reason when the caller stops it", async () => {
+    const stop = new AbortController()
+    const reason = new Error('the run was stopped')
+    setTimeout(() => stop.abort(reason), 20)
+    await expect(post(stop.signal, 5_000)).rejects.toBe(reason)
+  }, 2_000)
+})

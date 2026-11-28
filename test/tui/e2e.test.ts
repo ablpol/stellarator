@@ -629,9 +629,23 @@ test('ctrl+g: an editor that changes nothing, or fails, leaves the draft and its
 test('ctrl+z: stopped in a shell with job control, its modes put back; fg draws it again and typing works', async () => {
   // A shell with job control, as a person's is: the interface gets a group of its own, and when it
   // stops the shell takes the terminal back, says so, and waits for a line before running fg.
+  // Interactive (-i), as a person's is too: the bash 3.2 a Mac ships never hears that its job stopped
+  // when it is not, `set -m` or no.
   const script = `set -m; "$0" "$@"; echo "shell has the terminal"; read line; fg`
   const t = openTerminal(
-    ['bash', '-c', script, process.execPath, CLI, '--demo', '--cwd', project],
+    [
+      'bash',
+      '--noprofile',
+      '--norc',
+      '-i',
+      '-c',
+      script,
+      process.execPath,
+      CLI,
+      '--demo',
+      '--cwd',
+      project,
+    ],
     {
       kitty: true,
       env: {
