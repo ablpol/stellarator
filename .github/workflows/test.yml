@@ -41,57 +41,6 @@ jobs:
           sudo apt-get update -q
           sudo apt-get install -y -q bubblewrap
           sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=0
-      - name: diagnose macOS
-        if: runner.os == 'macOS'
-        timeout-minutes: 25
-        run: |
-          set +e
-          sw_vers; echo "TMPDIR=$TMPDIR"; echo "HOME=$HOME"; which node bun git
-          sandbox-exec -p '(version 1)(allow default)' /usr/bin/true; echo "sandbox-exec exit $?"
-          export STELLARATOR_REQUIRE_SANDBOX=1
-          cat > vitest.diag.config.ts <<'EOF'
-          import { configDefaults, defineConfig } from 'vitest/config'
-          export default defineConfig({
-            test: {
-              include: ['test/**/*.test.{ts,tsx}'],
-              exclude: [...configDefaults.exclude, 'test/binary/**'],
-              chaiConfig: { truncateThreshold: 6000 },
-            },
-          })
-          EOF
-          echo "=== the whole suite"
-          NO_COLOR=1 npx vitest run --config vitest.diag.config.ts --reporter=verbose > /tmp/suite.txt 2>&1
-          grep -E "Test Files |Tests  " /tmp/suite.txt | tail -3
-          echo "=== failed and slow"
-          grep -E "^ +(×|✗|FAIL) |[0-9]{4,}ms" /tmp/suite.txt | cut -c1-260 | head -120
-          echo "=== failures, whole"
-          awk '/Failed Tests/{f=1} f' /tmp/suite.txt | grep -vE '^\s*$' | cut -c1-2500 | head -2000
-          echo "=== the lock race, six times"
-          for i in 1 2 3 4 5 6; do
-            NO_COLOR=1 npx vitest run --config vitest.diag.config.ts test/session/session.test.ts -t "two processes taking over" > /tmp/lock.txt 2>&1
-            grep -E "Tests  " /tmp/lock.txt; awk '/Failed Tests/{f=1} f' /tmp/lock.txt | grep -vE '^\s*$' | cut -c1-1500 | head -40
-          done
-          echo "=== evidence: a child that left its group, after a person_files command's call returned"
-          cat > /tmp/patch.cjs <<'EOF'
-          const fs = require('fs')
-          const f = 'test/tools/shell-session.test.ts'
-          const text = fs.readFileSync(f, 'utf8')
-          const at = 'expect(out).toMatch(/stopped when its call returned/)'
-          if (!text.includes(at)) throw new Error('no anchor')
-          fs.writeFileSync(f, text.replaceAll(at, 'expect(typeof out).toBe("string")'))
-          EOF
-          cp test/tools/shell-session.test.ts /tmp/shell-session.orig
-          node /tmp/patch.cjs
-          NO_COLOR=1 npx vitest run --config vitest.diag.config.ts test/tools/shell-session.test.ts -t "leaves no child with write access" > /tmp/ev.txt 2>&1
-          cp /tmp/shell-session.orig test/tools/shell-session.test.ts
-          grep -E "Tests  " /tmp/ev.txt; awk '/Failed Tests/{f=1} f' /tmp/ev.txt | grep -vE '^\s*$' | cut -c1-900 | head -40
-          pkill -f "sleep 318"
-          echo "=== release tests"
-          node --test release/npm/*.test.mjs release/test/workflows.test.mjs > /tmp/rel1.txt 2>&1; echo "node --test exit $?"; grep -E "^not ok|^✖|^# (tests|pass|fail)|^ℹ (tests|pass|fail)|expected:|operator:" /tmp/rel1.txt | cut -c1-300 | head -40
-          bash release/test/build.test.sh > /tmp/rel2.txt 2>&1; echo "build.test.sh exit $?"; tail -15 /tmp/rel2.txt
-          /bin/bash release/test/install.test.sh > /tmp/rel3.txt 2>&1; echo "install.test.sh exit $?"; tail -15 /tmp/rel3.txt
-          bash release/test/mirror.test.sh > /tmp/rel4.txt 2>&1; echo "mirror.test.sh exit $?"; tail -15 /tmp/rel4.txt
-          exit 1
       - run: bun run test
         env:
           STELLARATOR_REQUIRE_SANDBOX: "1"
