@@ -1,0 +1,1020 @@
+#!/usr/bin/env node
+import { realpathSync, rmSync, statSync } from 'node:fs'
+import { mkdtemp, readFile } from 'node:fs/promises'
+import { tmpdir } from 'node:os'
+import { join, resolve } from 'node:path'
+import { parseArgs } from 'node:util'
+import { PolytropeError, printable } from './polytrope/api.js'
+import { type Credential, secretsOf } from './polytrope/credentials.js'
+import { stellaratorHome } from './prompt.js'
+import { priceOf, shortModel } from './providers/prices.js'
+import type { Send } from './providers/shared.js'
+import type { TurnResult } from './run.js'
+import type { AskRequest } from './safety/ask.js'
+import { secretValues } from './safety/redact.js'
+import { openSession, type Session } from './session/session.js'
+import type { Check, DoctorLive, Facts } from './tui/doctor.js'
+import { inert, truncate } from './tui/text.js'
+import { schemeFromEnv } from './tui/theme.js'
+
+// The providers, the loop and the tools are imported where they are used: loading them takes
+// longer than everything before the interface's first line, which should reach the terminal at once.
+const providers = () =>
+  Promise.all([
+    import('./providers/anthropic.js'),
+    import('./providers/openai-chat.js'),
+    import('./providers/polytrope.js'),
+  ])
+
+/** The package's version; a test holds `--version` equal to package.json's. */
+export const VERSION = '0.1.0'
+
+/** The kinds of request `--allow` may answer 'once' in a headless run. */
+const ALLOWS = [
+  'write_outside',
+  'network_host',
+  'unsandboxed',
+  'read_secret',
+  'person_files',
+] as const
+const KEYS = { anthropic: 'ANTHROPIC_API_KEY', 'openai-chat': 'OPENAI_API_KEY' } as const
+/** Stops a limit makes: the run ended without its reply, exit 2. */
+const LIMITS = new Set(['max_steps', 'max_usd', 'max_time', 'doom_loop', 'output_cap'])
+const EFFORTS = ['low', 'medium', 'high', 'xhigh', 'max']
+/**
+ * The default model, chosen for comparability and cost, not as the best coding model there is.
+ * The same-model harness tables this project measures itself against (Terminal-Bench 2.0's sample
+ * and 2.1, the "published" rows of bench/tbench/prereg-stellarator-*.json) are all on
+ * claude-haiku-5-5, so a run with the default stands beside them as it is; and it is the cheapest
+ * current Claude model ($0.10 in, $0.50 out a million tokens up to a 100K prompt, prices.ts).
+ */
+const DEFAULT_MODEL = 'anthropic/claude-haiku-5-5'
+
+const HELP = `Usage: stellarator -p <prompt> [options]
+       stellarator [options]
+       stellarator resume [id] [options]
+       stellarator export <id> [--out <path>]
+       stellarator doctor [--model <provider/model>] [--base-url <url>] [--cwd <folder>]
+       stellarator login | logout | whoami | models | agents | agent <name> <message | ->
+
+With -p, runs one turn of a coding agent in this folder: the prompt, the agent's commands and edits,
+its reply. Without it, opens the interface, where you work with the agent turn by turn; resume opens
+it on this folder's sessions, or goes on with the session <id>.
+
+  -p, --print <text>        The prompt; -p - reads it from stdin.
+  --prompt-file <path>      The prompt from a file, in place of -p.
+  --no-sandbox              Run commands without the sandbox, for containers and CI.
+  --allow <kinds>           With -p, allow what the sandbox would ask about, since no one is there
+                            to ask: write_outside, network_host, unsandboxed, read_secret,
+                            person_files (comma-separated, repeatable). Anything not allowed is refused.
+  --model <provider/model>  anthropic/<model>, openai-chat/<model> or polytrope/<model id> (run on
+                            Polytrope: stellarator models lists them); a resumed session's own, else
+                            ${DEFAULT_MODEL}.
+  --base-url <url>          The provider's address; a resumed session's own, else for anthropic
+                            ANTHROPIC_BASE_URL, else Anthropic's.
+  --effort <level>          How hard the model thinks: low, medium, high, xhigh or max; a resumed
+                            session's own by default.
+  --time <30s|10m|2h>       How long the run may work; the agent is told it in whole minutes. It is
+                            checked between rounds: a model call in flight, one more round and the
+                            final answer can pass it.
+  --budget <dollars>        The most this command may spend on the model, checked between rounds the
+                            same way (up to three calls can land past it). Priced models only.
+  --max-steps <n>           The most rounds of tool calls.
+  --output-format <format>  text (default), json (one result object) or stream-json (a line an event).
+  --continue                Go on with this folder's last session.
+  --resume <id|name>        Go on with that session: its id, or the name /rename gave it.
+  --cwd <path>              Work in that folder.
+  --plain                   The interface as plain lines, for screen readers and logs; also chosen
+                            by STELLARATOR_PLAIN=1, TERM=dumb, or input or output not a terminal.
+  --demo                    The interface with a scripted model in a sample project: no key, and no
+                            request leaves the machine.
+  --version, --help
+
+In the interface: enter sends, and while the agent works queues the message; enter on an empty line
+turns the queue into a steer, taken after the next step; up on an empty input takes the queue back to
+edit. esc stops the agent; esc twice opens /rewind, on keeping everything as it is; until the next
+turn, /rewind can undo the last rewind. /compact [what to keep] summarizes the conversation now,
+as a turn of its own that /rewind undoes; its call counts in /cost and against /budget.
+/btw <question> asks aside, even while the agent works: the answer shows dim, uses no tools, is
+never kept in the conversation, and its call counts in /cost and against /budget.
+alt+enter, ctrl+j or \\ then enter starts a new line; so does shift+enter where the terminal speaks
+the kitty keyboard protocol. / opens the commands, @ finds a file, !command
+runs a command yourself, its output sent with your next message; !!command keeps it from the agent.
+ctrl+o picks a step or thought to print; ctrl+c twice or ctrl+d leaves. ? on an empty input lists
+every key. /clear starts a new session here, keeping this one for /resume; /rename <name> names it.
+/effort <level> sets how hard the model thinks from the next turn, saved with the session; alt+p
+opens /model over what you are typing. /model lists Polytrope's models (when signed in),
+Anthropic's, the one in use and those used here before, and says what to set for a provider it
+cannot reach; each provider's key goes only to its own address. /diff lists what this session changed; enter on a file prints
+its diff against its bytes before the session.
+ctrl+r searches what you sent before, newest first; enter puts the match in the input.
+Commands run in the sandbox; what it refuses (a write outside the folder, a host, a command outside
+it) shows as a card: y once, a always for this project (where offered), n no. /sandbox says the
+sandbox's state and lists what you allowed always; enter on one forgets it.
+/plan turns plan mode on and off: the agent investigates and proposes, edit and write are not offered,
+and commands run in the sandbox with the project read-only (none run without it); /review runs in it.
+-p on a session saved in plan mode runs read-only too; /plan in the interface leaves it.
+/login names the credential in use and signs in to Polytrope with a code shown in its list (esc
+cancels); /logout signs this device out, as stellarator login and logout do.
+@path (or @path#20-45) in a message attaches the file as the read tool gives it, through the
+sandbox's read rules: a .env asks first, a refused or binary file stays a path, saying why.
+/jobs lists the jobs the agent left running (the status line counts them): show one's last 40 lines,
+or stop it (asked to end, killed after 2 s).
+/agents lists your hosted Polytrope agents; @name message sends one a message and follows its run.
+Its sends and posts show as a card: y approves, n denies; esc stops following and decides nothing.
+ctrl+_ undoes an edit; ctrl+k, ctrl+u and ctrl+w cut, ctrl+y puts it back. After esc clears the
+input, up brings it back. A long paste or a picture is one stand-in, deleted whole. ctrl+g opens
+the input in $VISUAL or $EDITOR; ctrl+z, when idle, stops it until fg. tab on a card refuses it
+with what to do instead (plain mode: n and the words).
+/copy copies the last reply, or a code block of it, as Markdown (/copy 2: the reply before): off ssh
+with pbcopy, wl-copy, xclip or xsel, else through the terminal (OSC 52, not in plain mode); with
+neither, into copy.md in the session's folder. Keys show as **** in what is copied.
+/status names the session, model, sandbox and instruction files (and whether the 32 KiB cut took
+one), the context the last call measured with an estimated split, and the session's files.
+--time and --max-steps are for -p.
+
+doctor, and /doctor in the interface, print one line per check, ✓ or ▲ with its fix: the version and
+runtime, the sandbox (and why not), the key for the model by its variable's name (never its value),
+the address, the Polytrope sign-in, the sessions folder's permissions, git, the clipboard tools,
+colours, the terminal's background answer, shift+enter (kitty keys) and $EDITOR. doctor exits 1 when
+the sandbox cannot run or the model's key (or the Polytrope sign-in) is missing, 0 otherwise.
+
+export writes a session's conversation and events, keys redacted, to ./stellarator-<id>.json or
+--out <path>, and prints the path.
+
+The key comes from ANTHROPIC_API_KEY (anthropic) or OPENAI_API_KEY (openai-chat); polytrope uses
+the device stellarator login signed in, at STELLARATOR_POLYTROPE_URL. With polytrope,
+--budget counts the provider's price the gateway reports, before Polytrope's markup; a call
+cut off mid-stream is billed by Polytrope at what the provider charged (its Usage page shows an
+upper bound until that is known), and a call that fails mid-stream is billed too: neither --budget
+nor the receipt counts them.
+stellarator agent <name> - reads the message from stdin, which keeps it out of ps, or -- before a
+message that starts with -. Sessions are kept in STELLARATOR_HOME, ~/.stellarator by default;
+"reducedMotion": true in its config.json keeps the spinner still. Exit 0 for a reply, 2 for a
+limit, 1 for an error.
+`
+
+const SIGNALS = [
+  ['SIGINT', 130],
+  ['SIGTERM', 143],
+  ['SIGHUP', 129],
+] as const
+
+class UsageError extends Error {}
+const fail = (message: string): never => {
+  throw new UsageError(message)
+}
+
+/** `30s`, `10m` or `2h` in milliseconds. */
+function duration(text: string): number {
+  const match = /^(\d+)(s|m|h)$/.exec(text)
+  if (!match || Number(match[1]) === 0) return fail(`--time takes 30s, 10m or 2h, not "${text}".`)
+  return Number(match[1]) * { s: 1000, m: 60_000, h: 3_600_000 }[match[2] as 's' | 'm' | 'h']
+}
+
+function positive(text: string, flag: string, whole = false): number {
+  const n = Number(text)
+  if (!Number.isFinite(n) || n <= 0 || (whole && !Number.isInteger(n))) {
+    fail(`${flag} takes a ${whole ? 'whole ' : ''}number above 0, not "${text}".`)
+  }
+  return n
+}
+
+async function readStdin(): Promise<string> {
+  const chunks: Buffer[] = []
+  for await (const chunk of process.stdin) chunks.push(chunk as Buffer)
+  return Buffer.concat(chunks).toString('utf8')
+}
+
+/** The key in use, masked in anything the command prints. */
+let secret = ''
+/** Polytrope's address when the run goes through its gateway: its refusals are shown as they are. */
+let gatewayServer = ''
+/** The receipt line with its notes, once the run's model is known; an error that spent shows it too. */
+let receiptOf: ((r: TurnResult) => string) | undefined
+/** Only a Polytrope run in text output shows the receipt after an error; others stay as they were. */
+let receiptAfterError = false
+/** The terminal's colour question while the interface loads; an error before it mounts ends it. */
+let background: ((ms?: number) => Promise<string>) | undefined
+/** Set once stdout's reader has gone: nothing more is written there. */
+let pipeGone = false
+const out = (text: string) => {
+  if (!pipeGone) process.stdout.write(text)
+}
+
+/**
+ * /doctor's and `stellarator doctor`'s checks: what this process finds (keys by name only, the
+ * Polytrope sign-in, PATH, git, the terminal) with what is in use.
+ */
+async function doctorChecks(live: DoctorLive, cwd: string, demo = false): Promise<Check[]> {
+  const [
+    { checks, localFacts, modeOf },
+    { IN_SESSION, storeFor },
+    { polytropeServer },
+    { branchOf },
+  ] = await Promise.all([
+    import('./tui/doctor.js'),
+    import('./polytrope/commands.js'),
+    import('./polytrope/api.js'),
+    import('./tui/git.js'),
+  ])
+  const env = process.env
+  const local = localFacts({ env, isTTY: Boolean(process.stdout.isTTY) })
+  // Not in the demo, which reaches no keychain, nor under an agent's command, which may not use the account.
+  let polytrope: Facts['polytrope'] = 'not here'
+  if (!demo && !env[IN_SESSION]) {
+    const server = polytropeServer(env)
+    const held = await storeFor(env)
+      .read(server)
+      .catch(() => 'unreadable' as const)
+    polytrope = held === 'unreadable' ? 'unreadable' : held ? { server } : { signedOut: server }
+  }
+  const mode = modeOf(live.sessions)
+  return checks({
+    version: VERSION,
+    ...local,
+    env,
+    model: live.model,
+    baseUrl: live.baseUrl,
+    sandbox: live.sandbox,
+    polytrope,
+    sessions: mode === null ? null : { path: live.sessions, mode },
+    inRepo: local.system('git') ? branchOf(cwd) !== null : null,
+    background: live.background ?? null,
+  })
+}
+
+/** The provider keys, and every variable whose name or value says it holds a secret. */
+function keysIn(env: NodeJS.ProcessEnv): string[] {
+  return [
+    ...[env.ANTHROPIC_API_KEY, env.OPENAI_API_KEY].filter((key): key is string => Boolean(key)),
+    ...secretValues(env),
+  ]
+}
+
+const DOCTOR_USAGE =
+  'Usage: stellarator doctor [--model <provider/model>] [--base-url <url>] [--cwd <folder>]'
+
+/** `stellarator doctor`: the checks /doctor makes, for when the interface cannot start. */
+async function doctorCommand(args: string[]): Promise<number> {
+  let values: { model?: string; 'base-url'?: string; cwd?: string; help?: boolean }
+  try {
+    values = parseArgs({
+      args,
+      options: {
+        model: { type: 'string' },
+        'base-url': { type: 'string' },
+        cwd: { type: 'string' },
+        help: { type: 'boolean', short: 'h' },
+      },
+    }).values
+  } catch {
+    return fail(DOCTOR_USAGE)
+  }
+  if (values.help) {
+    out(`${DOCTOR_USAGE}\n`)
+    return 0
+  }
+  const cwd = folderOf(values.cwd)
+  const home = stellaratorHome()
+  // The sandbox as a turn would open it, with a throwaway session folder: the doctor opens no session.
+  const sessionDir = await mkdtemp(join(tmpdir(), 'stellarator-doctor-'))
+  let sandbox: DoctorLive['sandbox']
+  try {
+    const { openContainment } = await import('./safety/containment.js')
+    const containment = await openContainment({ cwd, home, sessionDir })
+    sandbox = containment.sandbox
+    await containment.close()
+  } catch (error) {
+    sandbox = { unavailable: error instanceof Error ? error.message : String(error) }
+  } finally {
+    rmSync(sessionDir, { recursive: true, force: true })
+  }
+  const { doctorText } = await import('./tui/doctor.js')
+  const { projectDir } = await import('./session/session.js')
+  const list = await doctorChecks(
+    {
+      model: values.model ?? DEFAULT_MODEL,
+      baseUrl: values['base-url'],
+      sandbox,
+      sessions: projectDir(home, cwd),
+    },
+    cwd,
+  )
+  // A line may hold a key, as an address's path can: each key in use is masked as the interface
+  // masks it, the shorter stand-ins (EMPTY, ollama) left alone so ordinary words stay whole.
+  let text = doctorText(list)
+  for (const key of keysIn(process.env).filter((k) => k.length >= 16)) {
+    text = text.split(key).join('****')
+  }
+  out(`${text}\n`)
+  // A script can tell a setup that cannot work (no sandbox, no key or sign-in) from one with warnings.
+  return list.some((c) => c.needed) ? 1 : 0
+}
+
+const EXPORT_USAGE = 'Usage: stellarator export <id> [--out <path>]'
+
+/**
+ * What to redact of the stored credentials, whatever the model, as the provider keys are: a command
+ * outside the sandbox can read them. The current server's token, and the keychain value an earlier
+ * version kept, which holds the token in base64; and every token the credential files hold, another
+ * server's too, since a command reads those files whole. Of the current server, none when none is
+ * stored or it cannot be read; `unreadable` when the keychain did not answer (locked, or past its 10 s).
+ */
+async function readStoredSecrets(): Promise<{ secrets: string[]; unreadable: boolean }> {
+  // Never rejects: it starts before anything waits on it, and a bad STELLARATOR_POLYTROPE_URL
+  // (bad_server) means no token for this server; a polytrope model says so where it signs in.
+  let files: string[] = []
+  try {
+    const [{ storeFor }, { polytropeServer }] = await Promise.all([
+      import('./polytrope/commands.js'),
+      import('./polytrope/api.js'),
+    ])
+    const store = storeFor(process.env)
+    files = store.inFiles().flatMap(secretsOf)
+    const stored = await store.read(polytropeServer(process.env))
+    if (stored === 'unreadable') return { secrets: files, unreadable: true }
+    return {
+      secrets: [...new Set([...(stored ? secretsOf(stored) : []), ...files])],
+      unreadable: false,
+    }
+  } catch {
+    return { secrets: files, unreadable: false }
+  }
+}
+const storedSecrets = async () => (await readStoredSecrets()).secrets
+
+async function exportCommand(args: string[]): Promise<number> {
+  let parsed: { values: { out?: string; help?: boolean }; positionals: string[] }
+  try {
+    parsed = parseArgs({
+      args,
+      options: { out: { type: 'string' }, help: { type: 'boolean', short: 'h' } },
+      allowPositionals: true,
+    })
+  } catch {
+    return fail(EXPORT_USAGE)
+  }
+  const { values, positionals } = parsed
+  if (values.help) {
+    out(`${EXPORT_USAGE}\n`)
+    return 0
+  }
+  const [id] = positionals
+  if (id === undefined || positionals.length > 1) fail(EXPORT_USAGE)
+  const cwd = realpathSync(process.cwd())
+  const { exportSession } = await import('./session/export.js')
+  // The device token, when one is stored, is redacted as the provider keys are.
+  const secrets = await storedSecrets()
+  out(
+    `${await exportSession({ home: stellaratorHome(), cwd, id: id as string, out: values.out, secrets })}\n`,
+  )
+  return 0
+}
+
+const OPTIONS = {
+  print: { type: 'string', short: 'p' },
+  'prompt-file': { type: 'string' },
+  model: { type: 'string' },
+  'base-url': { type: 'string' },
+  effort: { type: 'string' },
+  time: { type: 'string' },
+  budget: { type: 'string' },
+  'max-steps': { type: 'string' },
+  'output-format': { type: 'string', default: 'text' },
+  continue: { type: 'boolean' },
+  resume: { type: 'string' },
+  cwd: { type: 'string' },
+  'no-sandbox': { type: 'boolean' },
+  allow: { type: 'string', multiple: true },
+  plain: { type: 'boolean' },
+  demo: { type: 'boolean' },
+  version: { type: 'boolean' },
+  help: { type: 'boolean', short: 'h' },
+} as const
+type Values = ReturnType<typeof parseArgs<{ options: typeof OPTIONS }>>['values']
+
+/** `--cwd` or the current folder as its real path; a usage error when it is not a folder. */
+function folderOf(path: string | undefined): string {
+  let cwd = resolve(path ?? process.cwd())
+  try {
+    cwd = realpathSync(cwd)
+    if (!statSync(cwd).isDirectory()) throw new Error()
+  } catch {
+    fail(`${cwd} is not a folder.`)
+  }
+  return cwd
+}
+
+/** `anthropic` of `anthropic/claude-haiku-5-5`. */
+const providerOf = (model: string | undefined) => model?.split('/')[0]
+
+/**
+ * The base URL for a model: `--base-url`, else the resumed session's own, but only when that was
+ * recorded for the same provider, since the address is where the provider's key is sent.
+ */
+function baseUrlFor(model: string, given: string | undefined, resumed?: Session) {
+  if (given !== undefined) return given
+  return providerOf(resumed?.model) === providerOf(model) ? resumed?.meta.baseUrl : undefined
+}
+
+/** The line that says why a `provider/model` cannot run, or null when it can. */
+function modelProblem(modelName: string, baseUrl: string | undefined): string | null {
+  const [provider, ...rest] = modelName.split('/')
+  if (
+    (provider !== 'anthropic' && provider !== 'openai-chat' && provider !== 'polytrope') ||
+    rest.join('/') === ''
+  ) {
+    return `--model takes anthropic/<model>, openai-chat/<model> or polytrope/<model id>, not "${modelName}".`
+  }
+  if (provider === 'polytrope' && baseUrl)
+    return 'polytrope takes its address from STELLARATOR_POLYTROPE_URL.'
+  if (provider === 'openai-chat' && !baseUrl) return 'openai-chat needs --base-url.'
+  return null
+}
+
+/** The terminal's answer to OSC 11, ended by BEL or ST. */
+// biome-ignore lint/suspicious/noControlCharactersInRegex: the answer is made of control characters.
+const OSC11_REPLY = /\x1b\]11;[^\x07\x1b]*(?:\x07|\x1b\\)/
+
+/**
+ * Asks the terminal its background colour (OSC 11) while the interface loads, in raw mode so the
+ * answer is not echoed. The function returned stops listening and gives the answer heard, waiting
+ * at most `ms` for it when none has come yet (synchronously done when `ms` is 0). Keys typed
+ * meanwhile are put back for the interface to read; an answer that comes later is dropped by the
+ * view's keys.
+ */
+function askBackground(): ((ms?: number) => Promise<string>) | undefined {
+  const { stdin, stdout } = process
+  if (!stdin.isTTY || !stdout.isTTY) return undefined
+  let heard = ''
+  const onData = (chunk: Buffer) => {
+    heard += chunk.toString('latin1')
+  }
+  stdin.setRawMode(true)
+  stdin.on('data', onData)
+  stdout.write('\x1b]11;?\x07')
+  return (ms = 0) =>
+    new Promise((resolve) => {
+      let timer: NodeJS.Timeout | undefined
+      const finish = () => {
+        clearTimeout(timer)
+        stdin.off('data', check)
+        stdin.off('data', onData)
+        stdin.pause()
+        const reply = OSC11_REPLY.exec(heard)?.[0] ?? ''
+        const typed = heard.replace(OSC11_REPLY, '')
+        if (typed) stdin.unshift(Buffer.from(typed, 'latin1'))
+        resolve(reply)
+      }
+      const check = () => {
+        if (OSC11_REPLY.test(heard)) finish()
+      }
+      if (ms <= 0 || OSC11_REPLY.test(heard)) return finish()
+      timer = setTimeout(finish, ms)
+      stdin.on('data', check)
+    })
+}
+
+/** A new temporary folder, removed when the process leaves. */
+async function throwaway(): Promise<string> {
+  const dir = await mkdtemp(join(tmpdir(), 'stellarator-demo-home-'))
+  process.once('exit', () => rmSync(dir, { recursive: true, force: true }))
+  return dir
+}
+
+/**
+ * The interface. A missing key does not stop it from opening: the provider is built when a message
+ * is sent, and the interface shows the line saying what to set.
+ */
+async function interactive(values: Values, pickSession: boolean): Promise<number> {
+  const demo = values.demo === true
+  // The stored device token is read alongside the rest of startup (a locked keychain can take
+  // seconds); every model call and hosted agent waits for it below. The demo reaches no keychain.
+  const secretsRead = demo
+    ? Promise.resolve({ secrets: [] as string[], unreadable: false })
+    : readStoredSecrets()
+  for (const flag of ['time', 'max-steps'] as const) {
+    if (values[flag] !== undefined)
+      fail(`--${flag} is for -p; in the interface, esc stops the agent.`)
+  }
+  if (values.allow !== undefined) fail('--allow is for -p, where no one is there to ask.')
+  if (values.effort !== undefined && !EFFORTS.includes(values.effort)) {
+    fail(`--effort takes low, medium, high, xhigh or max, not "${values.effort}".`)
+  }
+  if (values.continue && values.resume) fail('Pass --continue or --resume, not both.')
+  const given = demo && values.cwd === undefined ? undefined : folderOf(values.cwd)
+  const budgetUsd = values.budget === undefined ? undefined : positive(values.budget, '--budget')
+  // A plain --demo works in a folder that goes when it leaves: its session and history go too,
+  // into a folder of their own beside it, rather than into the person's STELLARATOR_HOME. Not
+  // inside the project, where a rewind would list them as changed by commands.
+  const temporary = demo && given === undefined
+  const home = temporary ? await throwaway() : stellaratorHome()
+  const resume = values.continue ? 'last' : values.resume
+  const plain =
+    values.plain === true ||
+    process.env.STELLARATOR_PLAIN === '1' ||
+    process.env.TERM === 'dumb' ||
+    !process.stdout.isTTY ||
+    !process.stdin.isTTY
+  // The terminal is asked its colours now and answers while the session opens and the interface
+  // loads; a terminal that has not answered by then is given 80 ms more (amendment 4).
+  background = plain || schemeFromEnv(process.env) ? undefined : askBackground()
+  const demoModule = demo ? await import('./tui/demo.js') : undefined
+  // The demo's sample project: in a new temporary folder, or in --cwd when that is empty.
+  const cwd = demoModule
+    ? realpathSync(await demoModule.demoProject(given).catch((error: Error) => fail(error.message)))
+    : (given as string)
+  // As in -p, a resumed session is opened first (it says the model), a new one only once the flags
+  // are known to be right, so a mistake leaves no empty session behind. A lock held by another
+  // process is a usage error: one line naming it.
+  const opening = () =>
+    openSession({ home, cwd, resume }).catch((error: unknown) =>
+      fail(error instanceof Error ? error.message : String(error)),
+    )
+  const resumed = resume === undefined ? undefined : await opening()
+  const modelName = demo ? 'demo/scripted' : (values.model ?? resumed?.model ?? DEFAULT_MODEL)
+  const effort = values.effort ?? resumed?.meta.effort
+  const baseUrl = baseUrlFor(modelName, values['base-url'], resumed)
+  const problem = demo ? null : modelProblem(modelName, baseUrl)
+  if (problem) fail(problem)
+  const bare = modelName.slice(modelName.indexOf('/') + 1)
+  if (
+    budgetUsd !== undefined &&
+    !demo &&
+    !modelName.startsWith('polytrope/') &&
+    (modelName.startsWith('openai-chat/') || priceOf(bare, 0) === null)
+  ) {
+    fail(`The cost of ${bare} cannot be known, so --budget cannot hold.`)
+  }
+  const session = resumed ?? (await opening())
+  const meta = session.meta
+  if (meta.model !== modelName || meta.effort !== effort || meta.baseUrl !== baseUrl) {
+    await session.setModel(modelName, { effort, baseUrl })
+  }
+
+  if (!plain) {
+    // The first paint, before React loads: real content that stays in scrollback, in the
+    // terminal's own colour, dimmed, since the theme is not known yet.
+    const user = process.env.HOME
+    const where =
+      user && (cwd === user || cwd.startsWith(`${user}/`)) ? `~${cwd.slice(user.length)}` : cwd
+    // The folder and the model are the person's own text: shown inert, and cut by columns, not
+    // characters, so a wide path does not wrap.
+    // Whether the sandbox can run is known once it opens, which the status line then says.
+    const mode = demo ? ' · demo' : values['no-sandbox'] ? ' · sandbox off' : ''
+    const line = inert(
+      `  polytrope stellarator ${VERSION} · ${where}${mode} · ${shortModel(modelName)}`,
+    )
+    out(`\x1b[2m${truncate(line, Math.max(1, (process.stdout.columns || 80) - 2))}\x1b[22m\n`)
+  }
+  // React's development build checks every render; a person's terminal runs the production one.
+  process.env.NODE_ENV ??= 'production'
+  // Loading the interface keeps the process busy, so it starts only once the header is out.
+  const [
+    { runInterface },
+    [{ anthropicSend }, { openaiChatSend }, { accountModels, polytropeSend }],
+    { GUARD_LINE, IN_SESSION, activeLine, forgetToken, login, logout, signedIn },
+    { hostedAgents },
+  ] = await Promise.all([
+    import('./tui/index.js'),
+    providers(),
+    import('./polytrope/commands.js'),
+    import('./polytrope/agents.js'),
+  ])
+  // Masked wherever the interface shows them; the environment does not change while it runs.
+  const keys = keysIn(process.env)
+  // The stored credential's values too, whatever the model; and the new one's after a /login.
+  const note = (values: string[]) => {
+    for (const value of values) if (!keys.includes(value)) keys.push(value)
+  }
+  const noteToken = async () => note(demo ? [] : await storedSecrets())
+  /** Settles once the token read at startup is among the keys: a turn's redactor waits for it. */
+  const tokenNoted = secretsRead.then((read) => {
+    note(read.secrets)
+    return { unreadable: read.unreadable }
+  })
+  return runInterface({
+    version: VERSION,
+    home,
+    cwd,
+    session,
+    model: modelName,
+    baseUrl,
+    budgetUsd,
+    demo,
+    throwaway: temporary,
+    plain,
+    pickSession,
+    background,
+    send: demoModule?.demoSend,
+    // The store gives the session's own address (recorded above for this one), by baseUrlFor's
+    // rule, else the one given here for its provider.
+    async sendFor(model, url, hooks) {
+      await tokenNoted
+      const [provider] = model.split('/')
+      if (provider === 'demo') throw new Error('The scripted model runs only with --demo.')
+      const why = modelProblem(model, url)
+      if (why) throw new Error(why.replace(/^--model takes/, 'A model is'))
+      if (provider === 'polytrope') {
+        // As with -p: refused under an agent's command, and read from the store for each turn,
+        // so a login or logout since counts.
+        if (process.env[IN_SESSION]) throw new Error(GUARD_LINE)
+        return signedIn().then(({ server, credential }) => {
+          note(secretsOf(credential))
+          return polytropeSend({
+            server,
+            token: credential.token,
+            retryRestart: hooks?.retryRestart,
+            onRestart: hooks?.onRestart,
+            onShrunk: hooks?.onShrunk,
+            onFunding: hooks?.onFunding,
+            onSignedOut: async () => {
+              await forgetToken(process.env, server, credential.token).catch(() => {})
+            },
+          })
+        })
+      }
+      const keyName = KEYS[provider as keyof typeof KEYS]
+      const apiKey = process.env[keyName]
+      if (!apiKey) {
+        throw new Error(
+          `${keyName} is not set. Set it and start again, or pick another model with /model.`,
+        )
+      }
+      return provider === 'anthropic'
+        ? anthropicSend({
+            apiKey,
+            baseUrl: url || process.env.ANTHROPIC_BASE_URL,
+            onWait: hooks?.onWait,
+          })
+        : openaiChatSend({ apiKey, baseUrl: url as string, onWait: hooks?.onWait })
+    },
+    secrets: () => keys,
+    secretsReady: () => tokenNoted,
+    // None in the demo or under an agent's command, where signing in is not offered; null when not
+    // signed in, so /model says how. The demo reaches neither the keychain nor the network.
+    async accountModels() {
+      if (demo || process.env[IN_SESSION]) return []
+      const signed = await signedIn().catch(() => undefined)
+      return signed ? accountModels(signed.server, signed.credential.token) : null
+    },
+    // As accountModels: none in the demo or under an agent's command, and none when not signed in.
+    async balance() {
+      if (demo || process.env[IN_SESSION]) return null
+      const signed = await signedIn().catch(() => undefined)
+      if (!signed) return null
+      const { funds } = await import('./polytrope/account.js')
+      return funds(signed.server, signed.credential.token)
+    },
+    // Not in the demo, and not under an agent's command: plain mode runs piped lines, so an agent
+    // could sign the person out, or print a live code and the sign-in back to the model provider.
+    ...(!demo &&
+      !process.env[IN_SESSION] && {
+        account: {
+          active: (model: string) => activeLine(process.env, model),
+          login: async ({ signal, onCode, say }) => {
+            const code = await login({ env: process.env, err: say, signal, onCode })
+            await noteToken()
+            return code
+          },
+          logout: (say) => logout({ env: process.env, err: say }),
+        },
+        // Each call reads the credential again, so a /login or /logout since counts; its token is
+        // masked wherever the interface shows text.
+        agents: hostedAgents(async () => {
+          await tokenNoted
+          const { server, credential } = await signedIn()
+          note(secretsOf(credential))
+          return { server, token: credential.token }
+        }),
+      }),
+    doctor: (live) => doctorChecks(live, cwd, demo),
+    // The demo too: its commands run in the sandbox in its sample project.
+    ...(!values['no-sandbox'] && {
+      contain: async (sessionDir: string) =>
+        (await import('./safety/containment.js')).openContainment({ cwd, home, sessionDir }),
+    }),
+  })
+}
+
+async function main(): Promise<number> {
+  let argv = process.argv.slice(2)
+  if (argv[0] === 'export') return exportCommand(argv.slice(1))
+  if (argv[0] === 'doctor') return doctorCommand(argv.slice(1))
+  // The account's commands, loaded only for a word that may be one: not before the interface.
+  if (argv[0] !== undefined && !argv[0].startsWith('-') && argv[0] !== 'resume') {
+    const sub = (await import('./polytrope/commands.js')).polytropeCommand(argv)
+    if (sub) return sub
+  }
+  // `resume <id>` is `--resume <id>`; `resume` alone opens the interface on the list of sessions.
+  let pickSession = false
+  if (argv[0] === 'resume') {
+    const id = argv[1]
+    if (id !== undefined && !id.startsWith('-')) argv = ['--resume', id, ...argv.slice(2)]
+    else {
+      argv = argv.slice(1)
+      pickSession = true
+    }
+  }
+  const { values } = parseArgs({ args: argv, options: OPTIONS })
+  if (values.help) {
+    out(HELP)
+    return 0
+  }
+  if (values.version) {
+    out(`${VERSION}\n`)
+    return 0
+  }
+  if (values.print === undefined && values['prompt-file'] === undefined) {
+    return interactive(values, pickSession)
+  }
+  // -p has no list to pick from, and running a new session instead would surprise.
+  if (pickSession) {
+    fail(
+      'resume with -p needs a session: stellarator resume <id> -p, or --continue for the last one.',
+    )
+  }
+  if (values.print !== undefined && values['prompt-file'] !== undefined) {
+    fail('Give the prompt with -p or with --prompt-file, not both.')
+  }
+  for (const flag of ['plain', 'demo'] as const) {
+    if (values[flag]) fail(`--${flag} is for the interactive interface, not for -p.`)
+  }
+  // Read alongside the rest of startup; the turn below waits for it.
+  const secretsRead = storedSecrets()
+  const allowed = new Set<AskRequest['kind']>()
+  for (const kind of (values.allow ?? []).flatMap((list) => list.split(','))) {
+    if (!(ALLOWS as readonly string[]).includes(kind)) {
+      fail(`--allow takes ${ALLOWS.slice(0, -1).join(', ')} or ${ALLOWS.at(-1)}, not "${kind}".`)
+    }
+    allowed.add(kind as AskRequest['kind'])
+  }
+  if (allowed.size > 0 && values['no-sandbox'])
+    fail('--allow has no effect with --no-sandbox; drop one.')
+  if (values.effort !== undefined && !EFFORTS.includes(values.effort)) {
+    fail(`--effort takes low, medium, high, xhigh or max, not "${values.effort}".`)
+  }
+
+  if (values.continue && values.resume) fail('Pass --continue or --resume, not both.')
+  const cwd = folderOf(values.cwd)
+  // A resumed session is opened first: it goes on with what it ran with unless a flag says
+  // otherwise. A new one is opened only once everything else is known to be right, so a mistake
+  // leaves no empty session behind for --continue to find.
+  const resumed =
+    values.continue || values.resume !== undefined
+      ? await openSession({
+          home: stellaratorHome(),
+          cwd,
+          resume: values.continue ? 'last' : values.resume,
+        })
+      : undefined
+  const modelName = values.model ?? resumed?.model ?? DEFAULT_MODEL
+  const effort = values.effort ?? resumed?.meta.effort
+  const [provider, ...rest] = modelName.split('/')
+  const model = rest.join('/')
+  const baseUrl = baseUrlFor(modelName, values['base-url'], resumed)
+  const problem = modelProblem(modelName, baseUrl)
+  if (problem) fail(problem)
+  const format = values['output-format']
+  if (format !== 'text' && format !== 'json' && format !== 'stream-json') {
+    fail(`--output-format takes text, json or stream-json, not "${format}".`)
+  }
+  const timeMs = values.time === undefined ? undefined : duration(values.time)
+  const budgetUsd = values.budget === undefined ? undefined : positive(values.budget, '--budget')
+  const maxSteps =
+    values['max-steps'] === undefined
+      ? undefined
+      : positive(values['max-steps'], '--max-steps', true)
+  // A cap on money needs each call's cost: openai-chat reports none, nor does an unpriced model.
+  // The gateway reports one for every completed call, and runTurn ends a run on one without.
+  if (
+    budgetUsd !== undefined &&
+    provider !== 'polytrope' &&
+    (provider === 'openai-chat' || priceOf(model, 0) === null)
+  ) {
+    fail(
+      `The cost of ${model} cannot be known, so --budget cannot hold; use --time or --max-steps instead.`,
+    )
+  }
+  let signed: { server: string; credential: Credential } | undefined
+  if (provider === 'polytrope') {
+    const { GUARD_LINE, IN_SESSION, signedIn } = await import('./polytrope/commands.js')
+    if (process.env[IN_SESSION]) fail(GUARD_LINE)
+    signed = await signedIn()
+  }
+  gatewayServer = signed?.server ?? ''
+  const keyName = KEYS[provider as keyof typeof KEYS]
+  const apiKey = signed ? signed.credential.token : process.env[keyName]
+  if (!apiKey) fail(`${keyName} is not set.`)
+  secret = apiKey as string
+
+  // The prompt never needs to be in argv, where a model's `pkill -f` could match it.
+  const prompt =
+    values['prompt-file'] !== undefined
+      ? await readFile(values['prompt-file'], 'utf8')
+      : values.print === '-'
+        ? await readStdin()
+        : (values.print as string)
+  if (!prompt.trim()) fail('The prompt is empty.')
+
+  let restarted = 0
+  const [
+    [
+      { anthropicSend },
+      { openaiChatSend },
+      { accountModels, COST_IS, polytropeSend, receiptNotes, shrunkLine },
+    ],
+    { receipt, runTurn },
+    { forgetToken },
+    { firstLine, stopCommand },
+    { headlessAsker },
+    { openContainment },
+  ] = await Promise.all([
+    providers(),
+    import('./run.js'),
+    import('./polytrope/commands.js'),
+    import('./tools/shell.js'),
+    import('./safety/ask.js'),
+    import('./safety/containment.js'),
+  ])
+  // Without --base-url, ANTHROPIC_BASE_URL; an empty one is no address, and Anthropic's is used.
+  const send: Send = signed
+    ? polytropeSend({
+        server: signed.server,
+        token: apiKey as string,
+        retryRestart: budgetUsd === undefined,
+        onRestart: () => {
+          restarted += 1
+        },
+        onShrunk: (left) => {
+          process.stderr.write(`${shrunkLine(left)}\n`)
+        },
+        onSignedOut: async () => {
+          await forgetToken(process.env, signed?.server as string, apiKey as string).catch(() => {})
+        },
+      })
+    : provider === 'anthropic'
+      ? anthropicSend({
+          apiKey: apiKey as string,
+          baseUrl: baseUrl || process.env.ANTHROPIC_BASE_URL,
+        })
+      : openaiChatSend({ apiKey: apiKey as string, baseUrl: baseUrl as string })
+  // A Polytrope model's context window, from the gateway's list, for when to compact; unknown
+  // when the list cannot be read.
+  const contextLength = signed
+    ? (await accountModels(signed.server, signed.credential.token).catch(() => [])).find(
+        (m) => m.id === model,
+      )?.contextLength
+    : undefined
+  const session = resumed ?? (await openSession({ home: stellaratorHome(), cwd }))
+  const meta = session.meta
+  if (meta.model !== modelName || meta.effort !== effort || meta.baseUrl !== baseUrl) {
+    await session.setModel(modelName, { effort, baseUrl })
+  }
+
+  // The first ^C (or SIGTERM, SIGHUP) stops the run, which ends its jobs and saves; a second
+  // one kills the jobs and leaves at once. The exit code is the first signal's, as a shell gives it.
+  const controller = new AbortController()
+  let stopCode = 130
+  let killJobs = () => {}
+  for (const [signal, code] of SIGNALS) {
+    process.on(signal, () => {
+      if (controller.signal.aborted) {
+        killJobs()
+        process.exit(code)
+      }
+      stopCode = code
+      controller.abort()
+    })
+  }
+  // A reader that goes away (`| head`) stops the run as a broken pipe stops a program: 141.
+  process.stdout.on('error', (error: NodeJS.ErrnoException) => {
+    if (error.code !== 'EPIPE') throw error
+    pipeGone = true
+    if (controller.signal.aborted) return
+    stopCode = 141
+    controller.abort()
+  })
+
+  receiptOf = (r) => receipt(r, model) + (signed ? receiptNotes(r, restarted) : '')
+  receiptAfterError = !!signed && format === 'text'
+  const costIs = signed ? { costIs: COST_IS } : {}
+
+  // Opened before the turn, so a sandbox that cannot run is said before any command asks.
+  const containment = values['no-sandbox']
+    ? null
+    : await openContainment({ cwd, home: stellaratorHome(), sessionDir: session.dir })
+  if (containment && 'unavailable' in containment.sandbox) {
+    process.stderr.write(
+      `The sandbox cannot run here: ${containment.sandbox.unavailable}. Every command asks first; ` +
+        'with -p it is refused unless --allow unsandboxed.\n',
+    )
+  }
+
+  // Plan mode is kept with the session, as /plan keeps it in the interface: a -p turn on it runs
+  // read-only too, and only /plan leaves it.
+  const readOnly = session.meta.plan === true
+  if (readOnly) {
+    process.stderr.write(
+      `This session is in plan mode: the run is read-only. Leave plan mode with /plan in the interface (stellarator --resume ${session.id}).\n`,
+    )
+  }
+
+  const line = (value: unknown) => out(`${JSON.stringify(value)}\n`)
+  let wrote = false
+  await session.beginTurn(prompt)
+  const result = await runTurn({
+    prompt,
+    model,
+    contextLength,
+    send,
+    session,
+    home: stellaratorHome(),
+    cwd,
+    effort,
+    timeMs,
+    budgetUsd,
+    maxSteps,
+    signal: controller.signal,
+    readOnly,
+    asker: headlessAsker(allowed),
+    containment,
+    // The stored credential's values whatever the model: a command outside the sandbox can read it.
+    secrets: signed ? secretsOf(signed.credential) : await secretsRead,
+    onEvent(event) {
+      if (format === 'json') return
+      if (event.type === 'response.output_item.added' && wrote && format === 'text') {
+        const item = event.item as { type?: string } | undefined
+        if (item?.type === 'message') out('\n\n')
+      }
+      if (event.type !== 'response.output_text.delta') return
+      const delta = String(event.delta)
+      if (format === 'stream-json') line({ type: 'text', delta })
+      else out(delta)
+      wrote = true
+    },
+    onJobs(jobs) {
+      killJobs = jobs.kill
+    },
+    onLeftRunning(jobs) {
+      // The model wrote the command: a raw escape in it would act on the terminal.
+      for (const job of jobs) {
+        process.stderr.write(
+          `Job ${job.number} is still running (pid ${job.pid}): ${inert(firstLine(job.command, 60))}. ` +
+            `Its output goes on into ${inert(job.log)}. Stop it with: ${stopCommand(job)}\n`,
+        )
+      }
+    },
+    onStep(step) {
+      if (format === 'stream-json') line({ type: 'step', ...step })
+    },
+  }).finally(() => containment?.close())
+
+  if (format === 'json') line({ ...result, ...costIs })
+  else if (format === 'stream-json') line({ type: 'result', ...result, ...costIs })
+  else {
+    if (wrote) out('\n')
+    if (result.status === 'cancelled') process.stderr.write('Interrupted.\n')
+    else if (result.reason !== 'reply') process.stderr.write(`Stopped: ${result.reason}.\n`)
+    process.stderr.write(`${receiptOf(result)}\n`)
+  }
+  if (result.status === 'cancelled') return stopCode
+  return LIMITS.has(result.reason) ? 2 : 0
+}
+
+main().then(
+  (code) => {
+    process.exitCode = code
+  },
+  async (error: unknown) => {
+    // A usage error before the interface: the terminal is given back as it was.
+    if (background) {
+      void background(0)
+      process.stdin.setRawMode(false)
+    }
+    const run = error instanceof UsageError ? undefined : await import('./run.js')
+    const reason = run?.reasonOf(error)
+    let message = error instanceof Error ? error.message : String(error)
+    if (reason) message = `${message}: ${reason}`
+    // A gateway refusal, or not being signed in, is one plain line of Polytrope's own words.
+    const gateway = gatewayServer ? await import('./providers/polytrope.js') : undefined
+    const refusal = gateway?.refusalLine(error)
+    if (refusal) message = refusal
+    // Every provider key set is masked, not only the one in use: a reason may quote either. As in
+    // the interface, a key shorter than 16 characters is a stand-in and is not masked. The device
+    // token always is.
+    for (const name of Object.values(KEYS)) {
+      const key = process.env[name] ?? ''
+      if (key.length >= 16) message = message.split(key).join('****')
+    }
+    if (secret) message = message.split(secret).join('****')
+    const plain = error instanceof UsageError || error instanceof PolytropeError || refusal
+    // Whatever the error says is escaped before the terminal shows it.
+    process.stderr.write(`${plain ? '' : 'stellarator: '}${printable(message)}\n`)
+    // What a Polytrope run spent before the error, in text output, as a normal end shows it.
+    const spent = run?.turnOf(error)
+    if (spent && receiptOf && receiptAfterError) process.stderr.write(`${receiptOf(spent)}\n`)
+    process.exitCode = 1
+  },
+)

@@ -1,0 +1,172 @@
+# Releases a pushed tag v<version>: tests, builds the six binaries, publishes them on GitHub
+# Releases with SHA256SUMS, VERSION and a build provenance attestation, then publishes the npm
+# packages through trusted publishing (no token). A version with a '-' is a prerelease: GitHub's
+# latest skips it and npm gets it under the tag next.
+name: Release
+
+on:
+  push:
+    tags:
+      - "v*"
+
+permissions: {}
+
+jobs:
+  test:
+    permissions:
+      contents: read
+    uses: ./.github/workflows/test.yml
+
+  build-linux:
+    needs: test
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: oven-sh/setup-bun@0c5077e51419868618aeaa5fe8019c62421857d6 # v2.2.0
+        with:
+          bun-version: 1.4.4
+      - run: bun install --frozen-lockfile
+      - name: Build
+        env:
+          TAG: ${{ github.ref_name }}
+        run: bash release/build.sh "${TAG#v}" dist linux-x64 linux-arm64 linux-x64-musl linux-arm64-musl
+      - run: dist/stellarator-linux-x64 --version
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: linux
+          path: dist/stellarator-*
+          if-no-files-found: error
+
+  build-darwin:
+    needs: test
+    runs-on: macos-latest
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: oven-sh/setup-bun@0c5077e51419868618aeaa5fe8019c62421857d6 # v2.2.0
+        with:
+          bun-version: 1.4.4
+      - run: bun install --frozen-lockfile
+      - name: Build
+        env:
+          TAG: ${{ github.ref_name }}
+        run: bash release/build.sh "${TAG#v}" dist darwin-x64 darwin-arm64
+      # Ad-hoc signed, not notarized: a valid signature is what lets Apple silicon run it.
+      - name: Sign
+        run: |
+          for file in dist/stellarator-darwin-*; do
+            codesign --verify "$file" 2>/dev/null || codesign --force --sign - "$file"
+            codesign --verify "$file"
+          done
+      - run: dist/stellarator-darwin-arm64 --version
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: darwin
+          path: dist/stellarator-*
+          if-no-files-found: error
+
+  release:
+    needs: [build-linux, build-darwin]
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+      id-token: write
+      attestations: write
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          path: dist
+          merge-multiple: true
+      - name: Check the tag and the files
+        env:
+          TAG: ${{ github.ref_name }}
+        run: |
+          version="$(node -p 'require("./package.json").version')"
+          if [ "$TAG" != "v$version" ]; then
+            echo "::error::tag $TAG is not v$version, the version in package.json"
+            exit 1
+          fi
+          set -- dist/stellarator-*
+          [ "$#" -eq 6 ] || { echo "::error::expected six binaries, found: $*"; exit 1; }
+          printf '%s\n' "$version" > dist/VERSION
+          bash release/sums.sh dist
+          cat dist/SHA256SUMS
+      - uses: actions/attest-build-provenance@4d101475d8b20a2381f78447822ac1eab6504dd8 # v4.2.2
+        with:
+          subject-path: |
+            dist/stellarator-linux-x64
+            dist/stellarator-linux-arm64
+            dist/stellarator-linux-x64-musl
+            dist/stellarator-linux-arm64-musl
+            dist/stellarator-darwin-x64
+            dist/stellarator-darwin-arm64
+            dist/SHA256SUMS
+      # A draft until every file is there, then published in one step (release immutability is
+      # on in the repository's settings).
+      - name: Publish the release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+          TAG: ${{ github.ref_name }}
+        # A rerun: a published release stays as it is; a draft gets the files again.
+        run: |
+          prerelease=()
+          case "$TAG" in *-*) prerelease=(--prerelease) ;; esac
+          draft="$(gh release view "$TAG" --json isDraft --jq .isDraft 2>/dev/null || echo none)"
+          case "$draft" in
+            false) echo "$TAG is already published"; exit 0 ;;
+            true) gh release upload "$TAG" --clobber dist/stellarator-* dist/SHA256SUMS dist/VERSION ;;
+            *) gh release create "$TAG" --draft --verify-tag --title "$TAG" --notes "Install: curl -fsSL https://polytrope.ai/install.sh | bash" "${prerelease[@]}" dist/stellarator-* dist/SHA256SUMS dist/VERSION ;;
+          esac
+          gh release edit "$TAG" --draft=false
+
+  npm:
+    needs: release
+    runs-on: ubuntu-latest
+    environment: npm
+    permissions:
+      contents: read
+      id-token: write
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
+        with:
+          node-version: 24
+          registry-url: https://registry.npmjs.org
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          path: dist
+          merge-multiple: true
+      # Trusted publishing needs npm 11.5.1 or later.
+      - name: Check npm
+        run: |
+          npm --version
+          node -e 'const [a, b, c] = process.argv[1].split(".").map(Number); process.exit(a > 11 || (a === 11 && (b > 5 || (b === 5 && c >= 1))) ? 0 : 1)' "$(npm --version)" || npm install -g npm@11.21.3
+      - name: Publish
+        env:
+          TAG: ${{ github.ref_name }}
+        run: |
+          version="${TAG#v}"
+          node release/npm/assemble.mjs --version "$version" --artifacts dist --out npm
+          tag=latest
+          case "$version" in *-*) tag=next ;; esac
+          for dir in npm/stellarator-*/ npm/stellarator/; do
+            name="$(basename "$dir")"
+            if [ "$(npm view "$name@$version" version 2>/dev/null)" = "$version" ]; then
+              echo "$name@$version is already published"
+              continue
+            fi
+            npm publish "$dir" --provenance --access public --tag "$tag"
+          done

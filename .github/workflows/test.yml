@@ -1,0 +1,49 @@
+# The harness's tests and the release tooling's, on Linux and macOS. release.yml calls it before a
+# release.
+name: Test
+
+on:
+  pull_request:
+  push:
+    branches: [main]
+  workflow_call:
+
+permissions: {}
+
+jobs:
+  test:
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, macos-latest]
+    runs-on: ${{ matrix.os }}
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: oven-sh/setup-bun@0c5077e51419868618aeaa5fe8019c62421857d6 # v2.2.0
+        with:
+          bun-version: 1.4.4
+      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
+        with:
+          node-version: 24
+      - run: bun install --frozen-lockfile
+      - run: bun run typecheck
+      # The sandbox's tests run for real on both systems: bubblewrap on Linux (ubuntu-24.04 restricts
+      # unprivileged user namespaces, which bubblewrap needs), Seatbelt on macOS. A test that would skip for want
+      # of a sandbox fails instead.
+      - if: runner.os == 'Linux'
+        run: |
+          sudo apt-get update -q
+          sudo apt-get install -y -q bubblewrap
+          sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=0
+      - run: bun run test
+        env:
+          STELLARATOR_REQUIRE_SANDBOX: "1"
+      - run: node --test release/npm/*.test.mjs release/test/workflows.test.mjs
+      - run: bash release/test/build.test.sh
+      # /bin/bash: on macOS that is the bash 3.2 a Mac ships, which the installer must run under.
+      - run: /bin/bash release/test/install.test.sh
+      - run: bash release/test/mirror.test.sh

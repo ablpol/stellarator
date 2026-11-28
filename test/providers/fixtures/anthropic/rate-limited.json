@@ -1,0 +1,5 @@
+{
+  "type": "error",
+  "error": { "type": "rate_limit_error", "message": "This request would exceed your rate limit." },
+  "request_id": "req_01"
+}
