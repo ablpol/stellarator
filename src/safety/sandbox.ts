@@ -169,6 +169,10 @@ const server = net.createServer((c) => {
   u.on('error', () => c.destroy())
 })
 server.listen(0, '127.0.0.1', () => process.stdout.write('ready ' + server.address().port + '\\n'))
+// Gone with its bwrap, whatever ended that: --die-with-parent does not reach this process where
+// AppArmor confines what bwrap starts (Ubuntu 24.04), and it would hold its pipes open for good.
+const parent = process.ppid
+setInterval(() => process.ppid === parent || process.exit(0), 1000)
 `
 
 /**
@@ -833,7 +837,8 @@ async function openBwrap(
       '-e',
       BRIDGE,
     ],
-    { cwd: o.runDir, env: keeperEnv, stdio: ['ignore', 'pipe', 'pipe', 'pipe'] },
+    // Its own process group, so that stopping it ends the bridge with it at once (see BRIDGE).
+    { cwd: o.runDir, env: keeperEnv, stdio: ['ignore', 'pipe', 'pipe', 'pipe'], detached: true },
   )
   let stderr = ''
   keeper.stderr?.on('data', (d) => {
@@ -861,6 +866,15 @@ async function openBwrap(
     closed = true
     if (keeper.exitCode === null && keeper.signalCode === null && ended === undefined)
       keeper.kill('SIGKILL')
+    // The bridge too, which may have outlived a keeper that ended by itself.
+    try {
+      if (keeper.pid !== undefined) process.kill(-keeper.pid, 'SIGKILL')
+    } catch {
+      // No one left in the group.
+    }
+    // Where that signal does not reach the bridge it leaves by itself within a second; its pipes
+    // must not hold this program open until then.
+    for (const stream of keeper.stdio) stream?.destroy()
     await exited
     for (const fd of [userNs, netNs]) if (fd !== undefined) closeSync(fd)
     userNs = netNs = undefined

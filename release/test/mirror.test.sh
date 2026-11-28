@@ -13,15 +13,19 @@ export GIT_CONFIG_GLOBAL=/dev/null GIT_CONFIG_NOSYSTEM=1
 pass=0; fail=0
 ok() { pass=$((pass + 1)); }
 no() { fail=$((fail + 1)); echo "FAIL $1"; }
-has() { if printf '%s' "$3" | grep -qF -- "$2"; then ok; else no "$1: expected '$2' in: $3"; fi; }
-lacks() { if printf '%s' "$3" | grep -qF -- "$2"; then no "$1: did not expect '$2' in: $3"; else ok; fi; }
+# grep reads all of it: with -q it leaves at its first match, printf's next line then breaks the pipe,
+# and under pipefail a text that is there counts as missing.
+has() { if printf '%s' "$3" | grep -F -- "$2" >/dev/null; then ok; else no "$1: expected '$2' in: $3"; fi; }
+lacks() { if printf '%s' "$3" | grep -F -- "$2" >/dev/null; then no "$1: did not expect '$2' in: $3"; else ok; fi; }
 is() { if [ "$2" = "$3" ]; then ok; else no "$1: expected '$3', got '$2'"; fi; }
 
 MONO="$TMP/mono" PUBLIC="$TMP/public.git"
 git init -q -b main "$MONO"
 mkdir -p "$MONO/packages/stellarator" "$MONO/apps"
 # The copy starts without a lockfile, whether or not the package has one, so the refusal below is tested.
-tar -C "$PKG" --exclude=node_modules --exclude=dist --exclude=bun.lock -cf - . | tar -C "$MONO/packages/stellarator" -xf -
+# Nor its own .git: in the public repository's checkout this package is the root, and a repository
+# inside the monorepo would keep its files out of every commit made there.
+tar -C "$PKG" --exclude=node_modules --exclude=dist --exclude=bun.lock --exclude=./.git -cf - . | tar -C "$MONO/packages/stellarator" -xf -
 # The copy starts private, whatever the package says now, so that refusal is tested too.
 node -e 'const f=process.argv[1],p=require(f);p.private=true;require("fs").writeFileSync(f,JSON.stringify(p,null,2)+"\n")' "$MONO/packages/stellarator/package.json"
 echo private > "$MONO/apps/secret.txt"
