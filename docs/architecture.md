@@ -22,7 +22,7 @@ that mirrors it (`test/engine` tests `src/engine`, and so on).
 
 | File | What it holds |
 | --- | --- |
-| `loop.ts` | The loop itself: requests, tool rounds, retries, steering, the finish check. |
+| `loop.ts` | The loop itself: requests, tool rounds, retries, steering, the finish check, and the verdict that sends a run with a time or a budget back to work when it judges its own report unfinished. |
 | `context.ts` | Estimating tokens and trimming old tool output so a request fits the model. |
 | `compact.ts` | Summarizing a long conversation, carrying your words and the newest round word for word. |
 | `doom.ts` | Detecting a run that repeats itself. |
