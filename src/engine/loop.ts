@@ -16,7 +16,8 @@ import {
   sizeOf,
   stubOldImages,
 } from './context.js'
-import { type DoomVerdict, DoomWatch, identityOf } from './doom.js'
+import { type DoomVerdict, DoomWatch, identityOf, responseText } from './doom.js'
+import { minutesLeft } from './job.js'
 import {
   fromWire,
   type ModelCallUsage,
@@ -78,7 +79,10 @@ export interface ModelCallDone {
   usage: ModelCallUsage
   durationMs: number
   final: boolean
-  /** A compaction's summary request: nothing of it streamed, and it measures no context. */
+  /**
+   * A request asked aside (a compaction's summary, a job's verdict): nothing of it streamed, and
+   * it measures no context.
+   */
   quiet?: boolean
 }
 
@@ -146,6 +150,16 @@ export interface LoopSpec {
    */
   finishCheck?: string
   /**
+   * A job's verdict on its own report. Each time the model replies without a call once the finish
+   * check is behind it, the loop asks `request` aside: of the whole conversation as it stands, with
+   * nothing of the question or its answer streamed or kept. An answer that begins "unfinished"
+   * while under 80% of the steps, the dollars and the time is used adds `sendBack` as a note, with
+   * the minutes left when the run has a clock, and the run goes on; `SEND_BACKS` times a turn at
+   * most, across attempts (the notes are saved). Any other answer, a call, a request that fails,
+   * or a run that reached a stop while it was asked leaves the report as the end.
+   */
+  verdict?: { request: string; sendBack: string }
+  /**
    * true: the round the stop halts still runs, then one request for the final answer. false: the
    * run is done at the stop and the halted calls do not run, except on a doom stop armed by a
    * repeated call: only that call is blocked, the rest of its round (finish too) runs, then done.
@@ -201,6 +215,8 @@ export const NOT_STARTED_SUMMARY = 'Not started'
 export const HALTED_SUMMARY = 'Halted'
 /** Cut-off replies continued in a row (text, thinking or calls) before the run ends `output_cap`. */
 export const CUT_OFFS_IN_A_ROW = 2
+/** The most a job is sent back to work in one turn on its own verdict (`LoopSpec.verdict`). */
+export const SEND_BACKS = 2
 /**
  * How often a request is asked again when its stream failed before it wrote anything but thinking:
  * at once, then after `STREAM_RETRY_MS`, and only while the tries so far took under
@@ -541,6 +557,18 @@ export async function runLoop(spec: LoopSpec, io: LoopIo): Promise<LoopEnd> {
   // the saved note for the attempts before it.
   let wrapped = noted(spec.wrapUpNote)
   let lookedOver = noted(spec.finishCheck)
+  const sendBackStart = spec.verdict ? harnessNote(spec.verdict.sendBack).content : ''
+  let sentBack =
+    spec.verdict && spec.input === null
+      ? items
+          .slice(items.findLastIndex(isPersonMessage) + 1)
+          .filter(
+            (item) =>
+              isHarnessNote(item) &&
+              typeof (item as Row).content === 'string' &&
+              ((item as Row).content as string).startsWith(sendBackStart),
+          ).length
+      : 0
 
   // Saves land one at a time, in the order asked; a patch may read the state as it is by then.
   let queue: Promise<unknown> = Promise.resolve()
@@ -605,6 +633,25 @@ export async function runLoop(spec: LoopSpec, io: LoopIo): Promise<LoopEnd> {
   }
   const send = (turn: { final: boolean; previous: readonly LoopCall[] }, extras: unknown[] = []) =>
     post(requestBody(spec, [...items, ...extras], turn, definitions), turn.final)
+
+  /**
+   * The model's verdict on the report it just gave, asked aside as a summary is: the same cached
+   * prefix and tools, one note more, quiet. A failed request is no verdict, and never ends the run.
+   */
+  const unfinished = async (request: string): Promise<boolean> => {
+    const body = requestBody(
+      spec,
+      [...items, harnessNote(request)],
+      { final: false, previous: [] },
+      definitions,
+    )
+    try {
+      return /^\W*unfinished\b/i.test(responseText(await post(body, false, true)))
+    } catch (error) {
+      log.warn({ said: error instanceof Error ? error.message : String(error) }, 'no verdict')
+      return false
+    }
+  }
 
   // ---- compaction ----
   // The context the last answer measured, and how many items there were when it landed.
@@ -1120,6 +1167,20 @@ export async function runLoop(spec: LoopSpec, io: LoopIo): Promise<LoopEnd> {
         if (worked) {
           lookedOver = true
           items = [...items, harnessNote(spec.finishCheck)]
+          await save({ messages: items })
+          landed = await land(await send({ final: false, previous: [] }), [])
+          continue
+        }
+      }
+      if (spec.verdict && lookedOver && !cut && !reason && sentBack < SEND_BACKS && used() < 0.8) {
+        // Asking takes time: a run that ended or was stopped meanwhile keeps its report.
+        const back = await unfinished(spec.verdict.request)
+        if (back && !spec.signal.aborted && !stopReason() && used() < 0.8) {
+          sentBack += 1
+          const left =
+            spec.deadlineMs === undefined ? '' : ` ${minutesLeft(spec.deadlineMs - now())}`
+          log.info({ sentBack }, 'agent judged its report unfinished; sent back to work')
+          items = [...items, harnessNote(`${spec.verdict.sendBack}${left}`)]
           await save({ messages: items })
           landed = await land(await send({ final: false, previous: [] }), [])
           continue

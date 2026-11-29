@@ -88,7 +88,7 @@ const sameSet = (a: readonly string[], b: readonly string[]) =>
   a.length === b.length && a.every((value, index) => value === b[index])
 
 /** The text the SDK reads from a response: `output_text`, else its first message's text. */
-function textOf(response: WireResponse): string {
+export function responseText(response: WireResponse): string {
   if (typeof response.output_text === 'string' && response.output_text !== '') {
     return response.output_text
   }
@@ -158,7 +158,7 @@ export class DoomWatch {
 
   /** The response's text repeating a block in itself, or the text of the responses before it. */
   text(response: WireResponse): DoomVerdict | null {
-    const text = textOf(response).replace(/\s+/g, ' ').trim()
+    const text = responseText(response).replace(/\s+/g, ' ').trim()
     if (text === '') return null
     const repetition = detectTextRepetition(text)
     const streak = this.lastText?.text === text ? this.lastText.streak + 1 : 1
