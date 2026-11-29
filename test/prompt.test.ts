@@ -33,6 +33,13 @@ test('the prompt without facts or project instructions is short and names no ben
   expect(prompt).toMatch(/still running when you reply keeps running/)
   expect(prompt).toMatch(/system-wide .* only when the machine is clearly disposable/)
   expect(prompt).toMatch(/asked a question, answer it/)
+  // What a run of 89 tasks showed the agent doing to its own work (2026-11-28): each is said once.
+  expect(prompt).toMatch(/cannot be made again .* copy it aside/)
+  expect(prompt).toMatch(/do not delete, rename, empty or reset a result once it passed/)
+  expect(prompt).toMatch(/holds exactly what they asked for/)
+  expect(prompt).toMatch(/not through a helper or an account you made for the test/)
+  expect(prompt).toMatch(/still makes progress is not stuck/)
+  expect(prompt).toMatch(/A doubt you would put in your report is work left/)
   for (const name of ['bash', 'bash_output', 'read', 'edit', 'write'])
     expect(prompt).toContain(name)
   expect(prompt).not.toMatch(/Terminal-Bench|benchmark/i)

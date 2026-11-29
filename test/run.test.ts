@@ -17,7 +17,15 @@ import { afterEach, beforeEach, expect, test, vi } from 'vitest'
 import { JOB_FINISH_CHECK, jobNote } from '../src/engine/index.js'
 import { polytropeCommand } from '../src/polytrope/commands.js'
 import type { Send } from '../src/providers/shared.js'
-import { compactAt, receipt, runTurn, type ToolEvent, type TurnResult, turnOf } from '../src/run.js'
+import {
+  compactAt,
+  maxOutputOf,
+  receipt,
+  runTurn,
+  type ToolEvent,
+  type TurnResult,
+  turnOf,
+} from '../src/run.js'
 import { openContainment } from '../src/safety/containment.js'
 import { exportSession } from '../src/session/export.js'
 import { openSession } from '../src/session/session.js'
@@ -283,7 +291,7 @@ test('a turn that writes a file and replies is done in one step, with its sessio
   // The request: the model, the output limit, the cache, no job note without a clock.
   expect(bodies[0]).toMatchObject({
     model: 'claude-haiku-5-5',
-    max_output_tokens: 32000,
+    max_output_tokens: 64000,
     cache_control: { type: 'ephemeral' },
   })
   expect(JSON.stringify(bodies[0]?.input)).not.toContain('This run can work for')
@@ -603,6 +611,16 @@ test('compaction comes before Haiku 5.5 steps up its price, as Anthropic or the 
   expect(compactAt('claude-sonnet-5-5')).toBe(160_000)
   expect(compactAt('anthropic/claude-sonnet-5.5')).toBe(160_000)
   expect(compactAt('gpt-5.1')).toBe(160_000)
+})
+
+test("a reply may write 64,000 tokens on a current model of Anthropic's API, else 32,000", () => {
+  expect(maxOutputOf('claude-haiku-5-5')).toBe(64_000)
+  expect(maxOutputOf('claude-fable-5-2')).toBe(64_000)
+  // The gateway's spelling: Polytrope's gateway refuses more than 32,000.
+  expect(maxOutputOf('anthropic/claude-haiku-5.5')).toBe(32_000)
+  // Its 200,000-token window does not hold the 160,000 compaction waits for and 64,000 more.
+  expect(maxOutputOf('claude-haiku-4-5')).toBe(32_000)
+  expect(maxOutputOf('gpt-5.1')).toBe(32_000)
 })
 
 test("a known context window brings compaction to 60% of it, never later than the price step's point", () => {

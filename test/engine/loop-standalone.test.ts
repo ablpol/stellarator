@@ -84,3 +84,45 @@ test('runLoop runs a tool round and ends on the reply, with nothing but the engi
   })
   expect(messages.at(-1)).toMatchObject({ role: 'assistant', content: [{ text: 'done' }] })
 })
+
+test("a spec's own request limit holds for a reply longer than the timer plus 25 ms a token", async () => {
+  const encode = new TextEncoder()
+  const delta = `data: ${JSON.stringify({ type: 'response.output_text.delta', delta: 'a' })}\n\n`
+  // Data every 100 ms for a second, then the reply: past 300 ms + 20 x 25 ms.
+  const send = async (request: Request): Promise<Response> => {
+    let ticks = 0
+    const body = new ReadableStream<Uint8Array>({
+      async pull(controller) {
+        await new Promise((done) => setTimeout(done, 100))
+        // As fetch does: the request's limit ends the answer.
+        if (request.signal.aborted) return controller.error(request.signal.reason)
+        if (ticks++ < 10) return controller.enqueue(encode.encode(delta))
+        controller.enqueue(encode.encode(stream([REPLY])))
+        controller.close()
+      },
+    })
+    return new Response(body, { headers: { 'content-type': 'text/event-stream' } })
+  }
+  const end = await runLoop(
+    {
+      apiKey: 'test-key',
+      baseUrl: 'https://model.test/api/v1',
+      user: 'user-1',
+      sessionId: 'session-1',
+      instructions: 'Be brief.',
+      tools: [],
+      state: { loaded: newState('session-1'), async save() {} },
+      input: 'say hi',
+      request: () => ({ model: 'test/model', maxOutputTokens: 20 }),
+      send,
+      requestTimeoutMs: 300,
+      requestLimitMs: 5000,
+      maxSteps: 10,
+      finalAnswer: true,
+      signal: new AbortController().signal,
+      log: quiet,
+    },
+    { async onModelCall() {} },
+  )
+  expect(end).toMatchObject({ status: 'done', reason: 'reply' })
+})

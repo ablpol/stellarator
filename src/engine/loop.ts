@@ -124,6 +124,8 @@ export interface LoopSpec {
   /** `fetch` unless set (chat and motion: the transport's `request`). */
   send?(request: Request): Promise<Response>
   requestTimeoutMs: number
+  /** A request's limit in all, in place of `requestLimitMs` (`postResponse`'s `limitMs`). */
+  requestLimitMs?: number
   /** Tool rounds this attempt may run (the SDK's `stepCountIs`). */
   maxSteps: number
   capUsd?: number
@@ -421,6 +423,7 @@ async function postRetried(
         send: spec.send ?? ((request) => fetch(request)),
         signal: spec.signal,
         timeoutMs: spec.requestTimeoutMs,
+        limitMs: spec.requestLimitMs,
         onEvent: async (event) => {
           traced ||= leavesTrace(event)
           if (!quiet) await io.onEvent?.(event)
