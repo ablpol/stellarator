@@ -24,3 +24,14 @@ test('each wait is told first: the status, how long, which try of how many', asy
   ])
   expect(slept).toEqual([3000, 4000])
 })
+
+test('a cap on money can hold where every call reports its cost: Polytrope, a priced Anthropic model, OpenRouter', async () => {
+  const { reportsCost } = await import('../../src/providers/prices.js')
+  expect(reportsCost('polytrope/any-model')).toBe(true)
+  expect(reportsCost('anthropic/claude-haiku-5-5')).toBe(true)
+  expect(reportsCost('anthropic/claude-unpriced-9')).toBe(false)
+  expect(reportsCost('openai-chat/openai/gpt-x', 'https://openrouter.ai/api/v1')).toBe(true)
+  expect(reportsCost('openai-chat/gpt-x', 'https://chat.test/v1')).toBe(false)
+  expect(reportsCost('openai-chat/gpt-x', 'not a url')).toBe(false)
+  expect(reportsCost('openai-chat/gpt-x')).toBe(false)
+})

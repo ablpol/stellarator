@@ -382,3 +382,56 @@ test('a command that finds or ends processes by a pattern in its own text does n
   expect(out).toMatch(/^exit code: 0\n/)
   expect(out).toContain('survived')
 })
+
+// A fifth of a benchmark run's time went to `sleep N; tail log` on work that had already ended (2026-11-30).
+test('a sleep that opens a command ends when what an earlier command left running has finished, and the rest runs', async () => {
+  await call('bash', { command: '(sleep 1; echo built > out.txt) > /dev/null 2>&1 & echo started' })
+  const from = Date.now()
+  const out = await call('bash', { command: 'sleep 20; cat out.txt', wait_sec: 25 })
+  expect(Date.now() - from).toBeLessThan(10_000)
+  expect(out).toContain('exit code: 0\nbuilt')
+  expect(out).toMatch(/\[job 1 has nothing running any more: the sleep ended after \d+ s of 20\]/)
+}, 30_000)
+
+test('an interrupt during a held sleep stops the whole command: what follows the sleep is not run', async () => {
+  await call('bash', { command: 'sleep 30 > /dev/null 2>&1 & echo started' })
+  const controller = new AbortController()
+  const fn = find('bash')
+  setTimeout(() => controller.abort(), 1_200)
+  const out = (await fn.execute?.(
+    fn.inputSchema.parse({ command: 'sleep 20; touch ran.txt', wait_sec: 25 }),
+    { callId: 'c', signal: controller.signal },
+  )) as string
+  expect(out).toMatch(/^interrupted: /)
+  // Not started as a job either, where the rest would run once the shell's own sleep ended.
+  expect(shell.running().map((job) => job.number)).toEqual([1])
+  await new Promise((resolve) => setTimeout(resolve, 500))
+  expect(existsSync(join(home, 'ran.txt'))).toBe(false)
+}, 30_000)
+
+test('a sleep runs whole when nothing was left running, and when what was left goes on', async () => {
+  let from = Date.now()
+  let out = await call('bash', { command: 'sleep 2; echo alone' })
+  expect(Date.now() - from).toBeGreaterThanOrEqual(1_900)
+  expect(out).toContain('exit code: 0\nalone')
+  expect(out).not.toContain('the sleep ended')
+  await call('bash', { command: 'sleep 30 > /dev/null 2>&1 & echo started' })
+  from = Date.now()
+  out = await call('bash', { command: 'sleep 2 && echo late' })
+  expect(Date.now() - from).toBeGreaterThanOrEqual(1_900)
+  expect(out).toContain('exit code: 0\nlate')
+  expect(out).not.toContain('the sleep ended')
+}, 30_000)
+
+test('a sleep longer than the call waits, one in the background and one with more to it are left as they are', async () => {
+  await call('bash', { command: '(sleep 1) > /dev/null 2>&1 & echo started' })
+  // Longer than the wait: it goes on as a job, as any command does.
+  expect(await call('bash', { command: 'sleep 20; echo never', wait_sec: 1 })).toContain(
+    'still running as job 2',
+  )
+  await call('bash', { command: '(sleep 1) > /dev/null 2>&1 & echo started' })
+  const from = Date.now()
+  expect(await call('bash', { command: 'sleep 20 & echo now' })).toContain('exit code: 0\nnow')
+  expect(await call('bash', { command: 'sleep 0.1 || echo no; echo yes' })).toContain('yes')
+  expect(Date.now() - from).toBeLessThan(5_000)
+}, 30_000)

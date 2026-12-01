@@ -4,7 +4,7 @@ import { estimateTokens, outputCallId } from '../engine/index.js'
 import { PolytropeError } from '../polytrope/api.js'
 import { CANCELLED } from '../polytrope/commands.js'
 import { instructionFiles, projectInstructions, systemPrompt } from '../prompt.js'
-import { KNOWN_MODELS, priceOf } from '../providers/prices.js'
+import { KNOWN_MODELS, priceOf, reportsCost } from '../providers/prices.js'
 import { compactAt, costText, tokens, usageText } from '../run.js'
 import { exportSession } from '../session/export.js'
 import type { Remembered } from '../session/permissions.js'
@@ -199,18 +199,10 @@ const WHY = {
 const leftNames = (changed: string[], why: Record<string, keyof typeof WHY>) =>
   names(changed.map((name) => (why[name] ? `${name} (${WHY[why[name]]})` : name)))
 
-/**
- * Whether each call of `model` reports a cost: openai-chat reports none, nor does an unpriced model;
- * Polytrope's gateway reports one for every completed call.
- */
-const priced = (model: string) =>
-  model.startsWith('polytrope/') ||
-  (model.startsWith('anthropic/') && priceOf(bareModel(model), 0) !== null)
-
 /** A budget cannot hold on a model that reports no cost, so moving to one turns it off. */
 function keepBudgetPossible(ctx: CommandContext): void {
   const model = ctx.model()
-  if (ctx.budget() === undefined || priced(model)) return
+  if (ctx.budget() === undefined || reportsCost(model, ctx.urlFor(model))) return
   ctx.setBudget(undefined)
   ctx.notice('warn', `${model} reports no cost, so the budget is off.`)
 }
@@ -1144,7 +1136,7 @@ const RUN: Record<string, (ctx: CommandContext, args: string) => Promise<void> |
       return
     }
     const model = ctx.model()
-    if (!priced(model)) {
+    if (!reportsCost(model, ctx.urlFor(model))) {
       ctx.notice('warn', `The cost of ${model} cannot be known, so a budget cannot hold.`)
       return
     }

@@ -197,20 +197,38 @@ describe('toChat', () => {
     )
   })
 
-  test('a picture in a tool result is one line saying it cannot be shown, not a throw', () => {
-    const output = [
-      { type: 'input_text', text: '"/a.png: a image/png picture of 2 x 2 pixels, 70 bytes"' },
-      { type: 'input_image', detail: 'auto', image_url: 'data:image/png;base64,AA' },
+  test("a picture in a tool result follows the round's results in a message of its own, since a tool message carries text only", () => {
+    const picture = { type: 'input_image', detail: 'auto', image_url: 'data:image/png;base64,AA' }
+    const result = (id: string, parts: Json[]) => ({
+      type: 'function_call_output',
+      call_id: id,
+      output: parts,
+    })
+    const input = [
+      result('c', [
+        { type: 'input_text', text: '"/a.png: a image/png picture of 2 x 2 pixels, 70 bytes"' },
+        picture,
+      ]),
+      result('d', [{ type: 'input_text', text: '"ok"' }]),
+      { role: 'user', content: 'What is in it?' },
     ]
-    const input = [{ type: 'function_call_output', call_id: 'c', output }]
     expect(toChat(body({ input })).messages).toEqual([
       {
         role: 'tool',
         tool_call_id: 'c',
         content:
           '/a.png: a image/png picture of 2 x 2 pixels, 70 bytes\n' +
-          '[A picture was read here; it cannot be shown to this model.]',
+          '[The picture is in the message after these results.]',
       },
+      { role: 'tool', tool_call_id: 'd', content: 'ok' },
+      {
+        role: 'user',
+        content: [
+          { type: 'text', text: 'The picture read above:' },
+          { type: 'image_url', image_url: { url: 'data:image/png;base64,AA' } },
+        ],
+      },
+      { role: 'user', content: 'What is in it?' },
     ])
   })
 })
@@ -650,5 +668,213 @@ describe('a rate limit or an overload is waited out', () => {
       fetch: (async () => answers.shift()) as unknown as typeof globalThis.fetch,
     })
     expect((await send(request())).status).toBe(200)
+  })
+})
+
+// What real endpoints sent, read from OpenRouter's chat completions on 2026-11-30 (Claude, Gemini,
+// DeepSeek, Qwen, GPT): reasoning as `reasoning` and `reasoning_details`, a cost in the usage.
+describe('a router between us and the model', () => {
+  const chunk = (delta: Json, finish: string | null = null, more: Json = {}) =>
+    `data: ${JSON.stringify({ id: 'c1', model: MODEL, choices: [{ index: 0, delta, finish_reason: finish }], ...more })}\n\n`
+  const callChunk = chunk({
+    tool_calls: [
+      { index: 0, id: 'call_1', function: { name: 'echo', arguments: '{"text":"hi"}' } },
+    ],
+  })
+  const end =
+    chunk({}, 'tool_calls') +
+    `data: ${JSON.stringify({ id: 'c1', model: MODEL, choices: [], usage: { prompt_tokens: 10, completion_tokens: 5, total_tokens: 15, cost: 0.0123 } })}\n\ndata: [DONE]\n\n`
+  const call = {
+    type: 'function_call',
+    id: 'call_1',
+    call_id: 'call_1',
+    name: 'echo',
+    arguments: '{"text":"hi"}',
+    status: 'completed',
+  }
+  const replayed = (response: WireResponse) =>
+    toChat(body({ input: [hi, ...response.output.map((item) => toWire(fromWire(item as Json)))] }))
+      .messages
+
+  test('reasoning sent as `reasoning` with its details is shown, kept whole with its signature, and goes back as it came', async () => {
+    const { response, events } = await answer(
+      chunk({
+        role: 'assistant',
+        reasoning: 'Let me',
+        reasoning_details: [
+          { type: 'reasoning.text', text: 'Let me', index: 0, format: 'anthropic-claude-v1' },
+        ],
+      }) +
+        chunk({
+          reasoning: ' think.',
+          reasoning_details: [{ type: 'reasoning.text', text: ' think.', index: 0 }],
+        }) +
+        chunk({ reasoning_details: [{ type: 'reasoning.text', signature: 'sig', index: 0 }] }) +
+        callChunk +
+        end,
+    )
+    const details = [
+      {
+        type: 'reasoning.text',
+        text: 'Let me think.',
+        index: 0,
+        format: 'anthropic-claude-v1',
+        signature: 'sig',
+      },
+    ]
+    expect(events.filter((e) => e.type === 'response.reasoning_text.delta')).toHaveLength(2)
+    expect(response.output).toEqual([
+      {
+        type: 'reasoning',
+        id: 'c1_0',
+        summary: [],
+        content: [{ type: 'reasoning_text', text: 'Let me think.' }],
+        encrypted_content: JSON.stringify(details),
+        format: 'chat-reasoning-details',
+      },
+      call,
+    ])
+    expect(replayed(response)).toEqual([
+      hi,
+      {
+        role: 'assistant',
+        content: null,
+        tool_calls: [
+          {
+            id: 'call_1',
+            type: 'function',
+            function: { name: 'echo', arguments: '{"text":"hi"}' },
+          },
+        ],
+        reasoning_details: details,
+      },
+    ])
+  })
+
+  test('reasoning that is only an encrypted blob is kept and goes back too', async () => {
+    const details = [{ type: 'reasoning.encrypted', data: 'abc', index: 0 }]
+    const { response } = await answer(
+      chunk({ role: 'assistant', reasoning_details: details }) + callChunk + end,
+    )
+    expect(response.output[0]).toEqual({
+      type: 'reasoning',
+      id: 'c1_0',
+      summary: [],
+      content: [],
+      encrypted_content: JSON.stringify(details),
+      format: 'chat-reasoning-details',
+    })
+    expect(replayed(response)[1]).toMatchObject({ reasoning_details: details })
+  })
+
+  test("the cost the endpoint reports is the call's", async () => {
+    const { response } = await answer(chunk({ role: 'assistant', content: 'Hi.' }, 'stop') + end)
+    expect(response.usage).toMatchObject({ input_tokens: 10, output_tokens: 5, cost: 0.0123 })
+  })
+
+  test("on a person's own provider key the cost is the router's fee and the provider's bill, or unknown, and on the router's key the cost alone", async () => {
+    const usage = (more: Json) =>
+      chunk({ role: 'assistant', content: 'Hi.' }, 'stop') +
+      `data: ${JSON.stringify({ id: 'c1', model: MODEL, choices: [], usage: { prompt_tokens: 10, completion_tokens: 5, total_tokens: 15, cost: 0.001, ...more } })}\n\ndata: [DONE]\n\n`
+    const billed = await answer(
+      usage({ is_byok: true, cost_details: { upstream_inference_cost: 0.02 } }),
+    )
+    expect(billed.response.usage?.cost).toBeCloseTo(0.021, 6)
+    // The fee alone would let a budget run many times over: no cost is reported at all.
+    const unknown = await answer(usage({ is_byok: true }))
+    expect(unknown.response.usage).not.toHaveProperty('cost')
+    // On the router's own key the provider's bill is already in the cost (a recorded plain call).
+    const plain = await answer(
+      usage({
+        cost: 0.00015075,
+        is_byok: false,
+        cost_details: { upstream_inference_cost: 0.00015075 },
+      }),
+    )
+    expect(plain.response.usage?.cost).toBe(0.00015075)
+  })
+
+  test('to OpenRouter the request carries the effort and the cache mark, and to any other endpoint neither', async () => {
+    const sentTo = async (baseUrl: string, effort: string) => {
+      let sent: Json = {}
+      const send = openaiChatSend({
+        apiKey: 'k',
+        baseUrl,
+        fetch: (async (_url: unknown, init?: RequestInit) => {
+          sent = JSON.parse(String(init?.body))
+          return new Response(chunk({ role: 'assistant', content: 'Hi.' }, 'stop') + end, {
+            headers: { 'content-type': 'text/event-stream' },
+          })
+        }) as typeof globalThis.fetch,
+      })
+      await postResponse({
+        baseUrl: 'https://unused.test',
+        apiKey: 'unused',
+        body: body({ input: [hi], reasoning: { effort }, cache_control: { type: 'ephemeral' } }),
+        send,
+        signal: new AbortController().signal,
+        timeoutMs: 5_000,
+        onEvent: async () => {},
+      })
+      return sent
+    }
+    expect(await sentTo('https://openrouter.ai/api/v1', 'high')).toMatchObject({
+      reasoning: { effort: 'high' },
+      cache_control: { type: 'ephemeral' },
+    })
+    // OpenRouter's highest level is xhigh.
+    expect((await sentTo('https://openrouter.ai/api/v1', 'max')).reasoning).toEqual({
+      effort: 'xhigh',
+    })
+    const other = await sentTo('https://chat.test/v1', 'high')
+    expect(other).not.toHaveProperty('reasoning')
+    expect(other).not.toHaveProperty('cache_control')
+  })
+})
+
+describe('what endpoints get wrong in a call', () => {
+  const chunk = (delta: Json, finish: string | null = null) =>
+    `data: ${JSON.stringify({ id: 'c1', model: MODEL, choices: [{ index: 0, delta, finish_reason: finish }] })}\n\n`
+
+  test('a name repeated in every fragment is the name once, and arguments sent as an object are their JSON', async () => {
+    const { response } = await answer(
+      chunk({
+        tool_calls: [{ index: 0, id: 'call_1', function: { name: 'echo', arguments: '' } }],
+      }) +
+        chunk({
+          tool_calls: [{ index: 0, function: { name: 'echo', arguments: { text: 'hi' } } }],
+        }) +
+        chunk({}, 'tool_calls'),
+    )
+    expect(response.output).toEqual([
+      {
+        type: 'function_call',
+        id: 'call_1',
+        call_id: 'call_1',
+        name: 'echo',
+        arguments: '{"text":"hi"}',
+        status: 'completed',
+      },
+    ])
+  })
+
+  test('a call with no arguments at all is a call with none', async () => {
+    const { response } = await answer(
+      chunk({ tool_calls: [{ index: 0, id: 'call_1', function: { name: 'list' } }] }) +
+        chunk({}, 'tool_calls'),
+    )
+    expect(response.output[0]).toMatchObject({ name: 'list', arguments: '{}', status: 'completed' })
+  })
+
+  test('an ending the endpoint names its own way is an ending; a filter or an error is a failure', async () => {
+    for (const finish of ['eos', 'end_turn', 'COMPLETE']) {
+      const { response } = await answer(chunk({ role: 'assistant', content: 'Hi.' }, finish))
+      expect(response.status).toBe('completed')
+    }
+    for (const finish of ['content_filter', 'error', 'insufficient_system_resource']) {
+      await expect(answer(chunk({ role: 'assistant', content: 'Hi.' }, finish))).rejects.toThrow(
+        `The model stopped with ${finish}`,
+      )
+    }
   })
 })

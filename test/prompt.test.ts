@@ -40,6 +40,8 @@ test('the prompt without facts or project instructions is short and names no ben
   expect(prompt).toMatch(/not through a helper or an account you made for the test/)
   expect(prompt).toMatch(/still makes progress is not stuck/)
   expect(prompt).toMatch(/A doubt you would put in your report is work left/)
+  // sanitize-git-repo, three runs of four (2026-11-30): asked to replace keys, it rewrote 108 commits.
+  expect(prompt).toMatch(/cannot be undone and the request does not name .* is not yours to take/)
   for (const name of ['bash', 'bash_output', 'read', 'edit', 'write'])
     expect(prompt).toContain(name)
   expect(prompt).not.toMatch(/Terminal-Bench|benchmark/i)

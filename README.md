@@ -62,7 +62,7 @@ In the interface, `/help` lists every command and `?` on an empty input lists ev
 | `--model` | Key | Notes |
 | --- | --- | --- |
 | `anthropic/<model>` | `ANTHROPIC_API_KEY` | The default: `anthropic/claude-haiku-5-5`. |
-| `openai-chat/<model>` | `OPENAI_API_KEY` | Any OpenAI-compatible `/chat/completions` endpoint: pass `--base-url`. |
+| `openai-chat/<model>` | `OPENAI_API_KEY` | Any OpenAI-compatible `/chat/completions` endpoint: pass `--base-url`. At OpenRouter's address `--effort` and `--budget` hold too, and the prompt is cached. |
 | `polytrope/<model id>` | `stellarator login` | Runs on your Polytrope balance; `stellarator models` lists them. |
 
 A key is only ever sent to its own provider's address.
