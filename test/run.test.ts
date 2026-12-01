@@ -14,12 +14,7 @@ import {
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { afterEach, beforeEach, expect, test, vi } from 'vitest'
-import {
-  JOB_FINISH_CHECK,
-  JOB_SEND_BACK,
-  JOB_VERDICT_REQUEST,
-  jobNote,
-} from '../src/engine/index.js'
+import { JOB_FINISH_CHECK, JOB_VERDICT_REQUEST, jobNote } from '../src/engine/index.js'
 import { polytropeCommand } from '../src/polytrope/commands.js'
 import type { Send } from '../src/providers/shared.js'
 import {
@@ -367,56 +362,25 @@ test('a second turn sends the earlier conversation, with the instructions as fir
   expect(bodies[1]?.instructions).toBe(bodies[0]?.instructions)
 })
 
-test('with a clock the job note goes first and a reply after tool work draws the finish check once', async () => {
+test('with a clock the job note goes first, a reply after tool work draws the finish check once, and the report after it ends the turn', async () => {
   const { send, bodies } = scripted(
     inOrder([
       [call('write', { path: 'a.txt', content: 'a' })],
       [reply('Done.')],
       [reply('Checked: a.txt holds a.')],
-      [reply('DONE')],
     ]),
   )
   // 10 min 59 s is told as 10 minutes: never more time than there is.
   const result = await turn(send, { timeMs: 10 * 60_000 + 59_000 })
   expect(result).toMatchObject({ status: 'done', reason: 'reply', text: 'Checked: a.txt holds a.' })
-  // The fourth request is the verdict on that report, asked aside: its answer is no reply.
-  expect(bodies).toHaveLength(4)
-  expect(JSON.stringify(bodies[3]?.input)).toContain(JOB_VERDICT_REQUEST.slice(0, 40))
+  // No verdict is asked on that report (the send-back measured neutral over three runs, 2026-11-30).
+  expect(bodies).toHaveLength(3)
+  expect(JSON.stringify(bodies)).not.toContain(JOB_VERDICT_REQUEST.slice(0, 40))
   expect(JSON.stringify(bodies[0]?.input)).toContain(JSON.stringify(jobNote(10)).slice(1, -1))
   const checks = bodies.map(
     (body) => JSON.stringify(body.input).split(JOB_FINISH_CHECK.slice(0, 40)).length - 1,
   )
-  expect(checks).toEqual([0, 0, 1, 1])
-})
-
-test('a job that judges its own report unfinished is sent back to work with the minutes left', async () => {
-  const { send, bodies } = scripted(
-    inOrder([
-      [call('write', { path: 'a.txt', content: 'a' })],
-      [reply('a.txt is written.')],
-      [reply('a.txt is there, but b.txt was asked for too and is not.')],
-      [reply('UNFINISHED')],
-      [call('write', { path: 'b.txt', content: 'b' })],
-      [reply('Both files are in place.')],
-      [reply('DONE')],
-    ]),
-  )
-  const session = await openSession({ home, cwd: work })
-  const result = await turn(send, { timeMs: 10 * 60_000 }, session)
-  expect(result).toMatchObject({
-    status: 'done',
-    reason: 'reply',
-    text: 'Both files are in place.',
-  })
-  expect(await readFile(join(work, 'b.txt'), 'utf8')).toBe('b')
-  const back = JSON.stringify(bodies[4]?.input)
-  expect(back).toContain(JOB_SEND_BACK.slice(0, 40))
-  expect(back).toMatch(/About (9|10) minutes of this run are left\./)
-  // Neither the question nor its one-word answer is in what the session keeps.
-  const kept = await readFile(join(session.dir, 'state.json'), 'utf8')
-  expect(kept).not.toContain(JOB_VERDICT_REQUEST.slice(0, 40))
-  expect(kept).not.toContain('UNFINISHED')
-  expect(kept).toContain(JOB_SEND_BACK.slice(0, 40))
+  expect(checks).toEqual([0, 0, 1])
 })
 
 test('two edits of one file in one response are both applied, one at a time', async () => {

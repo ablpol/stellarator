@@ -9,12 +9,16 @@ import {
   CUT_CALL_OUTPUT,
   CUT_OFF,
   DEFAULT_FINAL_RESPONSE_DIRECTIVE,
+  EMPTY_REPLY,
   harnessNote,
   isHarnessNote,
   isPersonMessage,
+  refusedForPicture,
   requestTokens,
   sizeOf,
   stubOldImages,
+  WRITTEN_CALL,
+  withoutImages,
 } from './context.js'
 import { type DoomVerdict, DoomWatch, identityOf, responseText } from './doom.js'
 import { minutesLeft } from './job.js'
@@ -134,7 +138,8 @@ export interface LoopSpec {
   maxSteps: number
   capUsd?: number
   spentUsd?(): number
-  deadlineMs?: number
+  /** When the run must stop, as a clock time; a function is read at each stop, for a deadline that moves with the work. */
+  deadlineMs?: number | (() => number)
   stop?(): boolean
   /**
    * What the person said while the run worked. Drained after each tool round that a request follows;
@@ -215,6 +220,8 @@ export const NOT_STARTED_SUMMARY = 'Not started'
 export const HALTED_SUMMARY = 'Halted'
 /** Cut-off replies continued in a row (text, thinking or calls) before the run ends `output_cap`. */
 export const CUT_OFFS_IN_A_ROW = 2
+/** The most a turn asks again after a reply with no words and no call (`EMPTY_REPLY`). */
+export const EMPTY_REPLIES = 2
 /** The most a job is sent back to work in one turn on its own verdict (`LoopSpec.verdict`). */
 export const SEND_BACKS = 2
 /**
@@ -255,6 +262,42 @@ export const notStartedOutput = (name: string) =>
 export const doomHaltOutput = (verdict: DoomVerdict) =>
   `Run halted by doom-loop detection: ${verdict.message}`
 export { CUT_CALL_OUTPUT, CUT_OFF }
+
+/** The parts of a response's messages. */
+const partsOf = (response: WireResponse): Row[] =>
+  response.output.flatMap((item) =>
+    item.type === 'message' && Array.isArray(item.content) ? item.content.filter(isRecord) : [],
+  )
+
+/** Whether a response says anything: a message with text in it, or a refusal. */
+function said(response: WireResponse): boolean {
+  return partsOf(response).some(
+    (part) => part.type === 'refusal' || (typeof part.text === 'string' && part.text.trim() !== ''),
+  )
+}
+
+/** The markup a model's call leaks into its text when it does not go out as a call. */
+const CALL_MARKUP = /<[｜|]?tool[▁_ ]?calls?[▁_ ]?begin[｜|]?>|<\/?tool_call>|<function=/
+
+/**
+ * Whether a reply writes a call to one of the run's tools out as text: leaked call markup, or a tool's name
+ * called with a named argument or a quoted one (`edit(path=`, `write("a.py"`), which prose about code
+ * seldom does with these names; a method (`file.read("x")`) is not one.
+ */
+function wroteCall(response: WireResponse, definitions: Row[]): boolean {
+  const text = partsOf(response)
+    .map((part) => (typeof part.text === 'string' ? part.text : ''))
+    .join('\n')
+  if (text === '') return false
+  if (CALL_MARKUP.test(text)) return definitions.length > 0
+  return definitions.some(
+    (tool) =>
+      typeof tool.name === 'string' &&
+      new RegExp(`(?<![.\\w])${tool.name.replace(/[^\w]/g, '\\$&')}\\(\\s*(?:\\w+\\s*=|["'])`).test(
+        text,
+      ),
+  )
+}
 
 type Row = Record<string, unknown>
 /** An output as the SDK keeps it unsent: `{callId, name, output}`, or `output: null` with `error`. */
@@ -541,6 +584,8 @@ export async function runLoop(spec: LoopSpec, io: LoopIo): Promise<LoopEnd> {
   let items: unknown[] = Array.isArray(st.messages) ? [...st.messages] : []
   let rounds = 0
   let cutOffs = 0
+  let emptyReplies = 0
+  let toldToCall = false
   let doomStop: DoomVerdict | null = null
   /**
    * Whether the turn under way already holds this note: an earlier attempt of the run wrote it. A
@@ -607,11 +652,22 @@ export async function runLoop(spec: LoopSpec, io: LoopIo): Promise<LoopEnd> {
     return { callId, name: item.name, raw, ...parseArgs(raw), tool: findTool(item.name) }
   }
 
+  const deadlineMs = (): number | undefined =>
+    typeof spec.deadlineMs === 'function' ? spec.deadlineMs() : spec.deadlineMs
+
   const stopReason = (): StopReason | null => {
     if (rounds >= spec.maxSteps) return 'max_steps'
     if (spec.capUsd !== undefined && (spec.spentUsd?.() ?? 0) >= spec.capUsd) return 'max_usd'
-    if (spec.deadlineMs !== undefined && now() >= spec.deadlineMs) return 'max_time'
+    const deadline = deadlineMs()
+    if (deadline !== undefined && now() >= deadline) return 'max_time'
     return spec.stop?.() ? 'stop_condition' : null
+  }
+
+  const timeUsed = (): number => {
+    const deadline = deadlineMs()
+    return deadline !== undefined && deadline > startedAt
+      ? (now() - startedAt) / (deadline - startedAt)
+      : 0
   }
 
   /** The share of the steps, dollars or time used, whichever is most. */
@@ -619,20 +675,49 @@ export async function runLoop(spec: LoopSpec, io: LoopIo): Promise<LoopEnd> {
     Math.max(
       rounds / spec.maxSteps,
       spec.capUsd ? (spec.spentUsd?.() ?? 0) / spec.capUsd : 0,
-      spec.deadlineMs !== undefined && spec.deadlineMs > startedAt
-        ? (now() - startedAt) / (spec.deadlineMs - startedAt)
-        : 0,
+      timeUsed(),
     )
 
   // ---- requests ----
   const definitions = spec.tools.map(toolDefinition)
   let lastBody: Row = {}
+  // Set once a request was answered only without its pictures: the person's message lands without them too.
+  let picturesGone = false
   const post = async (body: Row, final: boolean, quiet = false): Promise<WireResponse> => {
     if (!quiet) lastBody = body
     return postRetried(spec, io, body, final, quiet)
   }
-  const send = (turn: { final: boolean; previous: readonly LoopCall[] }, extras: unknown[] = []) =>
-    post(requestBody(spec, [...items, ...extras], turn, definitions), turn.final)
+  const send = async (
+    turn: { final: boolean; previous: readonly LoopCall[] },
+    extras: unknown[] = [],
+  ) => {
+    try {
+      return await post(requestBody(spec, [...items, ...extras], turn, definitions), turn.final)
+    } catch (error) {
+      // A model that takes no pictures refuses the request that carries one, and would refuse every later
+      // one of the session. The request is asked once more without them, and only when that is
+      // answered do the pictures go for good: a refusal that was about something else (a model's name
+      // with "vision" in it, a picture too large) fails again and leaves the conversation as it was.
+      // Any other failure of the second request (an interrupt, an empty balance) is its own.
+      const bare = withoutImages(items)
+      const bareExtras = withoutImages(extras)
+      if (!refusedForPicture(error) || (bare === items && bareExtras === extras)) throw error
+      log.warn({}, 'the model refused a request for its pictures; asking again without them')
+      let answer: WireResponse
+      try {
+        answer = await post(
+          requestBody(spec, [...bare, ...bareExtras], turn, definitions),
+          turn.final,
+        )
+      } catch (again) {
+        throw refusedForPicture(again) ? error : again
+      }
+      items = [...bare]
+      picturesGone = true
+      await save({ messages: items })
+      return answer
+    }
+  }
 
   /**
    * The model's verdict on the report it just gave, asked aside as a summary is: the same cached
@@ -702,7 +787,7 @@ export async function runLoop(spec: LoopSpec, io: LoopIo): Promise<LoopEnd> {
   }
 
   /** A response landing: cleaned once, saved with what came before it, then the doom checks. */
-  const land = async (response: WireResponse, pending: unknown[]) => {
+  const land = async (response: WireResponse, pending: readonly unknown[]) => {
     const cutIds = new Set(
       response.output
         .filter((item) => item.type === 'function_call' && item.status === 'incomplete')
@@ -757,7 +842,8 @@ export async function runLoop(spec: LoopSpec, io: LoopIo): Promise<LoopEnd> {
       midText ||
       (limited &&
         (cutNames.length > 0 || response.output.every((item) => item.type === 'reasoning')))
-    return { response, calls, cutNames, cut, midText }
+    // `kept`: how many items of this response the conversation now ends with.
+    return { response, calls, cutNames, cut, midText, kept: thought ? 0 : cleaned.length }
   }
 
   // ---- calls ----
@@ -1059,7 +1145,8 @@ export async function runLoop(spec: LoopSpec, io: LoopIo): Promise<LoopEnd> {
     if (st.status !== 'awaiting_async_tools' && st.status !== 'awaiting_client_tools') {
       await save({ status: 'in_progress' })
     }
-    landed = await land(await send({ final: false, previous: loadedCalls }, pending), pending)
+    const answer = await send({ final: false, previous: loadedCalls }, pending)
+    landed = await land(answer, picturesGone ? withoutImages(pending) : pending)
   } else {
     const held = (Array.isArray(st.pendingToolCalls) ? st.pendingToolCalls : []) as {
       id: string
@@ -1144,7 +1231,7 @@ export async function runLoop(spec: LoopSpec, io: LoopIo): Promise<LoopEnd> {
   // ---- 2-10. the loop ----
   for (;;) {
     if (spec.signal.aborted) return end({ status: 'cancelled' })
-    const { response, calls, cutNames, cut, midText } = landed
+    const { response, calls, cutNames, cut, midText, kept } = landed
     if (!cut) cutOffs = 0
 
     if (calls.length === 0) {
@@ -1154,6 +1241,28 @@ export async function runLoop(spec: LoopSpec, io: LoopIo): Promise<LoopEnd> {
         cutOffs += 1
         log.info({ cutOffs, midText }, 'agent reply cut off at the output limit; continuing')
         items = [...items, harnessNote(midText ? CUT_OFF.text : CUT_OFF.thinking)]
+        await save({ messages: items })
+        landed = await land(await send({ final: false, previous: [] }), [])
+        continue
+      }
+      // A finished response that holds something yet says nothing: thinking alone, or a message with no
+      // text. One with no output at all keeps its own rule (`finish`), and a filtered one is not asked again.
+      const silent =
+        response.status === 'completed' && response.output.length > 0 && !said(response)
+      if (!cut && !reason && emptyReplies < EMPTY_REPLIES && silent) {
+        emptyReplies += 1
+        log.info({ emptyReplies }, 'agent reply had no words and no call; asking again')
+        // What it left is not kept: providers refuse a turn of thinking alone, and an empty message.
+        items = items.slice(0, items.length - kept)
+        items = [...items, harnessNote(EMPTY_REPLY)]
+        await save({ messages: items })
+        landed = await land(await send({ final: false, previous: [] }), [])
+        continue
+      }
+      if (!cut && !reason && !toldToCall && wroteCall(response, definitions)) {
+        toldToCall = true
+        log.info({}, 'agent wrote a tool call as text; asking for the call')
+        items = [...items, harnessNote(WRITTEN_CALL)]
         await save({ messages: items })
         landed = await land(await send({ final: false, previous: [] }), [])
         continue
@@ -1178,7 +1287,7 @@ export async function runLoop(spec: LoopSpec, io: LoopIo): Promise<LoopEnd> {
         if (back && !spec.signal.aborted && !stopReason() && used() < 0.8) {
           sentBack += 1
           const left =
-            spec.deadlineMs === undefined ? '' : ` ${minutesLeft(spec.deadlineMs - now())}`
+            deadlineMs() === undefined ? '' : ` ${minutesLeft((deadlineMs() as number) - now())}`
           log.info({ sentBack }, 'agent judged its report unfinished; sent back to work')
           items = [...items, harnessNote(`${spec.verdict.sendBack}${left}`)]
           await save({ messages: items })

@@ -131,6 +131,40 @@ export function stubOldImages(items: readonly unknown[]): readonly unknown[] {
   })
 }
 
+/** What a picture becomes when the model refused the request that carried it. */
+export const REFUSED_IMAGE_STUB =
+  '[A picture was here. The model refused the request that carried it, so it was taken out: this model takes no pictures.]'
+
+/** `items` with every picture taken out (`REFUSED_IMAGE_STUB` in its place); `items` itself when it holds none. */
+export function withoutImages(items: readonly unknown[]): readonly unknown[] {
+  if (!items.some((item) => partsOf(item)?.some(isImagePart))) return items
+  return items.map((item) => {
+    const parts = partsOf(item)
+    if (!parts?.some(isImagePart)) return item
+    const record = asRecord(item)
+    const swapped = parts.map((part) =>
+      isImagePart(part) ? { type: 'input_text', text: REFUSED_IMAGE_STUB } : part,
+    )
+    return Array.isArray(record.output)
+      ? { ...record, output: swapped }
+      : { ...record, content: swapped }
+  })
+}
+
+/**
+ * Whether an endpoint refused a request, before any answer, for a picture in it: a 400, 404, 415 or 422 whose
+ * words name images (OpenRouter's 404 "No endpoints found that support image input", for one of the quarter
+ * of its tool models that take text only). A failure once the answer had begun is not one: it may be billed.
+ */
+export function refusedForPicture(error: unknown): boolean {
+  if (!(error instanceof Error)) return false
+  const { statusCode, body } = error as { statusCode?: unknown; body?: unknown }
+  if (statusCode !== 400 && statusCode !== 404 && statusCode !== 415 && statusCode !== 422) {
+    return false
+  }
+  return /image|vision|modalit/i.test(`${error.message} ${typeof body === 'string' ? body : ''}`)
+}
+
 /** What the SDK writes before the JSON of a settled deferred tool's `tool_task_result` message. */
 const TASK_RESULT_BOUNDARY = '[tool task result'
 
@@ -215,6 +249,20 @@ export const CUT_OFF = {
     'The output limit cut off your reply while you were still thinking. Think less and answer, or take a smaller step.',
   text: "Your last response hit the output limit and was cut off mid-text. Continue right where it stopped, without repeating it; if what you're writing is long, split it into smaller pieces.",
 }
+
+/**
+ * What the model reads after a reply with no words and no call: some models end a turn on thinking alone
+ * (Grok 4.3 through OpenRouter did, 2026-11-30), and the run would report an empty answer as done.
+ */
+export const EMPTY_REPLY =
+  'Your last reply had no text and called no tool. If the work is done, give your answer now; if it is not, go on with your tools.'
+
+/**
+ * What the model reads once a turn after a reply that writes a tool call out as text and makes none: Llama 4
+ * Scout wrote `edit(path=...)` with an output it made up, Nova 2 Lite leaked its call markup (2026-11-30).
+ */
+export const WRITTEN_CALL =
+  'You wrote a tool call as text, so nothing ran, and any output you showed for it is not real. Make the call itself with your tools.'
 
 /** The output of a call the output limit cut off mid-write: kept, answered, never run. */
 export const CUT_CALL_OUTPUT = 'Not run: the output limit cut this call off before it was complete.'

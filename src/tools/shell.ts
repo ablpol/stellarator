@@ -110,6 +110,14 @@ const NAMED_MAX = 10
 const UNSANDBOXED =
   'The sandbox cannot run here: every command runs outside it after the person agrees.'
 
+/**
+ * A command that opens with `sleep N` and goes on after it (`;`, `&&`, a new line) or ends there. Not one in the
+ * background, with a redirection, or with `||` after it.
+ */
+const LEADING_SLEEP = /^\s*sleep[ \t]+(\d+(?:\.\d+)?)s?[ \t]*(?:;|&&|\n|$)/
+/** How often a held sleep looks at what it waits for. */
+const NAP_POLL_MS = 500
+
 const WAIT = z
   .number()
   .optional()
@@ -609,6 +617,37 @@ export function shellTools(env: ToolEnv): {
     return lines.map((line) => `\n${line}`).join('')
   }
 
+  /**
+   * A command that opens with a sleep while something an earlier command started still runs is waiting for it: in
+   * the fourth Terminal-Bench run a fifth of the agent's time (110 of 581 minutes) went to `sleep 240; tail log`
+   * on work that had often ended. The sleep is held here in place of the shell: it ends when one of those jobs has
+   * nothing running any more, and the rest of the command runs then. A sleep longer than the call waits is left to
+   * the shell, where it goes on as a job; so is one when nothing of ours runs.
+   */
+  const nap = async (command: string, wait: number, signal: AbortSignal) => {
+    const found = LEADING_SLEEP.exec(command)
+    const seconds = Number(found?.[1])
+    if (!found || !(seconds > 0) || seconds > wait) return undefined
+    const watched = [...jobs.values()].filter(alive)
+    if (watched.length === 0) return undefined
+    const from = now()
+    let over: Job | undefined
+    while (!over && !signal.aborted && now() - from < seconds * 1000) {
+      await new Promise((resolve) =>
+        setTimeout(resolve, Math.min(NAP_POLL_MS, seconds * 1000 - (now() - from))),
+      )
+      over = watched.find((job) => !alive(job))
+    }
+    const took = Math.floor((now() - from) / 1000)
+    return {
+      rest: command.slice(found[0].length),
+      took,
+      note: over
+        ? `[job ${over.number} has nothing running any more: the sleep ended after ${took} s of ${seconds}]`
+        : undefined,
+    }
+  }
+
   /** The job a call waits on now. */
   let waitingOn: Job | null = null
   /** Waits for a job, then says how it stands, what it printed since the last look, and the rest. */
@@ -696,7 +735,9 @@ export function shellTools(env: ToolEnv): {
       'and stderr together). The working directory carries over from one call to the next; ' +
       'variables and other shell state do not. The call waits up to wait_sec seconds. A ' +
       'command still running then is not stopped: it goes on as a job, and the result gives ' +
-      'its number, what it printed so far and how to look at it again or stop it. Commands ' +
+      'its number, what it printed so far and how to look at it again or stop it. A sleep ' +
+      'that opens a command ends early once something an earlier command left running has ' +
+      'finished, so sleep as long as the work may take, with a wait_sec that covers the sleep. Commands ' +
       "get no keyboard: answer a program's questions with flags, a pipe, a here-document or " +
       `expect. Output longer than ${OUTPUT_MAX.toLocaleString('en-US')} characters keeps its ` +
       `first and last ${(OUTPUT_MAX / 2).toLocaleString('en-US')}; a job's whole output stays ` +
@@ -715,8 +756,21 @@ export function shellTools(env: ToolEnv): {
       if (!command.trim()) {
         throw new ToolError('The command is empty.', 'Give the bash command to run.')
       }
-      const wait = waitOf(wait_sec)
+      let wait = waitOf(wait_sec)
       const notes: string[] = []
+      // What the shell runs: the command, or what follows a sleep that was held here. Held before the person's
+      // files are listed and the command is judged, so neither is stale when it starts.
+      let run = command
+      const napped = await nap(command, wait, signal)
+      if (napped) {
+        // An interrupt during the sleep stops the whole command: what follows the sleep is not started.
+        if (signal.aborted) {
+          return 'interrupted: the run was stopped during the sleep that opens this command; nothing after it ran.'
+        }
+        run = napped.rest.trim() ? napped.rest : ':'
+        wait = Math.max(1, wait - napped.took)
+        if (napped.note) notes.push(napped.note)
+      }
       let dir = carriedDir() ?? env.cwd
       if (!isDir(dir)) {
         notes.push(`[${dir} is gone: this command ran in ${env.cwd}]`)
@@ -827,7 +881,7 @@ export function shellTools(env: ToolEnv): {
             writableFile: cwdOf,
             output: log,
             argv: ['bash', '-c', START, '_', cwdOf],
-            env: { ...commandEnv(), [COMMAND_VAR]: command },
+            env: { ...commandEnv(), [COMMAND_VAR]: run },
             ...(protect.length > 0 && { protect }),
           })
         } catch (error) {
@@ -858,13 +912,13 @@ export function shellTools(env: ToolEnv): {
                 cwd: dir,
                 detached: true,
                 stdio: ['ignore', fd, fd],
-                env: { ...outsideEnv(commandEnv(), realOr(env.cwd)), [COMMAND_VAR]: command },
+                env: { ...outsideEnv(commandEnv(), realOr(env.cwd)), [COMMAND_VAR]: run },
               })
             : spawn('bash', ['-c', START, '_', cwdOf], {
                 cwd: dir,
                 detached: true,
                 stdio: ['ignore', fd, fd],
-                env: { ...commandEnv(), [COMMAND_VAR]: command },
+                env: { ...commandEnv(), [COMMAND_VAR]: run },
               })
       } finally {
         closeSync(fd)

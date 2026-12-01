@@ -7,7 +7,7 @@ import { parseArgs } from 'node:util'
 import { PolytropeError, printable } from './polytrope/api.js'
 import { type Credential, secretsOf } from './polytrope/credentials.js'
 import { stellaratorHome } from './prompt.js'
-import { priceOf, shortModel } from './providers/prices.js'
+import { reportsCost, shortModel } from './providers/prices.js'
 import type { Send } from './providers/shared.js'
 import type { TurnResult } from './run.js'
 import type { AskRequest } from './safety/ask.js'
@@ -539,12 +539,7 @@ async function interactive(values: Values, pickSession: boolean): Promise<number
   const problem = demo ? null : modelProblem(modelName, baseUrl)
   if (problem) fail(problem)
   const bare = modelName.slice(modelName.indexOf('/') + 1)
-  if (
-    budgetUsd !== undefined &&
-    !demo &&
-    !modelName.startsWith('polytrope/') &&
-    (modelName.startsWith('openai-chat/') || priceOf(bare, 0) === null)
-  ) {
+  if (budgetUsd !== undefined && !demo && !reportsCost(modelName, baseUrl)) {
     fail(`The cost of ${bare} cannot be known, so --budget cannot hold.`)
   }
   const session = resumed ?? (await opening())
@@ -786,13 +781,10 @@ async function main(): Promise<number> {
     values['max-steps'] === undefined
       ? undefined
       : positive(values['max-steps'], '--max-steps', true)
-  // A cap on money needs each call's cost: openai-chat reports none, nor does an unpriced model.
-  // The gateway reports one for every completed call, and runTurn ends a run on one without.
-  if (
-    budgetUsd !== undefined &&
-    provider !== 'polytrope' &&
-    (provider === 'openai-chat' || priceOf(model, 0) === null)
-  ) {
+  // A cap on money needs each call's cost: an unpriced model reports none, nor does an openai-chat endpoint
+  // that is not OpenRouter. The gateway and OpenRouter report one for every completed call, and runTurn ends
+  // a run on one without.
+  if (budgetUsd !== undefined && !reportsCost(modelName, baseUrl)) {
     fail(
       `The cost of ${model} cannot be known, so --budget cannot hold; use --time or --max-steps instead.`,
     )

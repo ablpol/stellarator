@@ -61,3 +61,23 @@ export function priceOf(model: string, promptTokens: number): Price | null {
   if (model === 'claude-haiku-5-5' && promptTokens > 100_000) return HAIKU_5_5_LONG
   return Object.hasOwn(PRICES, model) ? (PRICES[model] ?? null) : null
 }
+
+/** Whether `baseUrl` is OpenRouter's: a router that reports each call's cost and takes its own fields. */
+export function isRouter(baseUrl: string | undefined): boolean {
+  try {
+    return new URL(baseUrl ?? '').hostname === 'openrouter.ai'
+  } catch {
+    return false
+  }
+}
+
+/**
+ * Whether every call of `model` (named with its provider) at `baseUrl` reports its cost, so a cap on money can
+ * hold: Polytrope's gateway does, a priced Anthropic model is counted here, and OpenRouter sends a cost with the
+ * usage. Any other OpenAI-compatible endpoint reports none.
+ */
+export function reportsCost(model: string, baseUrl?: string): boolean {
+  if (model.startsWith('polytrope/')) return true
+  if (model.startsWith('openai-chat/')) return isRouter(baseUrl)
+  return priceOf(model.replace(/^anthropic\//, ''), 0) !== null
+}
