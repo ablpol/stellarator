@@ -41,7 +41,7 @@ The loop speaks one wire format. Each adapter turns that request into its API's 
 | `anthropic.ts` | Anthropic's Messages API. |
 | `openai-chat.ts` | Any OpenAI-compatible `/chat/completions` endpoint. |
 | `polytrope.ts` | Polytrope's gateway, on your account's balance. |
-| `prices.ts` | Model prices, for `/cost` and `--budget`. |
+| `prices.ts` | Model prices, for `/cost` and `--budget`, and the default model, which follows the credential. |
 | `shared.ts` | What the adapters share: refusals, waiting out a rate limit. |
 
 ### `src/tools/`: what the agent can do
@@ -80,7 +80,7 @@ The loop speaks one wire format. Each adapter turns that request into its API's 
 
 | File | What it holds |
 | --- | --- |
-| `account.ts`, `credentials.ts` | Signing in with a device code, and keeping the token in the keychain. |
+| `account.ts`, `credentials.ts` | Signing in with a device code (the machine's name, the page opened in the browser), and keeping the token in the keychain. |
 | `api.ts` | The calls to Polytrope's API. |
 | `agents.ts` | Your hosted agents: sending a message, following a run, answering its cards. |
 | `commands.ts` | `login`, `logout`, `whoami`, `models`, `agents`, `agent`. |

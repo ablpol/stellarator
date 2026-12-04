@@ -1,6 +1,6 @@
 import { hostname } from 'node:os'
 import { afterEach, describe, expect, it, vi } from 'vitest'
-import { account, deviceName, funds, signIn, signOut } from '../../src/polytrope/account'
+import { account, deviceName, funds, openPage, signIn, signOut } from '../../src/polytrope/account'
 import type { PolytropeError } from '../../src/polytrope/api'
 
 const S = 'http://127.0.0.1:9'
@@ -190,10 +190,68 @@ describe('signIn', () => {
 })
 
 describe('deviceName', () => {
-  it('is the hostname cut to 64 characters, or Terminal', () => {
-    expect(deviceName()).toBe(hostname().slice(0, 64) || 'Terminal')
-    expect(deviceName('x'.repeat(70))).toBe('x'.repeat(64))
-    expect(deviceName('')).toBe('Terminal')
+  it('is the hostname cut to 64 characters, or Terminal, away from macOS', async () => {
+    const run = vi.fn(async () => 'never asked\n')
+    expect(await deviceName({ platform: 'linux', run })).toBe(hostname().slice(0, 64) || 'Terminal')
+    expect(await deviceName({ platform: 'linux', host: 'x'.repeat(70), run })).toBe('x'.repeat(64))
+    expect(await deviceName({ platform: 'linux', host: '', run })).toBe('Terminal')
+    expect(run).not.toHaveBeenCalled()
+  })
+
+  it("on macOS is the computer's name from scutil at its fixed path, else the hostname", async () => {
+    const run = vi.fn(async () => 'Ada’s MacBook Air\n')
+    const host = 'ip-192-168-0-215.eu-west-1.compute.internal'
+    expect(await deviceName({ platform: 'darwin', host, run })).toBe('Ada’s MacBook Air')
+    expect(run).toHaveBeenCalledWith('/usr/sbin/scutil', ['--get', 'ComputerName'])
+    const failing = vi.fn(async () => {
+      throw new Error('timed out')
+    })
+    expect(await deviceName({ platform: 'darwin', host, run: failing })).toBe(host)
+    expect(await deviceName({ platform: 'darwin', host, run: async () => ' \n' })).toBe(host)
+  })
+})
+
+describe('openPage', () => {
+  const URL = 'https://polytrope.ai/device'
+  /** Where the page would open: each program and its arguments. */
+  const opened = (url: string, env: NodeJS.ProcessEnv, platform: NodeJS.Platform) => {
+    const spawned: [string, string[]][] = []
+    openPage(url, {
+      env,
+      platform,
+      find: (name) => (name === 'xdg-open' ? '/usr/bin/xdg-open' : undefined),
+      spawn: (file, args) => spawned.push([file, args]),
+    })
+    return spawned
+  }
+
+  it("opens an https page with macOS's open, or xdg-open where Linux has a display", () => {
+    expect(opened(URL, {}, 'darwin')).toEqual([['/usr/bin/open', [URL]]])
+    expect(opened(URL, { DISPLAY: ':0' }, 'linux')).toEqual([['/usr/bin/xdg-open', [URL]]])
+    expect(opened(URL, { WAYLAND_DISPLAY: 'wayland-0' }, 'linux')).toEqual([
+      ['/usr/bin/xdg-open', [URL]],
+    ])
+  })
+
+  it('opens nothing over ssh, on Linux without a display, or for an address that is not https', () => {
+    expect(opened(URL, { SSH_CONNECTION: '10.0.0.1 22 10.0.0.2 22' }, 'darwin')).toEqual([])
+    expect(opened(URL, { SSH_TTY: '/dev/ttys001', DISPLAY: ':0' }, 'linux')).toEqual([])
+    expect(opened(URL, {}, 'linux')).toEqual([])
+    expect(opened('http://polytrope.ai/device', {}, 'darwin')).toEqual([])
+    expect(opened('javascript:alert(1)', {}, 'darwin')).toEqual([])
+    expect(opened('not a url', {}, 'darwin')).toEqual([])
+    expect(opened(URL, {}, 'win32')).toEqual([])
+  })
+
+  it('opens nothing on Linux when no xdg-open is installed', () => {
+    const spawned: string[] = []
+    openPage(URL, {
+      env: { DISPLAY: ':0' },
+      platform: 'linux',
+      find: () => undefined,
+      spawn: (file) => spawned.push(file),
+    })
+    expect(spawned).toEqual([])
   })
 })
 

@@ -2,9 +2,9 @@ import { chmod, mkdir, readFile, stat, writeFile } from 'node:fs/promises'
 import { dirname, join, relative } from 'node:path'
 import { estimateTokens, outputCallId } from '../engine/index.js'
 import { PolytropeError } from '../polytrope/api.js'
-import { CANCELLED } from '../polytrope/commands.js'
+import { CANCELLED, TOKEN_REACH } from '../polytrope/commands.js'
 import { instructionFiles, projectInstructions, systemPrompt } from '../prompt.js'
-import { KNOWN_MODELS, priceOf, reportsCost } from '../providers/prices.js'
+import { GATEWAY_MODEL, KNOWN_MODELS, priceOf, reportsCost } from '../providers/prices.js'
 import { compactAt, costText, tokens, usageText } from '../run.js'
 import { exportSession } from '../session/export.js'
 import type { Remembered } from '../session/permissions.js'
@@ -245,6 +245,7 @@ async function signInHere(ctx: CommandContext, account: Account): Promise<void> 
     cancel,
   )
   let said = ''
+  let signed = false
   try {
     const exit = await account.login({
       signal: stop.signal,
@@ -273,7 +274,13 @@ async function signInHere(ctx: CommandContext, account: Account): Promise<void> 
         )
       },
     })
-    sayAll(ctx, said, exit === 0 ? 'ok' : 'needsYou')
+    signed = exit === 0
+    if (!signed) sayAll(ctx, said, 'needsYou')
+    else {
+      // The sandbox note is a caution, not a success.
+      for (const line of said.split('\n'))
+        if (line.trim()) ctx.notice(line === TOKEN_REACH ? 'info' : 'ok', line)
+    }
   } catch (error) {
     if (stop.signal.aborted) return ctx.notice('info', CANCELLED)
     sayAll(ctx, said, 'info')
@@ -283,6 +290,13 @@ async function signInHere(ctx: CommandContext, account: Account): Promise<void> 
     const shown = ctx.state().picker
     if (shown?.kind === 'login' && titles.includes(shown.title)) ctx.set({ picker: null })
     ctx.refreshBalance()
+  }
+  // Signed in, a model that cannot run (no key for it) moves to one that can.
+  if (!signed) return
+  try {
+    await ctx.sendFor(ctx.model())
+  } catch {
+    await switchModel(ctx, GATEWAY_MODEL)
   }
 }
 
@@ -954,6 +968,11 @@ const RUN: Record<string, (ctx: CommandContext, args: string) => Promise<void> |
       })
     }
     ctx.picker({ kind: 'model', title: 'Model', rows }, async (id) => {
+      // Polytrope's row when not signed in starts the sign-in, as /login does.
+      if (id === 'polytrope' && ctx.account) {
+        if (!idle(ctx, '/login')) return
+        return signInHere(ctx, ctx.account)
+      }
       const hint = id.includes('/') ? undefined : rows.find((r) => r.id === id)
       if (hint) return ctx.notice('needsYou', `${hint.label}: ${hint.detail}.`)
       return switchModel(ctx, id)
@@ -1230,6 +1249,14 @@ const RUN: Record<string, (ctx: CommandContext, args: string) => Promise<void> |
     if (!account) return ctx.notice('info', NOT_HERE)
     // A running turn holds the token a sign-in would replace and sign out.
     if (!idle(ctx, '/login')) return
+    // The key's row only where the key's model cannot be built, as /model tells it: with the key
+    // set it is already in use, and setting it again changes nothing.
+    let keyed = true
+    try {
+      await ctx.sendFor(`anthropic/${KNOWN_MODELS[0]}`)
+    } catch {
+      keyed = false
+    }
     ctx.picker(
       {
         kind: 'login',
@@ -1240,9 +1267,24 @@ const RUN: Record<string, (ctx: CommandContext, args: string) => Promise<void> |
             label: 'Polytrope (sign in with a code)',
             detail: 'approve it in the app',
           },
+          ...(keyed
+            ? []
+            : [
+                {
+                  id: 'key',
+                  label: 'Use your own key',
+                  detail: 'set ANTHROPIC_API_KEY and start again',
+                },
+              ]),
         ],
       },
-      () => signInHere(ctx, account),
+      async (id) =>
+        id === 'key'
+          ? ctx.notice(
+              'info',
+              'Set ANTHROPIC_API_KEY and start stellarator again to use your own key.',
+            )
+          : signInHere(ctx, account),
     )
   },
 

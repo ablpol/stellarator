@@ -35,3 +35,20 @@ test('a cap on money can hold where every call reports its cost: Polytrope, a pr
   expect(reportsCost('openai-chat/gpt-x', 'not a url')).toBe(false)
   expect(reportsCost('openai-chat/gpt-x')).toBe(false)
 })
+
+test('the default model follows the credential: a key wins, then the Polytrope sign-in', async () => {
+  const { defaultModel } = await import('../../src/providers/prices.js')
+  const KEY = { ANTHROPIC_API_KEY: 'sk-ant-fake' }
+  expect(defaultModel({ env: KEY, signed: true })).toBe('anthropic/claude-haiku-5-5')
+  expect(defaultModel({ env: {}, signed: true })).toBe('polytrope/anthropic/claude-haiku-5.5')
+  // An agent's command may not use the account, and the gateway takes no other address.
+  expect(defaultModel({ env: { STELLARATOR_SESSION: '1' }, signed: true })).toBe(
+    'anthropic/claude-haiku-5-5',
+  )
+  expect(defaultModel({ env: {}, signed: true, baseUrl: 'https://proxy.example/v1' })).toBe(
+    'anthropic/claude-haiku-5-5',
+  )
+  // Not signed in, or a keychain that could not be read (no sign-in to use): the key's model,
+  // whose missing key then says how to sign in.
+  expect(defaultModel({ env: {}, signed: false })).toBe('anthropic/claude-haiku-5-5')
+})

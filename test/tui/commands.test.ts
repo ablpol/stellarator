@@ -1668,6 +1668,7 @@ test('/login names the credential in use, shows the code in its list, and its li
     title:
       'Not signed in to Polytrope. anthropic/claude-haiku-5-5 uses ANTHROPIC_API_KEY from the environment.',
     rows: [
+      // The key's model runs here, so no row says to set the key.
       {
         id: 'polytrope',
         label: 'Polytrope (sign in with a code)',
@@ -1703,6 +1704,99 @@ test('/login names the credential in use, shows the code in its list, and its li
   expect(JSON.stringify(store.get().items)).not.toContain(CODE)
   await store.quit()
   expect(await allText(join(session.dir, '..'))).not.toContain(CODE)
+})
+
+const GATEWAY_MODEL = 'polytrope/anthropic/claude-haiku-5.5'
+/** No key here: only a polytrope model can be built, once signed in. */
+const keyless = (send: Send) => (model: string) => {
+  if (model.startsWith('polytrope/')) return send
+  throw new Error(
+    'ANTHROPIC_API_KEY is not set. /login signs in to Polytrope instead, or set the key and start again.',
+  )
+}
+
+test("/login's second row, where no key runs, says how to use a key instead, and signs nothing in", async () => {
+  const { account, seen } = fakeAccount()
+  const { store } = await makeStore(scripted([]).send, {
+    account,
+    sendFor: keyless(scripted([]).send),
+  })
+  store.submit('/login')
+  const picker = await waitFor(store, (s) => s.picker)
+  expect(picker?.rows[1]).toEqual({
+    id: 'key',
+    label: 'Use your own key',
+    detail: 'set ANTHROPIC_API_KEY and start again',
+  })
+  store.pick('key')
+  expect(await lastNotice(store, 1)).toBe(
+    'Set ANTHROPIC_API_KEY and start stellarator again to use your own key.',
+  )
+  expect(store.get().items.at(-1)).toMatchObject({ kind: 'notice', tone: 'info' })
+  expect(seen.saved).toBe(false)
+})
+
+test('a sign-in moves a model that cannot run to the gateway model; the sandbox note is told, not ticked', async () => {
+  const { account, approve } = fakeAccount()
+  const note =
+    "The sandbox hides the token from an agent's commands; with --no-sandbox, or for a command you let run outside it, a command can read the token and spend your balance or approve your agents' cards with it: run stellarator logout when you are not using it."
+  const { store, session } = await makeStore(scripted([]).send, {
+    account: {
+      ...account,
+      async login(o) {
+        const exit = await account.login(o)
+        o.say(`${note}\n`)
+        return exit
+      },
+    },
+    sendFor: keyless(scripted([]).send),
+  })
+  store.submit('/login')
+  await waitFor(store, (s) => s.picker)
+  store.pick('polytrope')
+  await waitFor(store, (s) => s.picker?.title.includes(CODE))
+  approve()
+  expect(await lastNotice(store, 3)).toBe(`Now using ${GATEWAY_MODEL}.`)
+  const notices = store.get().items.filter((i) => i.kind === 'notice')
+  expect(notices.map((i) => [i.tone, i.text])).toEqual([
+    ['ok', 'Signed in to Polytrope as ada-laptop. The token is in the keychain.'],
+    ['info', note],
+    ['ok', `Now using ${GATEWAY_MODEL}.`],
+  ])
+  expect(store.get().status.model).toBe(GATEWAY_MODEL)
+  expect(session.model).toBe(GATEWAY_MODEL)
+})
+
+test('a sign-in leaves a model that can run as it is', async () => {
+  const { account, approve } = fakeAccount()
+  const { store } = await makeStore(scripted([]).send, { account })
+  store.submit('/login')
+  await waitFor(store, (s) => s.picker)
+  store.pick('polytrope')
+  await waitFor(store, (s) => s.picker?.title.includes(CODE))
+  approve()
+  expect(await lastNotice(store, 1)).toBe(
+    'Signed in to Polytrope as ada-laptop. The token is in the keychain.',
+  )
+  await waitFor(store, (s) => s.picker === null)
+  await new Promise((resolve) => setTimeout(resolve, 50))
+  expect(store.get().items.filter((i) => i.kind === 'notice')).toHaveLength(1)
+  expect(store.get().status.model).toBe('anthropic/claude-haiku-5-5')
+})
+
+test("/model's Polytrope row, not signed in, starts the sign-in", async () => {
+  const { account, approve } = fakeAccount()
+  const { store } = await makeStore(scripted([]).send, {
+    account,
+    sendFor: keyless(scripted([]).send),
+    accountModels: async () => null,
+  })
+  store.submit('/model')
+  await waitFor(store, (s) => s.picker?.kind === 'model')
+  store.pick('polytrope')
+  await waitFor(store, (s) => s.picker?.title.includes(CODE))
+  approve()
+  expect(await lastNotice(store, 2)).toBe(`Now using ${GATEWAY_MODEL}.`)
 })
 
 test('esc on the code cancels the sign-in at once, and leaving cancels it too', async () => {

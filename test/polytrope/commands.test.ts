@@ -35,6 +35,11 @@ const setup = (server = S) => {
     stdout: '',
     stderr: '',
     waits: [] as number[],
+    /** The pages a sign-in would have opened in the browser. */
+    opened: [] as string[],
+    open: (url: string) => {
+      io.opened.push(url)
+    },
     now: () => t,
     sleep: async (ms: number) => {
       io.waits.push(ms)
@@ -82,6 +87,7 @@ describe('polytropeCommand', () => {
           expiresIn: 600,
           interval: 5,
         })
+      if (url.endsWith('/v1/me')) return json(200, { email: 'ada@example.com', balanceLeftUsd: 1 })
       if (polls++ === 0)
         return err(
           400,
@@ -94,7 +100,7 @@ describe('polytropeCommand', () => {
     expect(io.stderr).toBe(
       `Signing in at ${S}.\n` +
         'Open https://polytrope.ai/device and enter the code BCDF-GHJK. It expires in 10 minutes.\n' +
-        `Signed in to Polytrope as ada-laptop. The token is in ${file}.\n${REACH}`,
+        `Signed in to Polytrope as ada@example.com on ada-laptop. The token is in ${file}.\n${REACH}`,
     )
     expect(io.stdout).toBe('')
     expect(await store.load(S)).toEqual(cred)
@@ -103,7 +109,33 @@ describe('polytropeCommand', () => {
       expect(text).not.toContain(TOKEN)
       expect(text).not.toContain(POLL)
     }
-    expect(calls.length).toBe(3)
+    // The account is asked who it is with the new token.
+    const me = calls[calls.length - 1]
+    expect(me.url).toBe(`${S}/v1/me`)
+    expect((me.init.headers as Record<string, string>).authorization).toBe(`Bearer ${TOKEN}`)
+    expect(calls.length).toBe(4)
+    // The code page is opened in the browser too; the code is still typed there by hand.
+    expect(io.opened).toEqual(['https://polytrope.ai/device'])
+  })
+
+  it('login names the machine alone when Polytrope cannot say whose account it is', async () => {
+    const { io, file } = setup()
+    stub((url) => {
+      if (url.endsWith('/v1/device/code'))
+        return json(200, {
+          userCode: 'BCDF-GHJK',
+          pollToken: POLL,
+          verificationUri: 'https://polytrope.ai/device',
+          expiresIn: 600,
+          interval: 5,
+        })
+      if (url.endsWith('/v1/me')) return err(500, 'internal', 'Broke.')
+      return json(200, { token: TOKEN, device: { id: 'dev-1', name: 'ada-laptop' }, scopes: [] })
+    })
+    expect(await polytropeCommand(['login'], io)).toBe(0)
+    expect(io.stderr).toContain(
+      `\nSigned in to Polytrope on ada-laptop. The token is in ${file}.\n${REACH}`,
+    )
   })
 
   it('login ends at once on ^C during the wait, saving nothing', async () => {
@@ -149,10 +181,10 @@ describe('polytropeCommand', () => {
     )
     await store.save(S, cred)
     expect(await activeLine(env, 'polytrope/m')).toBe(
-      `Signed in to Polytrope as ada-laptop (${at}). polytrope/m runs on this sign-in.`,
+      `Signed in to Polytrope on ada-laptop (${at}). polytrope/m runs on this sign-in.`,
     )
     expect(await activeLine(env, 'openai-chat/m')).toBe(
-      `Signed in to Polytrope as ada-laptop (${at}). openai-chat/m needs OPENAI_API_KEY, which is not set.`,
+      `Signed in to Polytrope on ada-laptop (${at}). openai-chat/m needs OPENAI_API_KEY, which is not set.`,
     )
     const { env: plain } = setup(DEFAULT)
     expect(await activeLine(plain, 'demo/script')).toBe('Not signed in to Polytrope.')
@@ -174,7 +206,7 @@ describe('polytropeCommand', () => {
     expect(await polytropeCommand(['login'], io)).toBe(0)
     expect(io.stderr).toBe(
       'Open https://polytrope.ai/device\\u202e and enter the code BCDF\\x1b[2K. It expires in 10 minutes.\n' +
-        `Signed in to Polytrope as ada\\x07. The token is in ${join(io.env.STELLARATOR_HOME, 'auth', 'credentials.json')}.\n${REACH}`,
+        `Signed in to Polytrope on ada\\x07. The token is in ${join(io.env.STELLARATOR_HOME, 'auth', 'credentials.json')}.\n${REACH}`,
     )
   })
 

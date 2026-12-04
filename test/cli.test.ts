@@ -81,12 +81,21 @@ interface Ran {
   stderr: string
 }
 
-/** Starts the command with the fake key and home; the container's own Anthropic address unset. */
+/**
+ * Starts the command with the fake key and home; the container's own Anthropic address unset, and no
+ * keychain, so a sign-in kept in a developer's own keychain cannot change the model or the result.
+ */
 function start(args: string[], o: { env?: Json; stdin?: string } = {}) {
   const { ANTHROPIC_BASE_URL: _unused, ...rest } = process.env
   const child = spawn(process.execPath, [CLI, ...args], {
     cwd: work,
-    env: { ...rest, ANTHROPIC_API_KEY: KEY, STELLARATOR_HOME: home, ...o.env } as NodeJS.ProcessEnv,
+    env: {
+      ...rest,
+      ANTHROPIC_API_KEY: KEY,
+      STELLARATOR_HOME: home,
+      STELLARATOR_KEYCHAIN: 'off',
+      ...o.env,
+    } as NodeJS.ProcessEnv,
   })
   let stdout = ''
   let stderr = ''
@@ -191,7 +200,7 @@ test('the interface opens without a key and says what to set when a message is s
   })
   expect(ran.code).toBe(0)
   expect(ran.stdout).toContain(
-    'Needs you: ANTHROPIC_API_KEY is not set. Set it and start again, or pick another model with /model.',
+    'Needs you: ANTHROPIC_API_KEY is not set. /login signs in to Polytrope instead, or set the key and start again.',
   )
   expect(seen).toHaveLength(0)
 })
@@ -268,13 +277,19 @@ test('`resume -p` without an id is refused, pointing to --continue or resume <id
   expect(seen).toHaveLength(0)
 })
 
-test('a missing key is one line naming the variable, and exit 1', async () => {
+test('a missing key is one line naming the variable and how to sign in instead, and exit 1', async () => {
   const ran = await run(['-p', 'hi', ...ARGS, '--base-url', baseUrl], {
     env: { ANTHROPIC_API_KEY: '' },
   })
   expect(ran.code).toBe(1)
   expect(ran.stderr.trim().split('\n')).toHaveLength(1)
   expect(ran.stderr).toContain('ANTHROPIC_API_KEY')
+  expect(ran.stderr).toContain('stellarator login')
+  // A sign-in alone never changes a model given by name: the line says which to run, without
+  // the address the gateway does not take.
+  expect(ran.stderr).toBe(
+    'ANTHROPIC_API_KEY is not set. Set it, or sign in with stellarator login and run with --model polytrope/anthropic/claude-haiku-5.5 and no --base-url.\n',
+  )
   expect(seen).toHaveLength(0)
 })
 
@@ -317,7 +332,9 @@ test('`stellarator doctor` exits 1 when the chosen model has no key or sign-in, 
   const ran = await run(['doctor', '--model', 'anthropic/claude-haiku-5-5'], {
     env: { ANTHROPIC_API_KEY: '', STELLARATOR_SESSION: undefined },
   })
-  expect(ran.stdout).toContain('▲ anthropic/claude-haiku-5-5: ANTHROPIC_API_KEY is not set')
+  expect(ran.stdout).toContain(
+    '▲ anthropic/claude-haiku-5-5: ANTHROPIC_API_KEY is not set · fix: set ANTHROPIC_API_KEY, or sign in with stellarator login to use polytrope/anthropic/claude-haiku-5.5',
+  )
   expect(ran.code).toBe(1)
 })
 

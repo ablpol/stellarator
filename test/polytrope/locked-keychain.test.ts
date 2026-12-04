@@ -44,6 +44,7 @@ const command = async (argv: string[]) => {
     },
     sleep: async () => {},
     now: () => 0,
+    open: () => {},
   })
   return { code, stderr }
 }
@@ -142,7 +143,7 @@ it('login signs out every earlier token, and says when an older keychain entry c
   // A crashed save's copies go only once their tokens were signed out.
   expect(store.clearStrays).toHaveBeenCalled()
   expect(stderr).toContain(
-    'Signed in to Polytrope as ada-laptop. The token is in /home/ada/.stellarator/auth/credentials.json. The keychain may still hold an older entry for this server: stellarator logout removes it.\n',
+    'Signed in to Polytrope on ada-laptop. The token is in /home/ada/.stellarator/auth/credentials.json. The keychain may still hold an older entry for this server: stellarator logout removes it.\n',
   )
 })
 
@@ -153,7 +154,7 @@ it('login with no keychain answering saves to the file and says so in one line',
   const { code, stderr } = await command(['login'])
   expect(code).toBe(0)
   expect(stderr).toContain(
-    'Signed in to Polytrope as ada-laptop. The token is in /home/ada/.stellarator/auth/credentials.json.\nNo keychain answered, so the token is kept in that file.\n',
+    'Signed in to Polytrope on ada-laptop. The token is in /home/ada/.stellarator/auth/credentials.json.\nNo keychain answered, so the token is kept in that file.\n',
   )
 })
 

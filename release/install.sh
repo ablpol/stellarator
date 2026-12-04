@@ -227,6 +227,7 @@ main() {
   cat <<EOF
 
 Run stellarator (or stella) in a project to start.
+Sign in with stellarator login, or set ANTHROPIC_API_KEY.
 
 Check this download yourself, with GitHub's CLI and the release's checksums:
   gh attestation verify "$dir/stellarator" --repo $REPO

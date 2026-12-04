@@ -1004,6 +1004,35 @@ function startReal(url: string, env: Record<string, string> = {}) {
   return t
 }
 
+test('a first run with no key and no sign-in opens /login, with a row for your own key; with a key set it does not', async () => {
+  /** Started as a person first starts it: no --model, no key unless given, nothing in the home. */
+  const fresh = (env: Record<string, string> = {}) => {
+    const t = openTerminal([process.execPath, CLI, '--cwd', project], {
+      cols: 120,
+      env: {
+        STELLARATOR_HOME: home,
+        STELLARATOR_KEYCHAIN: 'off',
+        STELLARATOR_POLYTROPE_URL: undefined,
+        STELLARATOR_SESSION: undefined,
+        ANTHROPIC_API_KEY: undefined,
+        ANTHROPIC_BASE_URL: undefined,
+        NODE_ENV: undefined,
+        COLORFGBG: undefined,
+        NO_COLOR: undefined,
+        ...env,
+      },
+    })
+    open.push(t)
+    return t
+  }
+  const first = fresh()
+  await first.waitFor('Polytrope (sign in with a code)')
+  expect(first.screen().join('\n')).toContain('Use your own key')
+  const keyed = fresh({ ANTHROPIC_API_KEY: 'sk-ant-e2e-0123456789-never-leaves' })
+  await started(keyed)
+  expect(keyed.screen().join('\n')).not.toContain('sign in with a code')
+})
+
 /** A card has shown: its keys act only after a moment, so typing is not taken as an answer. */
 const settle = () => new Promise((resolve) => setTimeout(resolve, 500))
 

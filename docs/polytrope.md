@@ -3,8 +3,13 @@
 Stellarator works with any model you have a key for. Signed in to a [Polytrope](https://polytrope.ai)
 account it can also run on that account's balance, and talk to the agents you host there.
 
-`stellarator login` signs this machine in to a Polytrope account with a code you enter in the app.
-Then `--model polytrope/<model id>` runs a turn on the account's balance, `stellarator models` lists
+`stellarator login` (or `/login` in the interface, which a first start with no key and no sign-in
+opens by itself) signs this machine in to a Polytrope account with a code you enter in the app. It
+opens the code's page in your browser where one can show it (an https address, not over ssh, and on
+Linux with a display); the code is still typed by hand. Once signed in it names the account's email
+and the machine (on macOS its computer name). With no `ANTHROPIC_API_KEY` set, the default model is
+then `polytrope/anthropic/claude-haiku-5.5`, and in the interface a model that cannot run moves to it.
+`--model polytrope/<model id>` runs a turn on the account's balance, `stellarator models` lists
 the models it may use, `stellarator whoami` shows the account and balance, `stellarator agents` lists
 your agents and `stellarator agent <name> "<message>"` (or `-` to read it from stdin, and `--` before a message
 that starts with `-`) sends one a

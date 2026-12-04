@@ -1,9 +1,74 @@
+import { execFile, spawn } from 'node:child_process'
 import { hostname } from 'node:os'
+import { systemProgram } from '../safety/sandbox.js'
 import { call, PolytropeError } from './api.js'
 import type { Credential } from './credentials.js'
 
-/** The name this terminal signs in under: the hostname cut to 64 characters, `Terminal` if empty. */
-export const deviceName = (host = hostname()): string => host.slice(0, 64) || 'Terminal'
+/** Runs a program, never through a shell, and answers what it printed. */
+type Run = (file: string, args: string[]) => Promise<string>
+const runProgram: Run = (file, args) =>
+  new Promise((resolve, reject) =>
+    execFile(file, args, { timeout: 2000, encoding: 'utf8' }, (error, stdout) =>
+      error ? reject(error) : resolve(stdout),
+    ),
+  )
+
+/**
+ * The name this terminal signs in under, as its owner knows the machine: on macOS the computer's
+ * name (as Sharing sets it), since the kernel's hostname can be whatever a network's DNS answered
+ * (`ip-192-168-0-215.eu-west-1.compute.internal`), read from scutil at its fixed path within 2 s;
+ * elsewhere, or when that fails, the hostname. Cut to 64 characters, `Terminal` if empty.
+ */
+export async function deviceName(
+  o: { platform?: NodeJS.Platform; host?: string; run?: Run } = {},
+): Promise<string> {
+  let name = ''
+  if ((o.platform ?? process.platform) === 'darwin')
+    name = await (o.run ?? runProgram)('/usr/sbin/scutil', ['--get', 'ComputerName']).then(
+      (out) => out.trim(),
+      () => '',
+    )
+  return (name || (o.host ?? hostname())).slice(0, 64) || 'Terminal'
+}
+
+/** Starts a program on its own, never through a shell, and leaves it; a failure to start is ignored. */
+const detached = (file: string, args: string[]) => {
+  const child = spawn(file, args, { stdio: 'ignore', detached: true })
+  child.on('error', () => {})
+  child.unref()
+}
+
+/**
+ * Opens the sign-in page in the person's browser where one can show it: an https address only, not
+ * over ssh (the browser would open on the far machine, if anywhere), and on Linux only with a
+ * display. macOS's `open` at its fixed path, else `xdg-open` from the system's folders; no shell.
+ * The code is still typed by hand: the page never takes it from the address.
+ */
+export function openPage(
+  url: string,
+  o: {
+    env: NodeJS.ProcessEnv
+    platform?: NodeJS.Platform
+    find?: (name: string) => string | undefined
+    spawn?: (file: string, args: string[]) => void
+  },
+): void {
+  let page: URL
+  try {
+    page = new URL(url)
+  } catch {
+    return
+  }
+  if (page.protocol !== 'https:' || o.env.SSH_CONNECTION || o.env.SSH_TTY) return
+  const platform = o.platform ?? process.platform
+  const program =
+    platform === 'darwin'
+      ? '/usr/bin/open'
+      : platform === 'linux' && (o.env.DISPLAY || o.env.WAYLAND_DISPLAY)
+        ? (o.find ?? systemProgram)('xdg-open')
+        : undefined
+  if (program) (o.spawn ?? detached)(program, [page.href])
+}
 
 /** A wait that an abort of `signal` ends early, so no timer outlives a cancelled sign-in. */
 const wait = (ms: number, signal?: AbortSignal) =>

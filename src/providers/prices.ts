@@ -39,6 +39,38 @@ const PRICES: Record<string, Price> = {
   'claude-haiku-4-5': price(1, 5),
 }
 
+/**
+ * The default model with a key, chosen for comparability and cost, not as the best coding model
+ * there is. The same-model harness tables this project measures itself against (Terminal-Bench
+ * 2.0's sample and 2.1) are all on claude-haiku-5-5, so a run with the default stands beside them as
+ * it is; and it is the cheapest current Claude model ($0.10 in, $0.50 out a million tokens up to a
+ * 100K prompt, above).
+ */
+export const DEFAULT_MODEL = 'anthropic/claude-haiku-5-5'
+/**
+ * The same model on Polytrope's gateway, for a machine signed in with no key. Chosen on the same
+ * evidence: this harness solved 68 and then 69 of Terminal-Bench 2.1's 89 tasks on it (2026-11-28),
+ * and no current Claude model costs less ($0.10 in, $0.50 out a million tokens, the gateway's
+ * provider price before Polytrope's markup).
+ */
+export const GATEWAY_MODEL = 'polytrope/anthropic/claude-haiku-5.5'
+
+/**
+ * The model when none is given or resumed: it follows the credential there is. A key wins; with
+ * none, a Polytrope sign-in runs the gateway model, except under an agent's command (which may not
+ * use the account) or with another address (the gateway takes none). Otherwise the key's model,
+ * whose missing key says how to sign in.
+ */
+export function defaultModel(o: {
+  env: Record<string, string | undefined>
+  signed: boolean
+  baseUrl?: string
+}): string {
+  if (o.env.ANTHROPIC_API_KEY || !o.signed || o.baseUrl || o.env.STELLARATOR_SESSION)
+    return DEFAULT_MODEL
+  return GATEWAY_MODEL
+}
+
 /** The models with a known price, for a list to pick from. */
 /**
  * `claude-haiku-5-5` or `anthropic/claude-haiku-5-5` → `haiku-5.5`: how the header, the status

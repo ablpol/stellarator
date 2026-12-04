@@ -310,7 +310,8 @@ describe('the stored device token, read by a command on a model of another provi
           json: {
             userCode: 'BCDF-GHJK',
             pollToken: 'poll',
-            verificationUri: 'https://polytrope.ai/device',
+            // Not https, so the sign-in opens no browser on the machine running the tests.
+            verificationUri: `${url}/device`,
             expiresIn: 600,
             interval: 1,
           },
@@ -672,6 +673,54 @@ test('an error frame is escaped, masked and said to be billed before the termina
   expect(ran.stderr).toBe(
     'bad\\x1b[2K **** Polytrope bills a call that fails mid-stream at what the provider charged, which this command cannot count.\n',
   )
+})
+
+test('signed in with no key and no --model, -p runs on the gateway model; under an agent it sends nothing', async () => {
+  const ran = await run(['-p', 'hi', '--no-sandbox'])
+  expect(ran.code).toBe(0)
+  expect(ran.stdout).toBe('All done.\n')
+  expect(seen).toHaveLength(1)
+  expect(seen[0]?.path).toBe('/v1/gateway/responses')
+  expect(seen[0]?.body.model).toBe('anthropic/claude-haiku-5.5')
+  seen.length = 0
+  const guarded = await run(['-p', 'hi', '--no-sandbox'], { STELLARATOR_SESSION: '1' })
+  expect(guarded.code).toBe(1)
+  expect(guarded.stderr).toContain('ANTHROPIC_API_KEY is not set')
+  expect(seen).toHaveLength(0)
+})
+
+test('signed in, a model that needs a missing key names the gateway model to run instead, never a sign-in', async () => {
+  const gateway = 'polytrope/anthropic/claude-haiku-5.5'
+  for (const [args, line] of [
+    [['--model', MODEL], `ANTHROPIC_API_KEY is not set. Set it, or run with --model ${gateway}.`],
+    [
+      ['--base-url', 'https://proxy.example'],
+      `ANTHROPIC_API_KEY is not set. Set it, or run with --model ${gateway} and no --base-url.`,
+    ],
+    [
+      ['--model', 'openai-chat/x', '--base-url', 'https://openrouter.ai/api/v1'],
+      `OPENAI_API_KEY is not set. Set it, or run with --model ${gateway} and no --base-url.`,
+    ],
+  ] as const) {
+    const ran = await run(['-p', 'hi', '--no-sandbox', ...args])
+    expect(ran.code).toBe(1)
+    expect(ran.stderr).toBe(`${line}\n`)
+  }
+  // Under an agent's command the account cannot be used at all: only the key can help.
+  const guarded = await run(['-p', 'hi', '--no-sandbox', '--model', MODEL], {
+    STELLARATOR_SESSION: '1',
+  })
+  expect(guarded.code).toBe(1)
+  expect(guarded.stderr).toBe('ANTHROPIC_API_KEY is not set.\n')
+  expect(seen).toHaveLength(0)
+})
+
+test('`stellarator doctor` signed in with no key checks the gateway model, and passes', async () => {
+  const ran = await run(['doctor'])
+  expect(ran.stdout).toContain(
+    '✓ polytrope/anthropic/claude-haiku-5.5: runs on the Polytrope sign-in',
+  )
+  expect(ran.code).toBe(ran.stdout.includes('▲ Sandbox unavailable') ? 1 : 0)
 })
 
 test('inside a command an agent runs, the polytrope provider refuses before any request', async () => {

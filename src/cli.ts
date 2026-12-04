@@ -7,7 +7,13 @@ import { parseArgs } from 'node:util'
 import { PolytropeError, printable } from './polytrope/api.js'
 import { type Credential, secretsOf } from './polytrope/credentials.js'
 import { stellaratorHome } from './prompt.js'
-import { reportsCost, shortModel } from './providers/prices.js'
+import {
+  DEFAULT_MODEL,
+  defaultModel,
+  GATEWAY_MODEL,
+  reportsCost,
+  shortModel,
+} from './providers/prices.js'
 import type { Send } from './providers/shared.js'
 import type { TurnResult } from './run.js'
 import type { AskRequest } from './safety/ask.js'
@@ -27,7 +33,7 @@ const providers = () =>
   ])
 
 /** The package's version; a test holds `--version` equal to package.json's. */
-export const VERSION = '0.1.0'
+export const VERSION = '0.1.1'
 
 /** The kinds of request `--allow` may answer 'once' in a headless run. */
 const ALLOWS = [
@@ -41,14 +47,6 @@ const KEYS = { anthropic: 'ANTHROPIC_API_KEY', 'openai-chat': 'OPENAI_API_KEY' }
 /** Stops a limit makes: the run ended without its reply, exit 2. */
 const LIMITS = new Set(['max_steps', 'max_usd', 'max_time', 'doom_loop', 'output_cap'])
 const EFFORTS = ['low', 'medium', 'high', 'xhigh', 'max']
-/**
- * The default model, chosen for comparability and cost, not as the best coding model there is.
- * The same-model harness tables this project measures itself against (Terminal-Bench 2.0's sample
- * and 2.1) are all on
- * claude-haiku-5-5, so a run with the default stands beside them as it is; and it is the cheapest
- * current Claude model ($0.10 in, $0.50 out a million tokens up to a 100K prompt, prices.ts).
- */
-const DEFAULT_MODEL = 'anthropic/claude-haiku-5-5'
 
 const HELP = `Usage: stellarator -p <prompt> [options]
        stellarator [options]
@@ -69,7 +67,8 @@ it on this folder's sessions, or goes on with the session <id>.
                             person_files (comma-separated, repeatable). Anything not allowed is refused.
   --model <provider/model>  anthropic/<model>, openai-chat/<model> or polytrope/<model id> (run on
                             Polytrope: stellarator models lists them); a resumed session's own, else
-                            ${DEFAULT_MODEL}.
+                            ${GATEWAY_MODEL} when signed in with no
+                            ANTHROPIC_API_KEY, else ${DEFAULT_MODEL}.
   --base-url <url>          The provider's address; a resumed session's own, else for anthropic
                             ANTHROPIC_BASE_URL, else Anthropic's.
   --effort <level>          How hard the model thinks: low, medium, high, xhigh or max; a resumed
@@ -115,7 +114,9 @@ sandbox's state and lists what you allowed always; enter on one forgets it.
 and commands run in the sandbox with the project read-only (none run without it); /review runs in it.
 -p on a session saved in plan mode runs read-only too; /plan in the interface leaves it.
 /login names the credential in use and signs in to Polytrope with a code shown in its list (esc
-cancels); /logout signs this device out, as stellarator login and logout do.
+cancels), opening the code's page in the browser; once signed in, a model that cannot run moves to
+${GATEWAY_MODEL}. A first start with no key and no sign-in opens it. /logout signs this
+device out, as stellarator login and logout do.
 @path (or @path#20-45) in a message attaches the file as the read tool gives it, through the
 sandbox's read rules: a .env asks first, a refused or binary file stays a path, saying why.
 /jobs lists the jobs the agent left running (the status line counts them): show one's last 40 lines,
@@ -143,7 +144,8 @@ export writes a session's conversation and events, keys redacted, to ./stellarat
 --out <path>, and prints the path.
 
 The key comes from ANTHROPIC_API_KEY (anthropic) or OPENAI_API_KEY (openai-chat); polytrope uses
-the device stellarator login signed in, at STELLARATOR_POLYTROPE_URL. With polytrope,
+the device stellarator login signed in, at STELLARATOR_POLYTROPE_URL, and needs no key: signed in
+with no ANTHROPIC_API_KEY, the default model runs on your Polytrope balance. With polytrope,
 --budget counts the provider's price the gateway reports, before Polytrope's markup; a call
 cut off mid-stream is billed by Polytrope at what the provider charged (its Usage page shows an
 upper bound until that is known), and a call that fails mid-stream is billed too: neither --budget
@@ -294,7 +296,7 @@ async function doctorCommand(args: string[]): Promise<number> {
   const { projectDir } = await import('./session/session.js')
   const list = await doctorChecks(
     {
-      model: values.model ?? DEFAULT_MODEL,
+      model: values.model ?? (await modelByDefault(values['base-url'], readStoredSecrets)),
       baseUrl: values['base-url'],
       sandbox,
       sessions: projectDir(home, cwd),
@@ -320,8 +322,13 @@ const EXPORT_USAGE = 'Usage: stellarator export <id> [--out <path>]'
  * version kept, which holds the token in base64; and every token the credential files hold, another
  * server's too, since a command reads those files whole. Of the current server, none when none is
  * stored or it cannot be read; `unreadable` when the keychain did not answer (locked, or past its 10 s).
+ * `signed`: a credential for the current server was read, so the default model can run on it.
  */
-async function readStoredSecrets(): Promise<{ secrets: string[]; unreadable: boolean }> {
+async function readStoredSecrets(): Promise<{
+  secrets: string[]
+  unreadable: boolean
+  signed: boolean
+}> {
   // Never rejects: it starts before anything waits on it, and a bad STELLARATOR_POLYTROPE_URL
   // (bad_server) means no token for this server; a polytrope model says so where it signs in.
   let files: string[] = []
@@ -333,15 +340,30 @@ async function readStoredSecrets(): Promise<{ secrets: string[]; unreadable: boo
     const store = storeFor(process.env)
     files = store.inFiles().flatMap(secretsOf)
     const stored = await store.read(polytropeServer(process.env))
-    if (stored === 'unreadable') return { secrets: files, unreadable: true }
+    if (stored === 'unreadable') return { secrets: files, unreadable: true, signed: false }
     return {
       secrets: [...new Set([...(stored ? secretsOf(stored) : []), ...files])],
       unreadable: false,
+      signed: stored !== null,
     }
   } catch {
-    return { secrets: files, unreadable: false }
+    return { secrets: files, unreadable: false, signed: false }
   }
 }
+
+/**
+ * The model when none is given or resumed (prices.ts's rule). The stored credential is waited for
+ * only when no key decides it, so a key's run starts without the keychain.
+ */
+const modelByDefault = async (
+  baseUrl: string | undefined,
+  read: () => Promise<{ signed: boolean }>,
+) =>
+  defaultModel({
+    env: process.env,
+    baseUrl,
+    signed: !process.env.ANTHROPIC_API_KEY && (await read()).signed,
+  })
 const storedSecrets = async () => (await readStoredSecrets()).secrets
 
 async function exportCommand(args: string[]): Promise<number> {
@@ -492,7 +514,7 @@ async function interactive(values: Values, pickSession: boolean): Promise<number
   // The stored device token is read alongside the rest of startup (a locked keychain can take
   // seconds); every model call and hosted agent waits for it below. The demo reaches no keychain.
   const secretsRead = demo
-    ? Promise.resolve({ secrets: [] as string[], unreadable: false })
+    ? Promise.resolve({ secrets: [] as string[], unreadable: false, signed: false })
     : readStoredSecrets()
   for (const flag of ['time', 'max-steps'] as const) {
     if (values[flag] !== undefined)
@@ -533,7 +555,11 @@ async function interactive(values: Values, pickSession: boolean): Promise<number
       fail(error instanceof Error ? error.message : String(error)),
     )
   const resumed = resume === undefined ? undefined : await opening()
-  const modelName = demo ? 'demo/scripted' : (values.model ?? resumed?.model ?? DEFAULT_MODEL)
+  const modelName = demo
+    ? 'demo/scripted'
+    : (values.model ??
+      resumed?.model ??
+      (await modelByDefault(values['base-url'], () => secretsRead)))
   const effort = values.effort ?? resumed?.meta.effort
   const baseUrl = baseUrlFor(modelName, values['base-url'], resumed)
   const problem = demo ? null : modelProblem(modelName, baseUrl)
@@ -589,6 +615,17 @@ async function interactive(values: Values, pickSession: boolean): Promise<number
     note(read.secrets)
     return { unreadable: read.unreadable }
   })
+  // A first start with nothing to run on opens /login: no model given or resumed, no key, and no
+  // sign-in in a keychain that answered, at a terminal; not the demo, nor under an agent's command.
+  const signIn =
+    !demo &&
+    values.model === undefined &&
+    resume === undefined &&
+    !pickSession &&
+    !process.env.ANTHROPIC_API_KEY &&
+    !process.env[IN_SESSION] &&
+    process.stdin.isTTY === true &&
+    (await secretsRead.then((read) => !read.signed && !read.unreadable))
   return runInterface({
     version: VERSION,
     home,
@@ -601,6 +638,7 @@ async function interactive(values: Values, pickSession: boolean): Promise<number
     throwaway: temporary,
     plain,
     pickSession,
+    signIn,
     background,
     send: demoModule?.demoSend,
     // The store gives the session's own address (recorded above for this one), by baseUrlFor's
@@ -634,7 +672,7 @@ async function interactive(values: Values, pickSession: boolean): Promise<number
       const apiKey = process.env[keyName]
       if (!apiKey) {
         throw new Error(
-          `${keyName} is not set. Set it and start again, or pick another model with /model.`,
+          `${keyName} is not set. /login signs in to Polytrope instead, or set the key and start again.`,
         )
       }
       return provider === 'anthropic'
@@ -736,8 +774,8 @@ async function main(): Promise<number> {
   for (const flag of ['plain', 'demo'] as const) {
     if (values[flag]) fail(`--${flag} is for the interactive interface, not for -p.`)
   }
-  // Read alongside the rest of startup; the turn below waits for it.
-  const secretsRead = storedSecrets()
+  // Read alongside the rest of startup; the turn below waits for it, and the default model may.
+  const secretsRead = readStoredSecrets()
   const allowed = new Set<AskRequest['kind']>()
   for (const kind of (values.allow ?? []).flatMap((list) => list.split(','))) {
     if (!(ALLOWS as readonly string[]).includes(kind)) {
@@ -764,7 +802,8 @@ async function main(): Promise<number> {
           resume: values.continue ? 'last' : values.resume,
         })
       : undefined
-  const modelName = values.model ?? resumed?.model ?? DEFAULT_MODEL
+  const modelName =
+    values.model ?? resumed?.model ?? (await modelByDefault(values['base-url'], () => secretsRead))
   const effort = values.effort ?? resumed?.meta.effort
   const [provider, ...rest] = modelName.split('/')
   const model = rest.join('/')
@@ -798,7 +837,20 @@ async function main(): Promise<number> {
   gatewayServer = signed?.server ?? ''
   const keyName = KEYS[provider as keyof typeof KEYS]
   const apiKey = signed ? signed.credential.token : process.env[keyName]
-  if (!apiKey) fail(`${keyName} is not set.`)
+  if (!apiKey) {
+    // Only what works here: a sign-in never changes a model given, resumed or with --base-url,
+    // so the line names the gateway model; an agent's command may not use the account at all; and
+    // a machine already signed in (or whose keychain is locked) is not told to sign in again.
+    const [read, { IN_SESSION }] = await Promise.all([
+      secretsRead,
+      import('./polytrope/commands.js'),
+    ])
+    fail(
+      process.env[IN_SESSION]
+        ? `${keyName} is not set.`
+        : `${keyName} is not set. Set it, or ${read.signed || read.unreadable ? '' : 'sign in with stellarator login and '}run with --model ${GATEWAY_MODEL}${values['base-url'] === undefined ? '' : ' and no --base-url'}.`,
+    )
+  }
   secret = apiKey as string
 
   // The prompt never needs to be in argv, where a model's `pkill -f` could match it.
@@ -933,7 +985,7 @@ async function main(): Promise<number> {
     asker: headlessAsker(allowed),
     containment,
     // The stored credential's values whatever the model: a command outside the sandbox can read it.
-    secrets: signed ? secretsOf(signed.credential) : await secretsRead,
+    secrets: signed ? secretsOf(signed.credential) : (await secretsRead).secrets,
     onEvent(event) {
       if (format === 'json') return
       if (event.type === 'response.output_item.added' && wrote && format === 'text') {
