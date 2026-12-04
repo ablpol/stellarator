@@ -49,3 +49,4 @@ jobs:
       # /bin/bash: on macOS that is the bash 3.2 a Mac ships, which the installer must run under.
       - run: /bin/bash release/test/install.test.sh
       - run: bash release/test/mirror.test.sh
+      - run: bash release/test/tag.test.sh

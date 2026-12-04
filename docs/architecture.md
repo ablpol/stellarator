@@ -105,4 +105,4 @@ The loop speaks one wire format. Each adapter turns that request into its API's 
 | --- | --- |
 | `test/` | The tests, one folder per source folder. `test/injection.test.ts` runs hostile inputs against the real sandbox. |
 | `release/` | Building the binaries, the installer, the npm packages. See [release/README.md](../release/README.md). |
-| `.github/workflows/` | `test.yml` on every push; `release.yml` on a version tag. |
+| `.github/workflows/` | `test.yml` on every push; `release.yml` on a version tag, or on a push to `main` whose version has no tag yet (it tags it). |
