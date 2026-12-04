@@ -1,7 +1,7 @@
 import { resolve } from 'node:path'
 import { createInterface } from 'node:readline'
 import { accountModels } from '../providers/polytrope.js'
-import { account, deviceName, signIn, signOut } from './account.js'
+import { account, deviceName, openPage, signIn, signOut } from './account.js'
 import {
   answersHere,
   cardNow,
@@ -29,6 +29,8 @@ export interface CommandIo {
   errTTY?: boolean
   /** Stands for ^C while an agent's run is followed; the CLI uses SIGINT. */
   signal?: AbortSignal
+  /** Opens a sign-in's page in the browser; the CLI uses openPage. */
+  open?(url: string): void
 }
 
 const LOGIN = 'Run stellarator login.'
@@ -136,7 +138,7 @@ export async function activeLine(env: NodeJS.ProcessEnv, model: string): Promise
     held === 'unreadable'
       ? `The keychain could not be read, so whether this machine is signed in to Polytrope${at} is unknown.`
       : held
-        ? `Signed in to Polytrope as ${printable(held.deviceName)}${at}.`
+        ? `Signed in to Polytrope on ${printable(held.deviceName)}${at}.`
         : `Not signed in to Polytrope${at}.`
   const provider = model.split('/')[0] ?? ''
   const key = KEY_OF[provider]
@@ -167,6 +169,9 @@ export async function forgetToken(
 
 /** What a sign-in that was cancelled says. */
 export const CANCELLED = 'Sign-in cancelled.'
+/** What the token can do outside the sandbox, said after each sign-in. */
+export const TOKEN_REACH =
+  "The sandbox hides the token from an agent's commands; with --no-sandbox, or for a command you let run outside it, a command can read the token and spend your balance or approve your agents' cards with it: run stellarator logout when you are not using it."
 
 /** Where login and logout write their lines; `onCode` shows the code (the CLI: on stderr). */
 export interface AccountIo {
@@ -176,6 +181,8 @@ export interface AccountIo {
   now?(): number
   signal?: AbortSignal
   onCode?(c: { userCode: string; verificationUri: string; expiresIn: number }): void
+  /** Opens the code's page in the browser, where it can (openPage). */
+  open?(url: string): void
 }
 
 /**
@@ -195,16 +202,18 @@ export async function login(o: AccountIo): Promise<number> {
   if (server !== DEFAULT_SERVER) err(`Signing in at ${printable(server)}.\n`)
   const c = await signIn({
     server,
-    name: deviceName(),
+    name: await deviceName(),
     sleep: o.sleep,
     now: o.now,
     signal: o.signal,
-    onCode:
-      o.onCode ??
-      ((x) =>
+    onCode: (x) => {
+      if (o.onCode) o.onCode(x)
+      else
         err(
           `Open ${printable(x.verificationUri)} and enter the code ${printable(x.userCode)}. It expires in ${Math.round(x.expiresIn / 60)} minutes.\n`,
-        )),
+        )
+      ;(o.open ?? ((url) => openPage(url, { env })))(x.verificationUri)
+    },
   })
   let saved: Awaited<ReturnType<typeof store.save>>
   try {
@@ -219,12 +228,18 @@ export async function login(o: AccountIo): Promise<number> {
     saved === 'file and keychain'
       ? ' The keychain may still hold an older entry for this server: stellarator logout removes it.'
       : ''
-  err(`Signed in to Polytrope as ${printable(c.deviceName)}. The token is in ${where}.${kept}\n`)
+  // Whose account this is, from Polytrope; the machine alone when it cannot say.
+  const email = await account(server, c.token).then(
+    (me) => (typeof me.email === 'string' && me.email ? me.email : ''),
+    () => '',
+  )
+  const who = email ? `as ${printable(email)} on` : 'on'
+  err(
+    `Signed in to Polytrope ${who} ${printable(c.deviceName)}. The token is in ${where}.${kept}\n`,
+  )
   if (saved === 'file' && store.keychain)
     err('No keychain answered, so the token is kept in that file.\n')
-  err(
-    "The sandbox hides the token from an agent's commands; with --no-sandbox, or for a command you let run outside it, a command can read the token and spend your balance or approve your agents' cards with it: run stellarator logout when you are not using it.\n",
-  )
+  err(`${TOKEN_REACH}\n`)
   for (const previous of before.credentials)
     if (previous.token !== c.token) await signOut(server, previous.token).catch(() => {})
   // A crashed save's copies go only now, their tokens signed out (best effort) above.
@@ -326,7 +341,14 @@ export function polytropeCommand(argv: string[], io: CommandIo = {}): Promise<nu
         else io.signal.addEventListener('abort', ctrlC, { once: true })
       else process.once('SIGINT', ctrlC)
       try {
-        return await login({ env, err, sleep: io.sleep, now: io.now, signal: stop.signal })
+        return await login({
+          env,
+          err,
+          sleep: io.sleep,
+          now: io.now,
+          signal: stop.signal,
+          open: io.open,
+        })
       } catch (e) {
         if (!stop.signal.aborted) throw e
         err(`${CANCELLED}\n`)

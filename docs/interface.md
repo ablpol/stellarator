@@ -91,7 +91,9 @@ names the jobs of the original that still run: the fork can stop them, but not r
 the session and shows after the model on the status line. `alt+p` opens `/model` over what you are typing.
 The model picker lists Polytrope's models (when signed in), Anthropic's, the model in use, then the models this
 folder's sessions used; an openai-chat one only at the address in use, since its key goes there. A provider it
-cannot reach says what to set: `/login` for Polytrope, `ANTHROPIC_API_KEY`, or `--base-url` for openai-chat.
+cannot reach says what to set: `/login` for Polytrope, `ANTHROPIC_API_KEY`, or `--base-url` for openai-chat;
+enter on Polytrope's row, not signed in, starts the sign-in. A sign-in moves a model that cannot run to
+`polytrope/anthropic/claude-haiku-5.5`, and a first start with no key and no sign-in opens `/login` by itself.
 Each provider's address stays with it: a key is never sent to another provider's address.
 
 ## Rewind

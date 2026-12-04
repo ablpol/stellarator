@@ -1,5 +1,5 @@
 // Shape checks for the GitHub workflows, read as plain text: pinned actions, least permissions,
-// the tag trigger, what the attestation covers, no token, drafts published only when complete,
+// the tag and main triggers, what the attestation covers, no token, drafts published only when complete,
 // and no expression expanded inside a shell script.   node --test release/test/workflows.test.mjs
 import assert from 'node:assert/strict'
 import { readFileSync } from 'node:fs'
@@ -76,17 +76,34 @@ test('no permissions by default; each job only what it needs', () => {
   for (const job of ['test', 'build-linux', 'build-darwin']) {
     assert.deepEqual(permissions(releaseJobs[job]), { contents: 'read' }, job)
   }
+  // The version job may push the release's tag, and nothing else.
+  assert.deepEqual(permissions(releaseJobs.version), { contents: 'write' })
 })
 
-test('releases on a pushed v* tag, after the tests, the builds and the release', () => {
-  assert.match(release, /\non:\n {2}push:\n {4}tags:\n {6}- (['"])v\*\1\n/)
+test('releases a pushed v* tag, or a push to main whose version has no tag yet, after the tests, the builds and the release', () => {
+  assert.match(
+    release,
+    /\non:\n {2}push:\n {4}branches:\n {6}- main\n {4}tags:\n {6}- (['"])v\*\1\n/,
+  )
+  // The version job names the release (release/tag.sh); with none, nothing after it runs.
+  assert.match(
+    releaseJobs.version,
+    /run: \|\n(?: {10}.*\n)*? {10}tag="\$\(bash release\/tag\.sh "\$REF_TYPE" "\$REF_NAME"\)"\n/,
+  )
+  assert.match(releaseJobs.version, /outputs:\n {6}tag: \$\{\{ steps\.tag\.outputs\.tag \}\}\n/)
+  assert.match(releaseJobs.test, /needs: version\n {4}if: needs\.version\.outputs\.tag != ''\n/)
   assert.match(releaseJobs.test, /uses: \.\/\.github\/workflows\/test\.yml/)
   assert.match(files['test.yml'], /\n {2}workflow_call:\n/)
-  assert.match(releaseJobs['build-linux'], /needs: test\n/)
-  assert.match(releaseJobs['build-darwin'], /needs: test\n/)
-  assert.match(releaseJobs.release, /needs: \[build-linux, build-darwin\]\n/)
-  assert.match(releaseJobs.npm, /needs: release\n/)
+  assert.match(releaseJobs['build-linux'], /needs: \[version, test\]\n/)
+  assert.match(releaseJobs['build-darwin'], /needs: \[version, test\]\n/)
+  assert.match(releaseJobs.release, /needs: \[version, build-linux, build-darwin\]\n/)
+  assert.match(releaseJobs.npm, /needs: \[version, release\]\n/)
   assert.match(releaseJobs.npm, /environment: npm\n/)
+  // Every later job takes the tag from the version job: on a push to main the ref is the branch.
+  for (const job of ['build-linux', 'build-darwin', 'release', 'npm']) {
+    assert.match(releaseJobs[job], /TAG: \$\{\{ needs\.version\.outputs\.tag \}\}\n/, job)
+    assert.doesNotMatch(releaseJobs[job], /github\.ref/, job)
+  }
 })
 
 test('the attestation covers the six binaries and SHA256SUMS', () => {
@@ -174,6 +191,7 @@ test('the tests run on Linux and macOS, the installer under macOS bash 3.2', () 
     'bash release/test/build.test.sh',
     '/bin/bash release/test/install.test.sh',
     'bash release/test/mirror.test.sh',
+    'bash release/test/tag.test.sh',
   ]) {
     assert.ok(t.includes(`run: ${step}\n`), step)
   }

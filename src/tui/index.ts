@@ -126,6 +126,8 @@ export async function runInterface(o: {
   send?: (asker: Asker) => Send
   /** Opens on the list of this folder's sessions (`stellarator resume` with no id). */
   pickSession?: boolean
+  /** Opens on /login: a first start with no key and no sign-in (cli.ts says when). */
+  signIn?: boolean
   /** The terminal's answer to OSC 11, asked by cli.ts, waited for at most `ms`; it ends the asking. */
   background?: (ms?: number) => Promise<string>
   /** Opens the sandbox for a session's folder; left out with --no-sandbox. */
@@ -172,6 +174,7 @@ export async function runInterface(o: {
   process.on('SIGHUP', leave)
   process.on('SIGINT', onInt)
   if (o.pickSession) store.submit('/resume')
+  if (o.signIn) store.submit('/login')
 
   try {
     if (o.plain) {

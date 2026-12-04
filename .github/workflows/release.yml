@@ -1,24 +1,56 @@
-# Releases a pushed tag v<version>: tests, builds the six binaries, publishes them on GitHub
-# Releases with SHA256SUMS, VERSION and a build provenance attestation, then publishes the npm
-# packages through trusted publishing (no token). A version with a '-' is a prerelease: GitHub's
-# latest skips it and npm gets it under the tag next.
+# Releases a version: tests, builds the six binaries, publishes them on GitHub Releases with
+# SHA256SUMS, VERSION and a build provenance attestation, then publishes the npm packages through
+# trusted publishing (no token). A version with a '-' is a prerelease: GitHub's latest skips it
+# and npm gets it under the tag next.
+#
+# What starts it: a pushed tag v<version>, or a push to main whose package.json names a version
+# that has no tag yet (merging a release's commit is then the release: the version job tags that
+# commit itself). A push to main whose version is released already ends after the version job.
 name: Release
 
 on:
   push:
+    branches:
+      - main
     tags:
       - "v*"
 
 permissions: {}
 
 jobs:
+  version:
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    outputs:
+      tag: ${{ steps.tag.outputs.tag }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      # The token is given to this one push, not kept in the checkout. A tag pushed with it starts
+      # no workflow of its own, so this run goes on to release it.
+      - name: Name the release
+        id: tag
+        env:
+          GH_TOKEN: ${{ github.token }}
+          REPO: ${{ github.repository }}
+          REF_TYPE: ${{ github.ref_type }}
+          REF_NAME: ${{ github.ref_name }}
+        run: |
+          git remote set-url origin "https://x-access-token:${GH_TOKEN}@github.com/${REPO}.git"
+          tag="$(bash release/tag.sh "$REF_TYPE" "$REF_NAME")"
+          echo "tag=$tag" >> "$GITHUB_OUTPUT"
+
   test:
+    needs: version
+    if: needs.version.outputs.tag != ''
     permissions:
       contents: read
     uses: ./.github/workflows/test.yml
 
   build-linux:
-    needs: test
+    needs: [version, test]
     runs-on: ubuntu-latest
     permissions:
       contents: read
@@ -32,7 +64,7 @@ jobs:
       - run: bun install --frozen-lockfile
       - name: Build
         env:
-          TAG: ${{ github.ref_name }}
+          TAG: ${{ needs.version.outputs.tag }}
         run: bash release/build.sh "${TAG#v}" dist linux-x64 linux-arm64 linux-x64-musl linux-arm64-musl
       - run: dist/stellarator-linux-x64 --version
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
@@ -42,7 +74,7 @@ jobs:
           if-no-files-found: error
 
   build-darwin:
-    needs: test
+    needs: [version, test]
     runs-on: macos-latest
     permissions:
       contents: read
@@ -56,7 +88,7 @@ jobs:
       - run: bun install --frozen-lockfile
       - name: Build
         env:
-          TAG: ${{ github.ref_name }}
+          TAG: ${{ needs.version.outputs.tag }}
         run: bash release/build.sh "${TAG#v}" dist darwin-x64 darwin-arm64
       # Ad-hoc signed, not notarized: a valid signature is what lets Apple silicon run it.
       - name: Sign
@@ -73,7 +105,7 @@ jobs:
           if-no-files-found: error
 
   release:
-    needs: [build-linux, build-darwin]
+    needs: [version, build-linux, build-darwin]
     runs-on: ubuntu-latest
     permissions:
       contents: write
@@ -89,7 +121,7 @@ jobs:
           merge-multiple: true
       - name: Check the tag and the files
         env:
-          TAG: ${{ github.ref_name }}
+          TAG: ${{ needs.version.outputs.tag }}
         run: |
           version="$(node -p 'require("./package.json").version')"
           if [ "$TAG" != "v$version" ]; then
@@ -117,7 +149,7 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
           GH_REPO: ${{ github.repository }}
-          TAG: ${{ github.ref_name }}
+          TAG: ${{ needs.version.outputs.tag }}
         # A rerun: a published release stays as it is; a draft gets the files again.
         run: |
           prerelease=()
@@ -131,7 +163,7 @@ jobs:
           gh release edit "$TAG" --draft=false
 
   npm:
-    needs: release
+    needs: [version, release]
     runs-on: ubuntu-latest
     environment: npm
     permissions:
@@ -156,7 +188,7 @@ jobs:
           node -e 'const [a, b, c] = process.argv[1].split(".").map(Number); process.exit(a > 11 || (a === 11 && (b > 5 || (b === 5 && c >= 1))) ? 0 : 1)' "$(npm --version)" || npm install -g npm@11.21.3
       - name: Publish
         env:
-          TAG: ${{ github.ref_name }}
+          TAG: ${{ needs.version.outputs.tag }}
         run: |
           version="${TAG#v}"
           node release/npm/assemble.mjs --version "$version" --artifacts dist --out npm

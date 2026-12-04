@@ -45,10 +45,10 @@ That needs [Bun](https://bun.sh) 1.4 and Node 24. On Linux the sandbox needs bub
 ## Use
 
 ```sh
-export ANTHROPIC_API_KEY=...       # or sign in with: stellarator login
+stellarator login                  # sign in to Polytrope; or bring a key: export ANTHROPIC_API_KEY=...
 
 cd your-project
-stellarator                        # the interface
+stellarator                        # the interface; a first start with neither opens the sign-in
 stellarator -p "why does the login test fail?" --budget 0.50
 stellarator --demo                 # the interface on a scripted model: no key, nothing leaves the machine
 stellarator doctor                 # checks the sandbox, the key and the terminal
@@ -61,11 +61,12 @@ In the interface, `/help` lists every command and `?` on an empty input lists ev
 
 | `--model` | Key | Notes |
 | --- | --- | --- |
-| `anthropic/<model>` | `ANTHROPIC_API_KEY` | The default: `anthropic/claude-haiku-5-5`. |
+| `anthropic/<model>` | `ANTHROPIC_API_KEY` | The default with the key set: `anthropic/claude-haiku-5-5`. |
 | `openai-chat/<model>` | `OPENAI_API_KEY` | Any OpenAI-compatible `/chat/completions` endpoint: pass `--base-url`. At OpenRouter's address `--effort` and `--budget` hold too, and the prompt is cached. |
-| `polytrope/<model id>` | `stellarator login` | Runs on your Polytrope balance; `stellarator models` lists them. |
+| `polytrope/<model id>` | `stellarator login` | Runs on your Polytrope balance; `stellarator models` lists them. The default signed in with no `ANTHROPIC_API_KEY`: `polytrope/anthropic/claude-haiku-5.5`. |
 
-A key is only ever sent to its own provider's address.
+Without `--model` the model follows the credential you have: a key wins, then the sign-in. A key is
+only ever sent to its own provider's address.
 
 ### Project instructions
 

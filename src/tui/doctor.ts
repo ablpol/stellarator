@@ -5,6 +5,7 @@
 
 import { accessSync, constants, statSync } from 'node:fs'
 import { delimiter, isAbsolute, join } from 'node:path'
+import { GATEWAY_MODEL } from '../providers/prices.js'
 import { systemProgram } from '../safety/sandbox.js'
 import { inert } from './text.js'
 import { type Depth, depthOf } from './theme.js'
@@ -119,7 +120,7 @@ export function checks(f: Facts): Check[] {
             ok: false,
             needed: true,
             line: `${inert(f.model)}: ${key} is not set`,
-            fix: `set ${key}, or sign in with stellarator login and pick a polytrope/ model`,
+            fix: `set ${key}, or sign in with stellarator login to use ${GATEWAY_MODEL}`,
           },
     )
   } else if (provider === 'polytrope') {

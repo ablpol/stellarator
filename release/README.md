@@ -36,6 +36,12 @@ The tooling in this folder builds the six binaries (`build.sh`, `sums.sh`), inst
 4. Watch the run in the repository's Actions tab, and approve the `npm` environment if you made it
    wait for you.
 
+Where the mirror cannot push `main` or a tag (a session that may only open pull requests): open
+the release's commit as a pull request on the public repository and merge it. A push to `main`
+whose `package.json` names a version with no tag yet is tagged by `release.yml` itself
+(`release/tag.sh`) and released in the same run, so nobody pushes the tag by hand. A push to
+`main` whose version is released already starts nothing.
+
 ## Promoting a version to stable
 
 1. Write the version to `packages/stellarator/release/channels/stable` and commit.
