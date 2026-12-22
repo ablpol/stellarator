@@ -702,9 +702,9 @@ test("two processes taking over a dead process's lock: exactly one wins, every t
   // Each round starts on the same millisecond for both, a timer to just before it and then a spin,
   // and each says whether it was waiting at the line before it, so the test knows the race ran.
   // Each holds what it won until both have reported, since a lock let go could be won again.
-  // A round is 40 ms; on macOS, where each open runs ps (for its own start and the holder's), 250 ms: a
-  // process still busy with the last round would come late to the line, and the rounds would not be races.
-  const round = process.platform === 'darwin' ? 250 : 40
+  // A round is 250 ms, for a loaded machine and for macOS, where each open runs ps (for its own start and the
+  // holder's): a process still busy with the last round would come late to the line, and it would be no race.
+  const round = 250
   const child = `
     const { openSession } = await import(${JSON.stringify(module)})
     const [home, cwd, ...ids] = process.argv.slice(1)
