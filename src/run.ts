@@ -22,7 +22,13 @@ import {
   compactAt as windowCompactAt,
 } from './engine/index.js'
 import { type FunctionTool, ImageResult, ToolError } from './engine/tool.js'
-import { machineFacts, projectInstructions, stellaratorHome, systemPrompt } from './prompt.js'
+import {
+  instructionFiles,
+  machineFacts,
+  projectInstructions,
+  stellaratorHome,
+  systemPrompt,
+} from './prompt.js'
 import { KNOWN_MODELS, priceOf, shortModel } from './providers/prices.js'
 import type { Send } from './providers/shared.js'
 import { type Asker, headlessAsker } from './safety/ask.js'
@@ -173,6 +179,11 @@ interface TurnOptions {
   /** Stellarator's folder, which holds the session's: `<home>/sessions/<project>/<id>`. */
   home: string
   cwd: string
+  /**
+   * Whether the folder's instruction files load (the person trusts it, or nobody could be asked): false loads only
+   * `<home>/AGENTS.md`, and takes the folder's files out of instructions stored with them.
+   */
+  folderFiles: boolean
   effort?: string
   timeMs?: number
   budgetUsd?: number
@@ -268,6 +279,7 @@ function sideGuard(containment: Containment): Guard {
   }
   return {
     sandboxed: 'platform' in containment.sandbox,
+    writable: () => [],
     command: async () => refuse(),
     spec: refuse,
     callStarted() {},
@@ -435,14 +447,22 @@ async function redactFile(
 async function turnWith(o: TurnOptions, opening: Promise<Containment | null>): Promise<TurnResult> {
   const started = Date.now()
   const { session } = o
+  // A call that leaves it out (an untyped one) is the safe side.
+  const folder = o.folderFiles === true
+  const home = stellaratorHome()
   let instructions = session.instructions
-  if (instructions === null) {
+  // Instructions stored with a file of the folder (a run made them before the person said no) are made again.
+  const stale =
+    instructions !== null &&
+    !folder &&
+    instructionFiles(instructions).some((f) => f.path !== join(home, 'AGENTS.md'))
+  if (instructions === null || stale) {
     const [facts, project] = await Promise.all([
       machineFacts(o.cwd),
-      projectInstructions(stellaratorHome(), o.cwd),
+      projectInstructions(home, o.cwd, { folder }),
     ])
     instructions = systemPrompt({ cwd: o.cwd, facts, projectInstructions: project })
-    await session.setInstructions(instructions)
+    await session.setInstructions(instructions, { replace: stale })
   }
 
   // A side question leaves no trace in the session but its model call, which /cost and /budget count.
@@ -732,6 +752,11 @@ export function receipt(r: TurnResult, model: string): string {
     costText(r.costUsd),
     time,
   ].join(' · ')
+}
+
+/** The HTTP status a provider answered with, which `reasonOf` leaves out. */
+export function statusOf(error: unknown): number | undefined {
+  return error instanceof ResponsesError ? error.statusCode : undefined
 }
 
 /** A provider's own words for its refusal: `error.message` of its answer, never the request. */

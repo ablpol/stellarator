@@ -6,6 +6,8 @@
 import { accessSync, constants, statSync } from 'node:fs'
 import { delimiter, isAbsolute, join } from 'node:path'
 import { GATEWAY_MODEL } from '../providers/prices.js'
+import { envKey, ROUTES } from '../providers/routes.js'
+import type { Mode } from '../safety/mode.js'
 import { systemProgram } from '../safety/sandbox.js'
 import { inert } from './text.js'
 import { type Depth, depthOf } from './theme.js'
@@ -28,11 +30,17 @@ export interface Facts {
   env: NodeJS.ProcessEnv
   /** `provider/model` in use. */
   model: string
-  /** The address the model is sent to, when one is given. */
+  /** The address the model is sent to, when one is typed (`--base-url`, or the session's). */
   baseUrl: string | undefined
+  /** The address saved for Another address, where its saved key goes. */
+  saved?: string
   sandbox: { platform: string } | { unavailable: string } | 'off'
   /** The Polytrope sign-in: its server when signed in. */
   polytrope: { server: string } | { signedOut: string } | 'unreadable' | 'not here'
+  /** Where the model's key is, found as a run finds it; absent where no key route was read. */
+  modelKey?: 'env' | 'keychain' | 'file' | 'unreadable' | null
+  /** One entry per key route that is set up, and where its key is; never the key. */
+  routes: { label: string; from: 'env' | 'keychain' | 'file' | 'unreadable'; variable?: string }[]
   /** The folder this project's sessions are kept in, and its mode; null before the first session. */
   sessions: { path: string; mode: number } | null
   /** Whether a program of that name is on PATH. */
@@ -44,6 +52,10 @@ export interface Facts {
   depth: Depth
   /** Whether the terminal answered the background question; null when it was not asked. */
   background: boolean | null
+  /** The mode a start takes: `full` only when a flag asked for it. */
+  mode: Mode
+  /** The start folder's recorded trust (undefined: not answered yet), and whether it is wide. */
+  folder: { trusted: boolean | undefined; wide: boolean }
 }
 
 /** The address's origin and path, saying when a query was left out; `(not a URL)` when it is none. */
@@ -54,11 +66,6 @@ function shownUrl(url: string): string {
   } catch {
     return '(not a URL)'
   }
-}
-
-const KEY_OF: Record<string, string> = {
-  anthropic: 'ANTHROPIC_API_KEY',
-  'openai-chat': 'OPENAI_API_KEY',
 }
 
 /** The terminals known to speak the kitty keyboard protocol, by what they put in the environment. */
@@ -82,6 +89,56 @@ export interface DoctorLive {
   background?: boolean | null
 }
 
+/**
+ * The model's key, as the run finds it where that was read (`modelKey`), else by its variable: a key
+ * the run would use is ✓, and none says what stops it.
+ */
+function keyCheck(f: Facts, provider: string, key: string): Check {
+  const model = inert(f.model)
+  const from = f.modelKey === undefined ? (f.env[key] ? 'env' : null) : f.modelKey
+  if (from === 'env') return { ok: true, line: `${model}: ${key} is set` }
+  if (from === 'keychain') return { ok: true, line: `${model}: its key is in the keychain` }
+  if (from === 'file') return { ok: true, line: `${model}: its key is in ~/.stellarator/auth` }
+  const needed = { ok: false, needed: true } as const
+  if (from === 'unreadable')
+    return {
+      ...needed,
+      line: `${model}: the keychain did not answer`,
+      fix: 'unlock the keychain, then try again',
+    }
+  // The variable's key goes only to a typed address; the saved one takes only its saved key.
+  if (provider === 'openai-chat' && f.modelKey !== undefined && !f.baseUrl)
+    return {
+      ...needed,
+      line: `${model}: no key is saved for its address`,
+      fix: '/login, or stellarator login key openai-chat <address>',
+    }
+  const openai = ROUTES.find((r) => r.id === 'openai')
+  if (provider === 'openai' && openai && f.env[key] && !envKey(openai, f.env))
+    return {
+      ...needed,
+      line: `${model}: OPENAI_API_KEY is OPENAI_BASE_URL's key, not OpenAI's`,
+      fix: 'run openai-chat/<model> with --base-url, or unset OPENAI_BASE_URL',
+    }
+  const anthropic = ROUTES.find((r) => r.id === 'anthropic')?.label
+  const saved = f.routes.some(
+    (r) => r.label === anthropic && (r.from === 'keychain' || r.from === 'file'),
+  )
+  if (provider === 'anthropic' && saved && (f.baseUrl || f.env.ANTHROPIC_BASE_URL))
+    return {
+      ...needed,
+      line: `${model}: the saved Anthropic key goes only to Anthropic's address`,
+      fix: f.baseUrl
+        ? 'run without --base-url, or set ANTHROPIC_API_KEY'
+        : 'unset ANTHROPIC_BASE_URL, or set ANTHROPIC_API_KEY',
+    }
+  return {
+    ...needed,
+    line: `${model}: ${key} is not set`,
+    fix: `set ${key}, or sign in with stellarator login to use ${GATEWAY_MODEL}`,
+  }
+}
+
 /** The checks, in the order shown. Pure: everything it needs is in `f`. */
 export function checks(f: Facts): Check[] {
   const out: Check[] = [{ ok: true, line: `stellarator ${f.version} · ${inert(f.runtime)}` }]
@@ -91,8 +148,8 @@ export function checks(f: Facts): Check[] {
   if (f.sandbox === 'off') {
     out.push({
       ok: false,
-      line: 'Sandbox off (--no-sandbox): commands run unprotected',
-      fix: 'start without --no-sandbox, except in a throwaway container or CI',
+      line: 'Sandbox off (Full access): commands run unprotected',
+      fix: 'start without --mode full, except in a throwaway container or CI',
     })
   } else if ('platform' in f.sandbox) {
     out.push({ ok: true, line: `Sandbox on (${f.sandbox.platform})` })
@@ -109,20 +166,34 @@ export function checks(f: Facts): Check[] {
     })
   }
 
+  // The mode and the folder.
+  out.push({
+    ok: true,
+    line: `Mode at start: ${f.mode === 'full' ? 'full access (--mode full)' : f.mode}`,
+  })
+  const trust =
+    f.folder.trusted === undefined
+      ? 'not answered yet'
+      : f.folder.trusted
+        ? 'trusted'
+        : 'not trusted'
+  out.push({
+    ok: true,
+    // Read-only to commands only where the sandbox line is ✓ (Full access in use is a sandbox 'off').
+    line: `This folder: ${trust}${
+      !f.folder.wide
+        ? ''
+        : typeof f.sandbox === 'object' && 'platform' in f.sandbox
+          ? ', wide: read-only to commands'
+          : ', wide'
+    }`,
+  })
+
   // The model's credential and address.
   const provider = f.model.split('/')[0] ?? ''
-  const key = KEY_OF[provider]
+  const key = ROUTES.find((r) => r.id === provider)?.env
   if (key) {
-    out.push(
-      f.env[key]
-        ? { ok: true, line: `${inert(f.model)}: ${key} is set` }
-        : {
-            ok: false,
-            needed: true,
-            line: `${inert(f.model)}: ${key} is not set`,
-            fix: `set ${key}, or sign in with stellarator login to use ${GATEWAY_MODEL}`,
-          },
-    )
+    out.push(keyCheck(f, provider, key))
   } else if (provider === 'polytrope') {
     const signed = typeof f.polytrope === 'object' && 'server' in f.polytrope
     out.push(
@@ -137,9 +208,10 @@ export function checks(f: Facts): Check[] {
     )
   }
   if (provider === 'openai-chat') {
+    const url = f.baseUrl ?? f.saved
     out.push(
-      f.baseUrl
-        ? { ok: true, line: `Address: ${shownUrl(f.baseUrl)}` }
+      url
+        ? { ok: true, line: `Address: ${shownUrl(url)}` }
         : { ok: false, line: 'openai-chat has no address', fix: 'start with --base-url <address>' },
     )
   } else if (provider === 'anthropic') {
@@ -150,6 +222,29 @@ export function checks(f: Facts): Check[] {
         ? `Address: ${shownUrl(url)}${f.baseUrl ? '' : ' (ANTHROPIC_BASE_URL)'}`
         : "Address: Anthropic's own",
     })
+  }
+
+  // The keys that are set up: where each is kept, never its value.
+  for (const r of f.routes) {
+    const label = inert(r.label)
+    out.push(
+      r.from === 'unreadable'
+        ? {
+            ok: false,
+            line: `${label} key: the keychain did not answer`,
+            fix: `unlock the keychain, or run stellarator login key ${ROUTES.find((x) => x.label === r.label)?.id ?? '<provider>'}`,
+          }
+        : {
+            ok: true,
+            line: `${label} key: ${
+              r.from === 'env'
+                ? `${inert(r.variable ?? '')} in your environment`
+                : r.from === 'file'
+                  ? 'in ~/.stellarator/auth'
+                  : 'in the keychain'
+            }`,
+          },
+    )
   }
 
   // Polytrope.

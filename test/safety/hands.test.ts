@@ -120,14 +120,19 @@ describe('the list', () => {
     expect(held.off).toBeUndefined()
   })
 
-  it('leaves out ignored files, deleted files, links and files under Stellarator’s home', async () => {
+  it('leaves out ignored files, deleted files and links', async () => {
     put('build/o.o', 'obj\n')
     put('app.log', 'run\n')
     rmSync(at('templates/a.py'))
     symlinkSync(at('notes.txt'), at('link.txt'))
     symlinkSync('/etc/hostname', at('outside.txt'))
+    expect(await person()).toEqual(MINE)
+  })
+
+  it('holds nothing in a folder that holds Stellarator’s home: it is wide, with no first look', async () => {
     put('.stellarator/sessions/s/state.json', '{}\n')
-    expect(await person(open({ home: at('.stellarator') }))).toEqual(MINE)
+    const held = await open({ home: at('.stellarator') }).person()
+    expect(held).toMatchObject({ files: [], off: 'not a git project' })
   })
 
   it('leaves out a folder that became a link to somewhere outside the project', async () => {

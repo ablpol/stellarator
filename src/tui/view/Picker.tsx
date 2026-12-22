@@ -131,7 +131,18 @@ export function historyLines(matches: Match<string>[], chosen: number, cols: num
   })
 }
 
-/** A picker: its title, then label and detail, the filter typed after / beside the title. */
+/** A key as dots and its last four; only dots for four characters or fewer. */
+function masked(text: string): string {
+  const chars = [...text]
+  return chars.length <= 4
+    ? '•'.repeat(chars.length)
+    : '•'.repeat(chars.length - 4) + chars.slice(-4).join('')
+}
+
+/**
+ * A picker: its title (every line), its body, then label and detail, the filter typed after / beside the title;
+ * or, with `input`, its one field in place of the rows. The foot comes last.
+ */
 export function pickerLines(
   picker: Picker,
   matches: Match<PickerRow>[],
@@ -140,13 +151,40 @@ export function pickerLines(
   cols: number,
 ): Line[] {
   const w = contentWidth(cols)
-  const title: Line = [MARGIN, { text: inert(picker.title), bold: true, tone: 'text2' }]
-  if (filter) title.push(gap(2), { text: `/${inert(filter)}`, tone: 'text3' })
-  else if (picker.rows.length > ROWS) title.push(gap(2), { text: 'type to filter', tone: 'text3' })
-  const lines: Line[] = [clip(title, 2 + w)]
+  const [first = '', ...more] = picker.title.split('\n')
+  const title: Line = [MARGIN, { text: inert(first), bold: true, tone: 'text2' }]
+  if (!picker.input && filter) title.push(gap(2), { text: `/${inert(filter)}`, tone: 'text3' })
+  else if (!picker.input && picker.rows.length > ROWS) {
+    title.push(gap(2), { text: 'type to filter', tone: 'text3' })
+  }
+  const lines: Line[] = [
+    clip(title, 2 + w),
+    ...more.map((line) => clip([MARGIN, { text: inert(line), bold: true, tone: 'text2' }], 2 + w)),
+  ]
+  // The body stands apart from the title and the rows by a blank line each.
+  if (picker.body?.length) {
+    lines.push([], ...picker.body.map((line) => clip([MARGIN, { text: inert(line) }], 2 + w)), [])
+  }
+  const foot = () => {
+    for (const line of picker.foot ?? []) {
+      lines.push(clip([MARGIN, { text: inert(line), tone: 'text3' }], 2 + w))
+    }
+    return lines
+  }
+  if (picker.input) {
+    // The end is where typing happens: a long field shows its tail.
+    const shown = picker.input === 'masked' ? masked(filter) : inert(filter)
+    lines.push([
+      MARGIN,
+      { text: '›', bold: true },
+      gap(1),
+      { text: [...shown].slice(-(w - 4)).join('') },
+    ])
+    return foot()
+  }
   if (matches.length === 0) {
     lines.push([MARGIN, gap(2), { text: 'Nothing matches.', tone: 'text3' }])
-    return lines
+    return foot()
   }
   const { start, rows } = windowOf(matches, chosen)
   const labelW = Math.min(
@@ -161,6 +199,8 @@ export function pickerLines(
       shown === m.item.label
         ? marked(shown, m.positions, on ? { bold: true } : {})
         : [{ text: shown, ...(on && { bold: true as const }) }]
+    // A detail of more than one line: the lines after the first stand under it.
+    const [detail = '', ...rest] = m.item.detail.split('\n')
     lines.push(
       clip(
         [
@@ -168,11 +208,14 @@ export function pickerLines(
           ...mark(on),
           ...spans,
           gap(labelW - width(shown)),
-          { text: inert(m.item.detail), tone: 'text3' },
+          { text: inert(detail), tone: 'text3' },
         ],
         2 + w,
       ),
+      ...rest.map((line) =>
+        clip([MARGIN, gap(2 + labelW), { text: inert(line), tone: 'text3' }], 2 + w),
+      ),
     )
   }
-  return lines
+  return foot()
 }

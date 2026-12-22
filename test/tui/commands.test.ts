@@ -1,15 +1,36 @@
+// biome-ignore-all assist/source/organizeImports: the store is loaded before the commands, so the commands mock below reaches it
 import { execFileSync, spawn } from 'node:child_process'
 import { existsSync, readFileSync } from 'node:fs'
-import { chmod, mkdir, readdir, readFile, rm, stat, writeFile } from 'node:fs/promises'
-import { join } from 'node:path'
-import { expect, test, vi } from 'vitest'
-import { KNOWN_MODELS } from '../../src/providers/prices.js'
+import {
+  chmod,
+  mkdir,
+  mkdtemp,
+  readdir,
+  readFile,
+  realpath,
+  rm,
+  stat,
+  writeFile,
+} from 'node:fs/promises'
+import { homedir } from 'node:os'
+import { dirname, join } from 'node:path'
+import { afterEach, beforeEach, describe, expect, test, vi } from 'vitest'
+import {
+  type Account,
+  type CommandContext,
+  createStore,
+  type State,
+  type Store,
+} from '../../src/tui/store.js'
+import { readConfig, SETUP } from '../../src/config.js'
+import { KNOWN_MODELS, shortModel } from '../../src/providers/prices.js'
+import { ROUTES, storeId } from '../../src/providers/routes.js'
 import type { Send } from '../../src/providers/shared.js'
-import type { Containment } from '../../src/safety/containment.js'
-import type { Remembered } from '../../src/session/permissions.js'
-import { openSession, type Session } from '../../src/session/session.js'
-import { COMMANDS, unknownCommand } from '../../src/tui/commands.js'
-import { type Account, createStore, type Store } from '../../src/tui/store.js'
+import { type Containment, openContainment } from '../../src/safety/containment.js'
+import { SYSTEM_DIRS } from '../../src/safety/sandbox.js'
+import { openPermissions, type Remembered } from '../../src/session/permissions.js'
+import { listSessions, openSession, readMeta, type Session } from '../../src/session/session.js'
+import { addKey, COMMANDS, firstRun, unknownCommand } from '../../src/tui/commands.js'
 import {
   call,
   home,
@@ -27,6 +48,22 @@ import {
 // whole (no streaming): the store's own tests cover the stream.
 
 withTempFolders()
+
+// A test may swap what `/theme` does, to open the steps of a key the way a later command will.
+const opened = vi.hoisted(() => ({
+  run: null as null | ((ctx: import('../../src/tui/store.js').CommandContext) => Promise<void>),
+}))
+vi.mock('../../src/tui/commands.js', async (original) => {
+  const real = await original<typeof import('../../src/tui/commands.js')>()
+  return {
+    ...real,
+    runCommand: (
+      ctx: import('../../src/tui/store.js').CommandContext,
+      name: string,
+      args: string,
+    ) => (opened.run && name === '/theme' ? opened.run(ctx) : real.runCommand(ctx, name, args)),
+  }
+})
 
 /** A provider that answers each request whole, in turn, keeping every request's body. */
 function scripted(answers: Json[][]) {
@@ -99,7 +136,9 @@ test('the palette lists every command', () => {
     '/export',
     '/copy',
     '/status',
+    '/permissions',
     '/sandbox',
+    '/add-dir',
     '/jobs',
     '/login',
     '/logout',
@@ -108,6 +147,7 @@ test('the palette lists every command', () => {
     '/review',
     '/plan',
     '/doctor',
+    '/config',
     '/theme',
     '/help',
     '/exit',
@@ -176,7 +216,7 @@ test('/model alone opens a picker of the known models', async () => {
   expect(picker.kind).toBe('model')
   expect(picker.rows.map((r) => r.id)).toContain('anthropic/claude-fable-5-2')
   expect(picker.rows.find((r) => r.id === 'anthropic/claude-haiku-5-5')?.detail).toBe(
-    '$0.10 in · $0.50 out a million tokens · in use',
+    'Anthropic · $0.10 in · $0.50 out a million tokens · in use',
   )
   store.pick('anthropic/claude-fable-5-2')
   await waitFor(store, (s) => s.status.model === 'anthropic/claude-fable-5-2')
@@ -190,7 +230,7 @@ test('/model alone lists the model in use after the known ones when it is not on
   expect(picker.rows.at(KNOWN_MODELS.length)).toEqual({
     id: 'openai-chat/local-model',
     label: 'openai-chat/local-model',
-    detail: 'in use',
+    detail: 'Another address · in use',
   })
   expect(picker.rows.filter((r) => r.detail.endsWith('in use'))).toHaveLength(1)
 })
@@ -1331,6 +1371,10 @@ test('/help lists the commands and the keys', async () => {
   for (const c of COMMANDS) expect(text).toContain(c.name)
   expect(text).toContain('esc')
   expect(text).toContain('ctrl+o')
+  // Where Auto is offered, the same line says what it costs.
+  expect(text).toContain(
+    '  shift+tab switches between Ask and Auto, not while a card or a list is open: in Auto nothing asks, new sites are reached and .env files are read, and what would leave the sandbox is refused and shown',
+  )
 })
 
 test('/exit closes the session', async () => {
@@ -1360,10 +1404,22 @@ function fakeContainment(
   sandbox: Containment['sandbox'],
   remembered: Partial<Remembered> = {},
 ): Containment & { forgotten: [string, string][] } {
-  const held: Remembered = { hosts: [], commands: [], writes: [], reads: [], ...remembered }
+  const held: Remembered = {
+    hosts: [],
+    commands: [],
+    writes: [],
+    reads: [],
+    folders: [],
+    ...remembered,
+  }
   const forgotten: [string, string][] = []
   return {
     sandbox,
+    folder: {},
+    folders: () => held.folders,
+    addFolder: async () => {
+      throw new Error('no folder is added in this test')
+    },
     forgotten,
     turn: () => {
       throw new Error('no turn in this test')
@@ -1377,83 +1433,19 @@ function fakeContainment(
   }
 }
 
-test('/sandbox: the state as the title, a row per always answer, and enter forgets one', async () => {
-  const fake = fakeContainment(
-    { platform: 'bwrap' },
-    {
-      hosts: ['github.com:443'],
-      commands: ['pnpm add'],
-      writes: ['/home/ana/.cache/x'],
-      reads: [join(work, '.env')],
-    },
-  )
-  const { store } = await makeStore(scripted([]).send, { contain: async () => fake })
-  store.submit('/sandbox')
-  const picker = await waitFor(store, (s) => s.picker)
-  expect(picker.title).toBe(
-    // The action first: a title too long for the screen is cut at its end.
-    'Enter forgets an answer. Sandbox on (bwrap): this project writable, .git read-only; network: registries and the hosts below.',
-  )
-  expect(picker.rows.map((r) => r.label)).toEqual([
-    'network · github.com:443',
-    'command · pnpm add',
-    'write · /home/ana/.cache/x',
-    `read · ${join(work, '.env')}`,
-  ])
-  store.pick(picker.rows[1]?.id ?? null)
-  expect(await lastNotice(store, 1)).toBe('Forgot command · pnpm add; it asks again next time.')
-  expect(fake.forgotten).toEqual([['commands', 'pnpm add']])
-  store.submit('/sandbox')
-  const again = await waitFor(store, (s) => s.picker)
-  expect(again.rows).toHaveLength(3)
-  // A row of a picker made before is not forgotten twice.
-  store.pick(null)
-})
-
-test('/sandbox forgets an answer whose text the screen masks: its row shows it masked', async () => {
+test('/permissions forgets an answer whose text the screen masks: its row shows it masked', async () => {
   const value = `deploy --password=${COPY_KEY}`
   const fake = fakeContainment({ platform: 'bwrap' }, { commands: [value] })
   const { store } = await makeStore(scripted([]).send, {
     contain: async () => fake,
     secrets: () => [COPY_KEY],
   })
-  store.submit('/sandbox')
+  store.submit('/permissions')
   const picker = await waitFor(store, (s) => s.picker)
-  expect(picker.rows.map((r) => r.label)).toEqual(['command · deploy --password=****'])
-  store.pick(picker.rows[0]?.id ?? null)
+  expect(picker.rows.map((r) => r.label).at(-1)).toBe('command ·  deploy --password=****')
+  store.pick(picker.rows.at(-1)?.id ?? null)
   await lastNotice(store, 1)
   expect(fake.forgotten).toEqual([['commands', value]])
-})
-
-test('/sandbox with nothing remembered, unavailable, off, or with words, says so in a notice', async () => {
-  const empty = await makeStore(scripted([]).send, {
-    contain: async () => fakeContainment({ platform: 'bwrap' }),
-  })
-  empty.store.submit('/sandbox')
-  expect(await lastNotice(empty.store, 1)).toBe(
-    'Sandbox on (bwrap): this project writable, .git read-only; network: registries and the hosts below. Nothing is remembered for this project: each "always" you answer is listed here.',
-  )
-  empty.store.submit('/sandbox off')
-  expect(await lastNotice(empty.store, 2)).toBe(
-    '/sandbox takes no words. To run without the sandbox, start Stellarator with --no-sandbox.',
-  )
-
-  const unavailable = await makeStore(scripted([]).send, {
-    contain: async () =>
-      fakeContainment({ unavailable: 'bubblewrap (bwrap) is not installed in /usr/bin' }),
-  })
-  // The notice the store gives at start comes first.
-  await lastNotice(unavailable.store, 1)
-  unavailable.store.submit('/sandbox')
-  expect(await lastNotice(unavailable.store, 2)).toMatch(
-    /^The sandbox cannot run here: bubblewrap \(bwrap\) is not installed in \/usr\/bin\. .* Nothing is remembered/,
-  )
-
-  const off = await makeStore(scripted([]).send)
-  off.store.submit('/sandbox')
-  expect(await lastNotice(off.store, 1)).toBe(
-    'The sandbox is off (--no-sandbox): commands run unprotected, and nothing is asked or remembered.',
-  )
 })
 
 test('/diff: what the session changed, a row a file, and enter prints one against its bytes before the session', async () => {
@@ -1562,7 +1554,7 @@ test("/model lists the account's Polytrope models first, and a budget holds on o
   expect(row).toEqual({
     id: 'polytrope/anthropic/claude-haiku-5.5',
     label: 'polytrope/anthropic/claude-haiku-5.5',
-    detail: '$0.10 in · $0.50 out a million tokens · on Polytrope',
+    detail: 'Polytrope account · $0.10 in · $0.50 out a million tokens',
   })
   store.pick('polytrope/anthropic/claude-haiku-5.5')
   await waitFor(store, (s) => s.status.model === 'polytrope/anthropic/claude-haiku-5.5')
@@ -1575,7 +1567,7 @@ test("/model lists the account's Polytrope models first, and a budget holds on o
     {
       id: 'polytrope/anthropic/claude-haiku-5.5',
       label: 'polytrope/anthropic/claude-haiku-5.5',
-      detail: 'in use',
+      detail: 'Polytrope account · used here before · in use',
     },
   ])
   expect(store.get().items.flatMap((i) => (i.kind === 'notice' ? [i.text] : []))).toContain(
@@ -1628,8 +1620,6 @@ function fakeAccount(o: { slowCode?: boolean } = {}) {
       )
     })
   const account: Account = {
-    active: async (model) =>
-      `Not signed in to Polytrope. ${model} uses ANTHROPIC_API_KEY from the environment.`,
     async login({ signal, onCode, say }) {
       if (o.slowCode)
         await until(signal, (go) => {
@@ -1658,23 +1648,15 @@ async function allText(dir: string): Promise<string> {
   return (await Promise.all(files.map((f) => readFile(f, 'utf8')))).join('\n')
 }
 
-test('/login names the credential in use, shows the code in its list, and its lines once approved; the code reaches no item, history or session file', async () => {
+test('/login opens the list of ways, shows the code in its sign-in, and its lines once approved; the code reaches no item, history or session file', async () => {
   const { account, approve } = fakeAccount()
   const { store, session } = await makeStore(scripted([]).send, { account })
   store.submit('/login')
   const first = await waitFor(store, (s) => s.picker)
   expect(first).toEqual({
     kind: 'login',
-    title:
-      'Not signed in to Polytrope. anthropic/claude-haiku-5-5 uses ANTHROPIC_API_KEY from the environment.',
-    rows: [
-      // The key's model runs here, so no row says to set the key.
-      {
-        id: 'polytrope',
-        label: 'Polytrope (sign in with a code)',
-        detail: 'approve it in the app',
-      },
-    ],
+    title: 'Ways to run models · enter opens one',
+    rows: [{ id: 'polytrope', label: 'Polytrope account', detail: 'not signed in' }],
   })
   store.pick('polytrope')
   const code = await waitFor(store, (s) => (s.picker?.title.includes(CODE) ? s.picker : null))
@@ -1714,27 +1696,6 @@ const keyless = (send: Send) => (model: string) => {
     'ANTHROPIC_API_KEY is not set. /login signs in to Polytrope instead, or set the key and start again.',
   )
 }
-
-test("/login's second row, where no key runs, says how to use a key instead, and signs nothing in", async () => {
-  const { account, seen } = fakeAccount()
-  const { store } = await makeStore(scripted([]).send, {
-    account,
-    sendFor: keyless(scripted([]).send),
-  })
-  store.submit('/login')
-  const picker = await waitFor(store, (s) => s.picker)
-  expect(picker?.rows[1]).toEqual({
-    id: 'key',
-    label: 'Use your own key',
-    detail: 'set ANTHROPIC_API_KEY and start again',
-  })
-  store.pick('key')
-  expect(await lastNotice(store, 1)).toBe(
-    'Set ANTHROPIC_API_KEY and start stellarator again to use your own key.',
-  )
-  expect(store.get().items.at(-1)).toMatchObject({ kind: 'notice', tone: 'info' })
-  expect(seen.saved).toBe(false)
-})
 
 test('a sign-in moves a model that cannot run to the gateway model; the sandbox note is told, not ticked', async () => {
   const { account, approve } = fakeAccount()
@@ -1936,11 +1897,16 @@ test("/model groups Polytrope's models, Anthropic's, the one in use, then this f
   }
   const session = await openSession({ home, cwd: work })
   await session.setModel('openai-chat/local-model', { baseUrl: LOCAL })
+  await writeFile(
+    join(home, 'config.json'),
+    JSON.stringify({ routes: { 'openai-chat': { baseUrl: LOCAL } } }),
+  )
   const { store } = await makeStore(send, {
     session,
     model: 'openai-chat/local-model',
     baseUrl: LOCAL,
     sendFor,
+    routes: wayRoutes({ stored: { anthropic: SENTINEL, [chatId(LOCAL)]: SENTINEL } }).routes,
     accountModels: async () => [GATEWAY],
   })
   store.submit('/model')
@@ -1949,12 +1915,34 @@ test("/model groups Polytrope's models, Anthropic's, the one in use, then this f
   expect(ids[0]).toBe('polytrope/anthropic/claude-haiku-5.5')
   expect(ids.slice(1, 1 + KNOWN_MODELS.length)).toEqual(KNOWN_MODELS.map((m) => `anthropic/${m}`))
   expect(ids.slice(1 + KNOWN_MODELS.length)).toEqual([
-    'openai-chat/local-model',
     'anthropic/claude-unknown-1',
+    'openai-chat/local-model',
     'openai-chat/old-local',
+    'openai',
+    'openrouter',
+    'gemini',
   ])
-  expect(picker.rows.find((r) => r.id === 'openai-chat/local-model')?.detail).toBe('in use')
-  expect(picker.rows.find((r) => r.id === 'openai-chat/old-local')?.detail).toBe('used here before')
+  expect(picker.rows.find((r) => r.id === 'openai-chat/local-model')?.detail).toMatch(/in use$/)
+  expect(picker.rows.find((r) => r.id === 'openai-chat/old-local')?.detail).toBe(
+    'Another address · used here before',
+  )
+})
+
+test('/model reads every route’s key at once: a locked keychain is waited for once, not once a route', async () => {
+  let open = 0
+  let most = 0
+  const w = wayRoutes()
+  w.routes.read = async () => {
+    open++
+    most = Math.max(most, open)
+    await new Promise((done) => setTimeout(done, 20))
+    open--
+    return null
+  }
+  const { store } = await makeStore(scripted([]).send, { routes: w.routes })
+  store.submit('/model')
+  await waitFor(store, (s) => s.picker)
+  expect(most).toBe(ROUTES.filter((r) => r.kind === 'key').length)
 })
 
 test('/model says what to set for a provider it cannot reach: Polytrope sign-in, a key, an address', async () => {
@@ -1970,6 +1958,7 @@ test('/model says what to set for a provider it cannot reach: Polytrope sign-in,
         )
       return send
     },
+    routes: wayRoutes().routes,
     // Not signed in.
     accountModels: async () => null,
   })
@@ -1980,13 +1969,18 @@ test('/model says what to set for a provider it cannot reach: Polytrope sign-in,
     label: 'Polytrope',
     detail: 'not signed in: /login signs in, then its models are listed here',
   })
-  expect(picker.rows.find((r) => r.id === 'anthropic/claude-fable-5-2')?.detail).toMatch(
-    /^ANTHROPIC_API_KEY is not set · \$/,
-  )
+  // Every key way is a row that adds its key; the model in use is still there to go back to.
+  expect(picker.rows.slice(1, -1).map((r) => r.id)).toEqual([
+    'anthropic',
+    'openai',
+    'openrouter',
+    'gemini',
+    'openai-chat',
+  ])
   expect(picker.rows.at(-1)).toEqual({
-    id: 'openai-chat',
-    label: 'openai-chat',
-    detail: 'start with --model openai-chat/<model> --base-url <address>, and OPENAI_API_KEY set',
+    id: 'anthropic/claude-haiku-5-5',
+    label: 'anthropic/claude-haiku-5-5',
+    detail: 'Anthropic · in use',
   })
   // A row that names no model says what to do, and leaves the model as it is.
   store.pick('polytrope')
@@ -2215,4 +2209,1910 @@ test('/doctor says so where it cannot run', async () => {
   const { store } = await makeStore(scripted([]).send)
   store.submit('/doctor')
   expect(await lastNotice(store, 1)).toBe('/doctor is not available here.')
+})
+
+// Adding a key: the steps drive `addKey` through the store, with a fake keychain and a fake network.
+const SENTINEL = `sk-ant-sentinel-${'Z9'.repeat(20)}4f2a`
+const HEAD = SENTINEL.slice(0, -4)
+const textsOf = (state: State) => state.items.flatMap((i) => (i.kind === 'notice' ? [i.text] : []))
+
+async function keySteps(
+  o: {
+    keychain?: boolean
+    save?: 'keychain' | 'file' | 'locked'
+    status?: number
+    body?: string
+    plain?: boolean
+    route?: string
+    removeFails?: boolean
+  } = {},
+) {
+  const events: string[] = []
+  const requests: string[] = []
+  const removed: string[] = []
+  const done: [string, string[]][] = []
+  let backs = 0
+  const routes: NonNullable<CommandContext['routes']> = {
+    read: async () => null,
+    save: async (id) => {
+      events.push(`save ${id}`)
+      return o.save ?? 'keychain'
+    },
+    remove: async (id) => {
+      if (o.removeFails) throw new Error('the keychain is busy')
+      removed.push(id)
+      return []
+    },
+    where: () => 'keychain',
+    env: {},
+    keychain: o.keychain ?? true,
+    note: () => void events.push('note'),
+    fetch: (async (input: RequestInfo | URL) => {
+      events.push('fetch')
+      requests.push(String(input))
+      const status = o.status ?? 200
+      return new Response(
+        o.body ?? JSON.stringify({ data: [{ id: 'gpt-x' }], has_more: false, first_id: null }),
+        { status, headers: { 'content-type': 'application/json' } },
+      )
+    }) as typeof fetch,
+  }
+  const { store, session } = await makeStore(scripted([]).send, {
+    routes,
+    ...(o.plain && { plain: true }),
+  })
+  opened.run = async (ctx) => {
+    const route = o.route ? ROUTES.find((r) => r.id === o.route) : undefined
+    await addKey(ctx, {
+      ...(route && { route }),
+      back: () => void backs++,
+      done: (r, models) => void done.push([r.id, models]),
+    })
+  }
+  store.submit('/theme')
+  const step = (kind: string) =>
+    waitFor(store, (s) => (s.picker?.kind === kind && !s.picker.busy ? s.picker : undefined))
+  return { store, session, events, requests, removed, done, backs: () => backs, step }
+}
+
+test('the key steps list the key routes with the spec’s words', async () => {
+  const t = await keySteps()
+  try {
+    const picker = await t.step('provider')
+    expect(picker.title).toBe('An API key: which provider?')
+    expect(picker.rows.map((r) => [r.label, r.detail])).toEqual([
+      ['Anthropic', 'also the monthly API credits of a Max, Ultra or Team plan'],
+      ['OpenAI', ''],
+      ['OpenRouter', ''],
+      ['Google Gemini', 'also the monthly cloud credits of a Google AI Pro or Ultra plan'],
+      ['Another address', 'any OpenAI-compatible endpoint'],
+    ])
+    t.store.pick(null)
+    await waitFor(t.store, (s) => !s.picker)
+    expect(t.backs()).toBe(1)
+  } finally {
+    opened.run = null
+  }
+})
+
+test('an accepted key is saved and the line says where it is', async () => {
+  for (const [keychain, save, line, foot] of [
+    [
+      true,
+      'keychain',
+      '✓ Anthropic accepted the key. It is in the keychain.',
+      'It is checked with one free request, then kept in the system keychain.',
+    ],
+    [
+      false,
+      'file',
+      '✓ Anthropic accepted the key. This system has no keychain, so it is in ~/.stellarator/auth, readable only by you.',
+      'It is checked with one free request, then kept in ~/.stellarator/auth, readable only by you.',
+    ],
+  ] as const) {
+    const t = await keySteps({ keychain, save })
+    try {
+      t.store.pick('anthropic')
+      const picker = await t.step('key')
+      expect(picker).toMatchObject({
+        title: 'Paste your Anthropic key · enter saves · esc goes back',
+        input: 'masked',
+        foot: [
+          foot,
+          'It is never shown again, never sent to the model, and never given to a command.',
+        ],
+      })
+      t.store.pick('input', SENTINEL)
+      await waitFor(t.store, (s) => !s.picker)
+      expect(textsOf(t.store.get()).at(-1)).toBe(line)
+      expect(t.done).toEqual([['anthropic', ['gpt-x']]])
+      expect(JSON.parse(await readFile(join(home, 'config.json'), 'utf8'))).toEqual({
+        model: 'anthropic/claude-haiku-5-5',
+        routes: { anthropic: {} },
+      })
+    } finally {
+      opened.run = null
+      await rm(join(home, 'config.json'), { force: true })
+    }
+  }
+})
+
+test('the key is masked before the request leaves', async () => {
+  const t = await keySteps()
+  try {
+    t.store.pick('anthropic')
+    await t.step('key')
+    t.store.pick('input', SENTINEL)
+    await waitFor(t.store, (s) => !s.picker)
+    expect(t.events).toEqual(['note', 'fetch', 'save anthropic'])
+  } finally {
+    opened.run = null
+  }
+})
+
+test('a refused key stays on its step, saves nothing, and none of the provider’s words are shown', async () => {
+  const t = await keySteps({
+    status: 401,
+    body: JSON.stringify({ error: { message: `invalid x-api-key ${SENTINEL}` } }),
+  })
+  try {
+    t.store.pick('anthropic')
+    await t.step('key')
+    t.store.pick('input', SENTINEL)
+    await lastNotice(t.store, 1)
+    const again = await t.step('key')
+    expect(again.title).toBe('Paste your Anthropic key · enter saves · esc goes back')
+    expect(textsOf(t.store.get())).toEqual([
+      '▲ Anthropic refused this key (401). Paste it again, or esc.',
+    ])
+    expect(t.events).toEqual(['note', 'fetch'])
+    expect(t.done).toEqual([])
+    expect(existsSync(join(home, 'config.json'))).toBe(false)
+    expect(JSON.stringify(t.store.get())).not.toContain(HEAD)
+  } finally {
+    opened.run = null
+  }
+})
+
+test('a locked keychain is a line with a way on', async () => {
+  const t = await keySteps({ save: 'locked' })
+  try {
+    t.store.pick('anthropic')
+    await t.step('key')
+    t.store.pick('input', SENTINEL)
+    await lastNotice(t.store, 1)
+    await t.step('key')
+    expect(textsOf(t.store.get())).toEqual([
+      '▲ The keychain is locked, so the key was not saved. Unlock it and paste the key again, or esc.',
+    ])
+    expect(t.done).toEqual([])
+    expect(existsSync(join(home, 'config.json'))).toBe(false)
+  } finally {
+    opened.run = null
+  }
+})
+
+test('an unreachable provider, and one out of credit, are not a refusal', async () => {
+  const down = await keySteps({ status: 500, body: '{}' })
+  try {
+    down.store.pick('anthropic')
+    await down.step('key')
+    down.store.pick('input', SENTINEL)
+    await lastNotice(down.store, 1)
+    await down.step('key')
+    expect(textsOf(down.store.get())).toEqual([
+      '▲ Anthropic could not be reached (HTTP 500), so the key was not checked or saved. Paste it again, or esc.',
+    ])
+    expect(down.events).not.toContain('save anthropic')
+  } finally {
+    opened.run = null
+  }
+  const broke = await keySteps({ status: 429, body: '{}' })
+  try {
+    broke.store.pick('anthropic')
+    await broke.step('key')
+    broke.store.pick('input', SENTINEL)
+    await waitFor(broke.store, (s) => !s.picker)
+    expect(textsOf(broke.store.get()).at(-1)).toBe(
+      '✓ The key for Anthropic could not be checked. It is in the keychain.',
+    )
+    expect(broke.done).toHaveLength(1)
+  } finally {
+    opened.run = null
+  }
+})
+
+test('a short paste sends no request and a key is trimmed and cut at its line break', async () => {
+  const t = await keySteps()
+  try {
+    t.store.pick('anthropic')
+    await t.step('key')
+    t.store.pick('input', 'a'.repeat(15))
+    await lastNotice(t.store, 1)
+    await t.step('key')
+    expect(textsOf(t.store.get())).toEqual([
+      '▲ That is too short to be a key. Paste it again, or esc.',
+    ])
+    expect(t.events).toEqual([])
+    t.store.pick('input', `  ${SENTINEL}\nrm -rf /\n`)
+    await waitFor(t.store, (s) => !s.picker)
+    expect(t.events).toEqual(['note', 'fetch', 'save anthropic'])
+  } finally {
+    opened.run = null
+  }
+})
+
+test('another address asks its address first, and refuses one addressProblem refuses', async () => {
+  const t = await keySteps()
+  try {
+    t.store.pick('openai-chat')
+    const asked = await t.step('address')
+    expect(asked).toMatchObject({
+      title: 'Another address: type its address · enter goes on · esc goes back',
+      input: 'plain',
+    })
+    t.store.pick('input', 'http://10.0.0.5/v1')
+    await lastNotice(t.store, 1)
+    await t.step('address')
+    t.store.pick('input', 'https://u:p@h/v1?key=1')
+    await lastNotice(t.store, 2)
+    await t.step('address')
+    expect(textsOf(t.store.get())).toEqual([
+      '▲ That is not an address a key can be sent to: it must be https (http only for this computer).',
+      '▲ That is not an address a key can be sent to: it carries a name or password.',
+    ])
+    expect(t.requests).toEqual([])
+    t.store.pick('input', 'https://a.example/v1')
+    const key = await t.step('key')
+    expect(key.title).toBe('Paste the key for a.example · enter saves · esc goes back')
+    t.store.pick('input', SENTINEL)
+    await waitFor(t.store, (s) => !s.picker)
+    expect(t.requests).toEqual(['https://a.example/v1/models'])
+    expect(textsOf(t.store.get()).at(-1)).toBe(
+      '✓ The key for a.example could not be checked. It is in the keychain.',
+    )
+    expect(JSON.parse(await readFile(join(home, 'config.json'), 'utf8'))).toEqual({
+      model: 'openai-chat/gpt-x',
+      routes: { 'openai-chat': { baseUrl: 'https://a.example/v1' } },
+    })
+  } finally {
+    opened.run = null
+  }
+})
+
+test('a config that cannot be written takes the key back out', async () => {
+  await writeFile(join(home, 'config.json'), '{ broken')
+  const t = await keySteps()
+  try {
+    t.store.pick('openai-chat')
+    await t.step('address')
+    t.store.pick('input', 'https://a.example/v1')
+    await t.step('key')
+    t.store.pick('input', SENTINEL)
+    await lastNotice(t.store, 1)
+    await t.step('key')
+    expect(t.removed).toEqual([chatId('https://a.example/v1')])
+    expect(textsOf(t.store.get()).at(-1)).toMatch(/^▲ The key was not saved: .*could not be read/)
+    expect(t.done).toEqual([])
+  } finally {
+    opened.run = null
+  }
+})
+
+test('the first key saved becomes the model when none is set, and no other does', async () => {
+  await writeFile(join(home, 'config.json'), JSON.stringify({ model: 'openrouter/x/y' }))
+  const t = await keySteps()
+  try {
+    t.store.pick('openai')
+    await t.step('key')
+    t.store.pick('input', SENTINEL)
+    await waitFor(t.store, (s) => !s.picker)
+    expect(JSON.parse(await readFile(join(home, 'config.json'), 'utf8'))).toEqual({
+      model: 'openrouter/x/y',
+      routes: { openai: {} },
+    })
+  } finally {
+    opened.run = null
+  }
+})
+
+test('the key is in no transcript item, no history line and no session file', async () => {
+  for (const status of [200, 401]) {
+    const t = await keySteps({ status, body: JSON.stringify({ error: { message: SENTINEL } }) })
+    try {
+      t.store.pick('anthropic')
+      await t.step('key')
+      t.store.pick('input', SENTINEL)
+      await lastNotice(t.store, 1).catch(() => {})
+      await waitFor(t.store, (s) => !s.picker || (s.picker.kind === 'key' && !s.picker.busy))
+      expect(JSON.stringify(t.store.get().items)).not.toContain(HEAD)
+      expect(JSON.stringify(t.store.get())).not.toContain(HEAD)
+      expect(t.store.history().join('\n')).not.toContain(HEAD)
+      const files = await readdir(t.session.dir, { recursive: true })
+      for (const file of files) {
+        const path = join(t.session.dir, file)
+        if ((await stat(path)).isFile()) expect(await readFile(path, 'utf8')).not.toContain(HEAD)
+      }
+    } finally {
+      opened.run = null
+    }
+  }
+})
+
+test('esc at each screen goes back one', async () => {
+  const t = await keySteps()
+  try {
+    t.store.pick('openai-chat')
+    await t.step('address')
+    t.store.pick('input', 'https://a.example/v1')
+    await t.step('key')
+    t.store.pick(null)
+    await t.step('address')
+    t.store.pick(null)
+    await t.step('provider')
+    t.store.pick('anthropic')
+    await t.step('key')
+    t.store.pick(null)
+    await t.step('provider')
+    expect(t.backs()).toBe(0)
+    t.store.pick(null)
+    await waitFor(t.store, (s) => !s.picker)
+    expect(t.backs()).toBe(1)
+  } finally {
+    opened.run = null
+  }
+})
+
+test('with a route it opens that route’s step; another address asks its address again', async () => {
+  const fixed = await keySteps({ route: 'anthropic' })
+  try {
+    await fixed.step('key')
+    fixed.store.pick(null)
+    await waitFor(fixed.store, (s) => !s.picker)
+    expect(fixed.backs()).toBe(1)
+  } finally {
+    opened.run = null
+  }
+  const other = await keySteps({ route: 'openai-chat' })
+  try {
+    await other.step('address')
+    other.store.pick(null)
+    await waitFor(other.store, (s) => !s.picker)
+    expect(other.backs()).toBe(1)
+  } finally {
+    opened.run = null
+  }
+})
+
+test('plain mode names login key for every key route, and opens no field', async () => {
+  for (const route of ROUTES.filter((r) => r.kind === 'key')) {
+    const t = await keySteps({ plain: true })
+    try {
+      t.store.pick(route.id)
+      await lastNotice(t.store, 1)
+      expect(textsOf(t.store.get())).toEqual([
+        `A key cannot be typed here, where it would show. Run: stellarator login key ${route.id}${route.id === 'openai-chat' ? ' <address>' : ''}`,
+      ])
+      expect(t.backs()).toBe(1)
+      expect(t.store.get().picker).toBeNull()
+    } finally {
+      opened.run = null
+    }
+  }
+})
+
+test('when taking the key back out fails too, the line says it is still stored', async () => {
+  await writeFile(join(home, 'config.json'), '{ broken')
+  const t = await keySteps({ removeFails: true })
+  try {
+    t.store.pick('openai-chat')
+    await t.step('address')
+    t.store.pick('input', 'https://a.example/v1')
+    await t.step('key')
+    t.store.pick('input', SENTINEL)
+    await waitFor(t.store, (s) => !s.picker && textsOf(s).length > 0)
+    const line = textsOf(t.store.get()).at(-1) ?? ''
+    expect(line).toMatch(/^▲ The key was saved but its address could not be written/)
+    expect(line).toContain('still stored: run /logout openai-chat')
+    expect(line).not.toContain('was not saved')
+    expect(t.done).toEqual([])
+    expect(JSON.stringify(t.store.get())).not.toContain(HEAD)
+    expect(t.store.history().join('\n')).not.toContain(HEAD)
+    for (const file of await readdir(t.session.dir, { recursive: true })) {
+      const path = join(t.session.dir, file)
+      if ((await stat(path)).isFile()) expect(await readFile(path, 'utf8')).not.toContain(HEAD)
+    }
+  } finally {
+    opened.run = null
+  }
+})
+
+// ---- /login as the list, /logout <route>, /model by route ----
+
+/** Stored keys, a keychain or a file for each, and what removing one does. */
+/** The name a key saved with Another address at `url` is kept under. */
+const chatId = (url: string) =>
+  storeId(ROUTES.find((r) => r.id === 'openai-chat') as (typeof ROUTES)[number], url)
+
+function wayRoutes(
+  o: {
+    stored?: Record<string, string>
+    env?: NodeJS.ProcessEnv
+    file?: string[]
+    removeFails?: boolean
+  } = {},
+) {
+  const stored: Record<string, string> = { ...o.stored }
+  const removed: string[] = []
+  const fetch = vi.fn(async () => new Response('{}'))
+  const routes: NonNullable<CommandContext['routes']> = {
+    read: async (id) => stored[id] ?? null,
+    save: async () => 'keychain',
+    remove: async (id) => {
+      if (o.removeFails) throw new Error('the keychain is busy')
+      delete stored[id]
+      removed.push(id)
+      return []
+    },
+    where: (id) => (o.file?.includes(id) ? 'file' : 'keychain'),
+    env: o.env ?? {},
+    keychain: true,
+    note: () => {},
+    fetch: fetch as unknown as typeof fetch,
+  }
+  return { routes, removed, fetch }
+}
+
+const signedIn = (): Account => ({
+  ...fakeAccount().account,
+  who: async () => ({ email: 'ada@example.com', leftUsd: 4.5 }),
+})
+
+/** Everything a store shows or keeps, searched for the head of the key. */
+async function neverHolds(store: Store, session: Session, text: string) {
+  expect(JSON.stringify(store.get())).not.toContain(text)
+  expect(store.history().join('\n')).not.toContain(text)
+  await store.quit()
+  expect(await allText(join(session.dir, '..'))).not.toContain(text)
+}
+
+const waysOf = (picker: { rows: { id: string; label: string; detail: string }[] }) =>
+  picker.rows.map((r) => [r.id, r.label, r.detail])
+const OFF = 'not set up'
+const KEY_OFF = (id: string, label: string) => [id, `${label} key`, OFF]
+
+test('/login lists every way, set up first, with where each key is kept', async () => {
+  const w = wayRoutes({
+    stored: { anthropic: SENTINEL, openai: SENTINEL },
+    file: ['openai'],
+    env: { OPENROUTER_API_KEY: SENTINEL },
+  })
+  const { store, session } = await makeStore(scripted([]).send, {
+    account: signedIn(),
+    routes: w.routes,
+  })
+  store.submit('/login')
+  const picker = await waitFor(store, (s) => s.picker)
+  expect(picker.kind).toBe('login')
+  expect(picker.title).toBe('Ways to run models · enter opens one')
+  expect(waysOf(picker)).toEqual([
+    ['polytrope', '✓ Polytrope account', 'ada@example.com · $4.50 left'],
+    ['anthropic', '✓ Anthropic key', 'in the keychain · ends 4f2a'],
+    ['openai', '✓ OpenAI key', 'in ~/.stellarator/auth · ends 4f2a'],
+    ['openrouter', '✓ OpenRouter key', 'OPENROUTER_API_KEY in your environment'],
+    KEY_OFF('gemini', 'Google Gemini'),
+    KEY_OFF('openai-chat', 'Another address'),
+    ['add', 'Add an API key', ''],
+  ])
+  await neverHolds(store, session, HEAD)
+  expect(w.fetch).not.toHaveBeenCalled()
+})
+
+test('/login with nothing set up lists the ways that are not, then Add an API key', async () => {
+  const { store } = await makeStore(scripted([]).send, {
+    account: fakeAccount().account,
+    routes: wayRoutes().routes,
+  })
+  store.submit('/login')
+  const picker = await waitFor(store, (s) => s.picker)
+  expect(waysOf(picker)).toEqual([
+    ['polytrope', 'Polytrope account', 'not signed in'],
+    KEY_OFF('anthropic', 'Anthropic'),
+    KEY_OFF('openai', 'OpenAI'),
+    KEY_OFF('openrouter', 'OpenRouter'),
+    KEY_OFF('gemini', 'Google Gemini'),
+    KEY_OFF('openai-chat', 'Another address'),
+    ['add', 'Add an API key', ''],
+  ])
+})
+
+test('OPENAI_API_KEY shows on the OpenAI row and never on Another address', async () => {
+  const { store } = await makeStore(scripted([]).send, {
+    account: fakeAccount().account,
+    routes: wayRoutes({ env: { OPENAI_API_KEY: SENTINEL } }).routes,
+  })
+  store.submit('/login')
+  const rows = waysOf(await waitFor(store, (s) => s.picker))
+  expect(rows[0]).toEqual(['openai', '✓ OpenAI key', 'OPENAI_API_KEY in your environment'])
+  expect(rows.filter((r) => String(r[2]).includes('OPENAI_API_KEY'))).toHaveLength(1)
+  expect(rows).toContainEqual(KEY_OFF('openai-chat', 'Another address'))
+})
+
+test('a key the keychain did not answer for has its own row', async () => {
+  const w = wayRoutes()
+  w.routes.read = async (id) => (id === 'anthropic' ? 'unreadable' : null)
+  const { store } = await makeStore(scripted([]).send, {
+    account: fakeAccount().account,
+    routes: w.routes,
+  })
+  store.submit('/login')
+  const rows = waysOf(await waitFor(store, (s) => s.picker))
+  expect(rows[0]).toEqual(['anthropic', 'Anthropic key', 'the keychain did not answer'])
+  expect(rows[1]).toEqual(['polytrope', 'Polytrope account', 'not signed in'])
+})
+
+test('/login never shows more of a key than its last four', async () => {
+  const w = wayRoutes({ stored: { anthropic: SENTINEL } })
+  const { store, session } = await makeStore(scripted([]).send, {
+    account: signedIn(),
+    routes: w.routes,
+  })
+  store.submit('/login')
+  await waitFor(store, (s) => s.picker)
+  store.pick('anthropic')
+  await waitFor(store, (s) => (s.picker?.kind === 'way' ? s.picker : undefined))
+  await neverHolds(store, session, HEAD)
+})
+
+test('enter on a stored key offers use now, replace, remove; on one from the environment, use now', async () => {
+  const w = wayRoutes({ stored: { anthropic: SENTINEL }, env: { OPENROUTER_API_KEY: SENTINEL } })
+  const { store } = await makeStore(scripted([]).send, {
+    account: signedIn(),
+    routes: w.routes,
+    sendFor: () => scripted([]).send,
+  })
+  store.submit('/login')
+  await waitFor(store, (s) => s.picker?.kind === 'login')
+  store.pick('anthropic')
+  const stored = await waitFor(store, (s) => (s.picker?.kind === 'way' ? s.picker : undefined))
+  expect(stored.rows.map((r) => [r.id, r.label])).toEqual([
+    ['use', 'Use now'],
+    ['replace', 'Replace'],
+    ['remove', 'Remove'],
+  ])
+  store.pick(null)
+  await waitFor(store, (s) => s.picker?.kind === 'login')
+  store.pick('openrouter')
+  const env = await waitFor(store, (s) => (s.picker?.kind === 'way' ? s.picker : undefined))
+  expect(env.rows.map((r) => r.label)).toEqual(['Use now'])
+  store.pick('use')
+  expect(await lastNotice(store, 1)).toBe('Now using openrouter/anthropic/claude-haiku-5.5.')
+})
+
+test('Replace starts at that route’s own key screen; Remove takes the key out', async () => {
+  const w = wayRoutes({ stored: { anthropic: SENTINEL } })
+  const { store } = await makeStore(scripted([]).send, { account: signedIn(), routes: w.routes })
+  store.submit('/login')
+  await waitFor(store, (s) => s.picker?.kind === 'login')
+  store.pick('anthropic')
+  await waitFor(store, (s) => s.picker?.kind === 'way')
+  store.pick('replace')
+  const key = await waitFor(store, (s) => (s.picker?.kind === 'key' ? s.picker : undefined))
+  expect(key.title).toBe('Paste your Anthropic key · enter saves · esc goes back')
+  store.pick(null)
+  await waitFor(store, (s) => s.picker?.kind === 'login')
+  store.pick('anthropic')
+  await waitFor(store, (s) => s.picker?.kind === 'way')
+  store.pick('remove')
+  expect(await lastNotice(store, 1)).toBe('Removed the Anthropic key.')
+  expect(w.removed).toEqual(['anthropic'])
+})
+
+test('enter on a way that is not set up starts its sign-in', async () => {
+  const { store } = await makeStore(scripted([]).send, {
+    account: fakeAccount().account,
+    routes: wayRoutes().routes,
+  })
+  store.submit('/login')
+  await waitFor(store, (s) => s.picker?.kind === 'login')
+  store.pick('openai')
+  const key = await waitFor(store, (s) => (s.picker?.kind === 'key' ? s.picker : undefined))
+  expect(key.title).toBe('Paste your OpenAI key · enter saves · esc goes back')
+  store.pick(null)
+  await waitFor(store, (s) => s.picker?.kind === 'login')
+  store.pick('add')
+  const provider = await waitFor(store, (s) =>
+    s.picker?.kind === 'provider' ? s.picker : undefined,
+  )
+  expect(provider.title).toBe('An API key: which provider?')
+})
+
+test('/logout anthropic removes the stored key and its config entry, and leaves the sign-in', async () => {
+  await writeFile(
+    join(home, 'config.json'),
+    JSON.stringify({ model: 'anthropic/x', routes: { anthropic: { model: 'x' } } }),
+  )
+  const w = wayRoutes({ stored: { anthropic: SENTINEL } })
+  const fake = fakeAccount()
+  const logout = vi.spyOn(fake.account, 'logout')
+  const { store, session } = await makeStore(scripted([]).send, {
+    account: fake.account,
+    routes: w.routes,
+  })
+  store.submit('/logout anthropic')
+  expect(await lastNotice(store, 1)).toBe('Removed the Anthropic key.')
+  expect(w.removed).toEqual(['anthropic'])
+  expect(readConfig(home).routes?.anthropic).toBeUndefined()
+  expect(readConfig(home).model).toBe('anthropic/x')
+  expect(logout).not.toHaveBeenCalled()
+  await neverHolds(store, session, HEAD)
+})
+
+test('/logout of a key from the environment says to unset it there', async () => {
+  const w = wayRoutes({ env: { ANTHROPIC_API_KEY: SENTINEL } })
+  const { store, session } = await makeStore(scripted([]).send, { routes: w.routes })
+  store.submit('/logout anthropic')
+  expect(await lastNotice(store, 1)).toBe(
+    'The key is ANTHROPIC_API_KEY in your environment: unset it there.',
+  )
+  expect(w.removed).toEqual([])
+  await neverHolds(store, session, HEAD)
+})
+
+test('/logout openai-chat removes the stored key even when config.json cannot be written', async () => {
+  await writeFile(
+    join(home, 'config.json'),
+    JSON.stringify({ routes: { 'openai-chat': { baseUrl: LOCAL } } }),
+  )
+  const w = wayRoutes({ stored: { [chatId(LOCAL)]: SENTINEL, 'openai-chat': 'left-alone' } })
+  // config.json breaks while the key is taken out, so its address cannot be written away.
+  const remove = w.routes.remove
+  w.routes.remove = async (id) => {
+    await writeFile(join(home, 'config.json'), '{ broken')
+    return remove(id)
+  }
+  const { store, session } = await makeStore(scripted([]).send, { routes: w.routes })
+  store.submit('/logout openai-chat')
+  const line = await lastNotice(store, 1)
+  // Only the entry of the saved address: no other name is a key of this route.
+  expect(w.removed).toEqual([chatId(LOCAL)])
+  expect(line).toMatch(/^Removed the Another address key, but its settings could not be written/)
+  await neverHolds(store, session, HEAD)
+})
+
+test('/logout of a key that cannot be taken out says so and writes nothing', async () => {
+  await writeFile(
+    join(home, 'config.json'),
+    JSON.stringify({ routes: { anthropic: { model: 'x' } } }),
+  )
+  const w = wayRoutes({ stored: { anthropic: SENTINEL }, removeFails: true })
+  const { store } = await makeStore(scripted([]).send, { routes: w.routes })
+  store.submit('/logout anthropic')
+  expect(await lastNotice(store, 1)).toBe(
+    'The Anthropic key could not be removed: the keychain is busy. It is still stored.',
+  )
+  expect(readConfig(home).routes?.anthropic).toEqual({ model: 'x' })
+})
+
+test('/logout of a route with no key, an unknown word, or without stored keys', async () => {
+  const { store } = await makeStore(scripted([]).send, { routes: wayRoutes().routes })
+  store.submit('/logout openai')
+  expect(await lastNotice(store, 1)).toBe('There is no OpenAI key to remove.')
+  store.submit('/logout nowhere')
+  expect(await lastNotice(store, 2)).toBe(
+    'That is not a way to run models. /logout takes anthropic, openai, openrouter, gemini or openai-chat.',
+  )
+  const { store: demo } = await makeStore(scripted([]).send)
+  demo.submit('/logout anthropic')
+  expect(await lastNotice(demo, 1)).toBe(
+    "Keys are not kept here: in the demo, or under an agent's command.",
+  )
+})
+
+const MODELS_SEEN = 'openai/gpt-old'
+
+test('/model has a section per route set up and a row per way that is not, and asks no server', async () => {
+  await writeFile(
+    join(home, 'config.json'),
+    JSON.stringify({ routes: { openai: { model: 'gpt-x' } } }),
+  )
+  const old = await openSession({ home, cwd: work })
+  await old.setModel(MODELS_SEEN, {})
+  await old.close()
+  const w = wayRoutes({ stored: { anthropic: SENTINEL, openai: SENTINEL } })
+  const { send } = scripted([])
+  const { store } = await makeStore(send, {
+    routes: w.routes,
+    sendFor: () => send,
+    accountModels: async () => [GATEWAY],
+  })
+  store.submit('/model')
+  const picker = await waitFor(store, (s) => s.picker)
+  expect(picker.rows.map((r) => r.id)).toEqual([
+    'polytrope/anthropic/claude-haiku-5.5',
+    ...KNOWN_MODELS.map((m) => `anthropic/${m}`),
+    'openai/gpt-6.2-sol',
+    'openai/gpt-x',
+    MODELS_SEEN,
+    'openrouter',
+    'gemini',
+    'openai-chat',
+  ])
+  const label = (id: string) => ROUTES.find((r) => r.id === id)?.label
+  for (const r of picker.rows.filter((r) => r.id.includes('/'))) {
+    const route = r.id.startsWith('polytrope/') ? 'polytrope' : r.id.split('/')[0]
+    expect(r.detail.startsWith(label(route as string) as string)).toBe(true)
+  }
+  expect(picker.rows.at(-1)?.detail).toContain('not set up')
+  expect(w.fetch).not.toHaveBeenCalled()
+})
+
+test('a way that is not set up in /model starts its sign-in', async () => {
+  const { store } = await makeStore(scripted([]).send, {
+    routes: wayRoutes().routes,
+    accountModels: async () => [GATEWAY],
+  })
+  store.submit('/model')
+  await waitFor(store, (s) => s.picker?.kind === 'model')
+  store.pick('gemini')
+  const key = await waitFor(store, (s) => (s.picker?.kind === 'key' ? s.picker : undefined))
+  expect(key.title).toBe('Paste your Google Gemini key · enter saves · esc goes back')
+})
+
+test('a pick in /model writes config.model and the route’s own model', async () => {
+  const w = wayRoutes({ stored: { openai: SENTINEL } })
+  const { store } = await makeStore(scripted([]).send, {
+    routes: w.routes,
+    sendFor: () => scripted([]).send,
+    accountModels: async () => null,
+  })
+  store.submit('/model')
+  await waitFor(store, (s) => s.picker?.kind === 'model')
+  store.pick('openai/gpt-6.2-sol')
+  expect(await lastNotice(store, 1)).toBe('Now using openai/gpt-6.2-sol.')
+  await vi.waitFor(() => expect(readConfig(home).model).toBe('openai/gpt-6.2-sol'))
+  expect(readConfig(home).routes?.openai?.model).toBe('gpt-6.2-sol')
+  store.submit('/model openrouter/some/model')
+  await lastNotice(store, 2)
+  await vi.waitFor(() => expect(readConfig(home).model).toBe('openrouter/some/model'))
+  expect(readConfig(home).routes?.openrouter?.model).toBe('some/model')
+})
+
+const withWho = (who: NonNullable<Account['who']>): Account => ({ ...fakeAccount().account, who })
+
+test('a signed-in Polytrope whose account the server did not give is still signed in', async () => {
+  for (const [answer, detail] of [
+    [{ email: null, leftUsd: null }, 'signed in'],
+    [{ email: 'ada@example.com', leftUsd: null }, 'ada@example.com'],
+    [{ email: null, leftUsd: 4.5 }, '$4.50 left'],
+  ] as const) {
+    const { store } = await makeStore(scripted([]).send, {
+      account: withWho(async () => answer),
+      routes: wayRoutes().routes,
+    })
+    store.submit('/login')
+    const rows = waysOf(await waitFor(store, (s) => s.picker))
+    expect(rows[0]).toEqual(['polytrope', '✓ Polytrope account', detail])
+  }
+})
+
+test('a keychain that did not answer, or a who that fails, offers no new sign-in', async () => {
+  for (const who of [
+    async () => 'unreadable' as const,
+    async () => {
+      throw new Error('boom')
+    },
+  ]) {
+    const fake = fakeAccount()
+    const login = vi.spyOn(fake.account, 'login')
+    const { store } = await makeStore(scripted([]).send, {
+      account: { ...fake.account, who },
+      routes: wayRoutes().routes,
+    })
+    store.submit('/login')
+    const rows = waysOf(await waitFor(store, (s) => s.picker))
+    expect(rows[0]).toEqual(['polytrope', 'Polytrope account', 'the keychain did not answer'])
+    store.pick('polytrope')
+    expect(await lastNotice(store, 1)).toBe(
+      'The keychain did not answer, so no sign-in is started over one that may be there. Unlock it and try /login again.',
+    )
+    expect(login).not.toHaveBeenCalled()
+    expect(store.get().picker).toBeNull()
+  }
+})
+
+test('Use now on a signed-in Polytrope honours the model chosen on it', async () => {
+  await writeFile(
+    join(home, 'config.json'),
+    JSON.stringify({ routes: { polytrope: { model: 'openai/gpt-x' } } }),
+  )
+  const { store } = await makeStore(scripted([]).send, {
+    account: signedIn(),
+    routes: wayRoutes().routes,
+    sendFor: () => scripted([]).send,
+  })
+  store.submit('/login')
+  await waitFor(store, (s) => s.picker?.kind === 'login')
+  store.pick('polytrope')
+  await waitFor(store, (s) => s.picker?.kind === 'way')
+  store.pick('use')
+  expect(await lastNotice(store, 1)).toBe('Now using polytrope/openai/gpt-x.')
+})
+
+test('removing a key while its variable is set says the variable still holds one', async () => {
+  const w = wayRoutes({
+    stored: { anthropic: SENTINEL },
+    env: { ANTHROPIC_API_KEY: 'x'.repeat(30) },
+  })
+  const { store } = await makeStore(scripted([]).send, { routes: w.routes })
+  store.submit('/logout anthropic')
+  expect(await lastNotice(store, 1)).toBe(
+    'Removed the Anthropic key. The key is ANTHROPIC_API_KEY in your environment: unset it there.',
+  )
+})
+
+test('in the demo /model lists no key route, whatever sendFor answers', async () => {
+  const { store } = await makeStore(scripted([]).send, {
+    demo: true,
+    model: 'demo/scripted',
+    sendFor: () => scripted([]).send,
+  })
+  store.submit('/model')
+  const picker = await waitFor(store, (s) => s.picker)
+  expect(picker.rows.map((r) => r.id)).toEqual(['demo/scripted'])
+})
+
+// The first run and /config.
+const anthropicRoute = ROUTES.find((r) => r.id === 'anthropic') as (typeof ROUTES)[number]
+const openaiRoute = ROUTES.find((r) => r.id === 'openai') as (typeof ROUTES)[number]
+
+async function firstSteps(
+  o: {
+    env?: NodeJS.ProcessEnv
+    stored?: Record<string, string | 'unreadable'>
+    who?: 'unreadable' | null | { email: string | null; leftUsd: number | null }
+    listed?: string[]
+    config?: string
+    start?: false
+    model?: string
+    accountModels?: NonNullable<Parameters<typeof createStore>[0]['accountModels']>
+    store?: Partial<Parameters<typeof createStore>[0]>
+  } = {},
+) {
+  const stored: Record<string, string | 'unreadable'> = { ...o.stored }
+  const fetched: string[] = []
+  const routes: NonNullable<CommandContext['routes']> = {
+    read: async (id) => stored[id] ?? null,
+    save: async (id, value) => {
+      stored[id] = value
+      return 'keychain'
+    },
+    remove: async () => [],
+    where: () => 'keychain',
+    env: o.env ?? {},
+    keychain: true,
+    note: () => {},
+    fetch: (async (input: RequestInfo | URL) => {
+      fetched.push(String(input))
+      const data = (o.listed ?? []).map((id) => ({ id }))
+      return new Response(JSON.stringify({ data, has_more: false, first_id: null }), {
+        headers: { 'content-type': 'application/json' },
+      })
+    }) as typeof fetch,
+  }
+  const mine = fakeAccount()
+  const account: Account = { ...mine.account, who: async () => o.who ?? null }
+  if (o.config !== undefined) await writeFile(join(home, 'config.json'), o.config)
+  const { store } = await makeStore(scripted([]).send, {
+    routes,
+    account,
+    ...(o.model && { model: o.model }),
+    ...(o.accountModels && { accountModels: o.accountModels }),
+    sendFor: () => scripted([]).send,
+    doctor: async () => [
+      { ok: true, line: 'stellarator 0.1.1 · bun' },
+      { ok: true, line: 'Sandbox on (bwrap)' },
+    ],
+    contain: async () => fakeContainment({ platform: 'bwrap' }),
+    ...o.store,
+  })
+  opened.run = (ctx) => firstRun(ctx)
+  if (o.start !== false) store.submit('/theme')
+  const step = (kind: string) =>
+    waitFor(store, (s) => (s.picker?.kind === kind && !s.picker.busy ? s.picker : undefined))
+  const config = () => readConfig(home)
+  return { store, step, fetched, config, approve: mine.approve }
+}
+const pairs = (picker: { rows: { label: string; detail: string }[] }) =>
+  picker.rows.map((r) => [r.label, r.detail])
+
+test('step 1 shows the two ways with the spec’s words and foot', async () => {
+  const t = await firstSteps()
+  try {
+    const picker = await t.step('welcome')
+    expect(picker.title).toBe('Welcome to Stellarator.\nHow do you want to run models?')
+    expect(picker.foot).toEqual(['↑↓ move · enter choose · esc set up later'])
+    expect(pairs(picker)).toEqual([
+      ['Polytrope account', 'credits, every model'],
+      ['An API key', 'Anthropic, OpenAI, OpenRouter, any compatible address'],
+    ])
+  } finally {
+    opened.run = null
+  }
+})
+
+test('a key in the environment leads the list, one row per variable', async () => {
+  const t = await firstSteps({
+    env: { ANTHROPIC_API_KEY: 'a'.repeat(30), OPENAI_API_KEY: 'o'.repeat(30) },
+  })
+  try {
+    const picker = await t.step('welcome')
+    expect(pairs(picker).slice(0, 2)).toEqual([
+      ['Use ANTHROPIC_API_KEY from your environment', 'found'],
+      ['Use OPENAI_API_KEY from your environment', 'found'],
+    ])
+    expect(picker.rows).toHaveLength(4)
+  } finally {
+    opened.run = null
+  }
+})
+
+test('runs key, model, theme and ends ready', async () => {
+  const t = await firstSteps({ listed: [anthropicRoute.suggested as string, 'claude-other-1'] })
+  try {
+    await t.step('welcome')
+    t.store.pick('key')
+    await t.step('provider')
+    t.store.pick('anthropic')
+    await t.step('key')
+    t.store.pick('input', SENTINEL)
+    const models = await t.step('model')
+    expect(models.title).toBe('Pick a model · you can change it any time with /model')
+    expect(models.rows.map((r) => r.id)).toEqual([
+      `anthropic/${anthropicRoute.suggested}`,
+      'anthropic/claude-other-1',
+    ])
+    expect(models.rows[0]?.detail.startsWith('suggested')).toBe(true)
+    t.store.pick(`anthropic/${anthropicRoute.suggested}`)
+    const themes = await t.step('theme')
+    expect(themes.title).toBe('Pick a theme · the screen changes as you move')
+    expect(pairs(themes)[0]).toEqual(['Auto', 'follows your terminal (night now)'])
+    expect(themes.rows.map((r) => r.label)).toEqual(['Auto', 'Night', 'Day'])
+    t.store.pick('night')
+    await t.step('mode')
+    t.store.pick('ask')
+    await waitFor(t.store, (s) => !s.picker && textsOf(s).some((x) => x.includes('/init writes')))
+    expect(textsOf(t.store.get()).slice(-3)).toEqual([
+      `✓ Ready: Anthropic key · ${shortModel(anthropicRoute.suggested as string)} · night · ask`,
+      '✓ Sandbox on (bwrap)',
+      '/init writes AGENTS.md for this project · /config changes any of this · ? lists the keys',
+    ])
+    expect(t.config()).toMatchObject({
+      setup: SETUP,
+      model: `anthropic/${anthropicRoute.suggested}`,
+      theme: 'night',
+      mode: 'ask',
+      routes: { anthropic: {} },
+    })
+  } finally {
+    opened.run = null
+  }
+})
+
+test('a cancelled sign-in goes back to step 1', async () => {
+  const t = await firstSteps()
+  try {
+    await t.step('welcome')
+    t.store.pick('polytrope')
+    await t.step('login')
+    t.store.pick(null)
+    await t.step('welcome')
+    expect(t.config().setup).toBeUndefined()
+  } finally {
+    opened.run = null
+  }
+})
+
+for (const [name, o] of [
+  ['a key in the environment', { env: { ANTHROPIC_API_KEY: 'a'.repeat(30) } }],
+  ['a sign-in', { who: { email: 'ada@example.com', leftUsd: 1 } }],
+  ['a stored key', { stored: { openai: 'o'.repeat(30) } }],
+] as const) {
+  test(`esc at step 1 writes setup when a key or a sign-in is there: ${name}`, async () => {
+    const t = await firstSteps(o)
+    try {
+      await t.step('welcome')
+      t.store.pick(null)
+      await vi.waitFor(() => expect(t.config().setup).toBe(SETUP))
+    } finally {
+      opened.run = null
+    }
+  })
+}
+
+test('esc at step 1 writes nothing when neither is', async () => {
+  const t = await firstSteps()
+  try {
+    await t.step('welcome')
+    t.store.pick(null)
+    await waitFor(t.store, (s) => !s.picker)
+    await t.store.quit()
+    expect(existsSync(join(home, 'config.json'))).toBe(false)
+  } finally {
+    opened.run = null
+  }
+})
+
+test('esc at step 1 writes nothing when the keychain did not answer', async () => {
+  const t = await firstSteps({ who: 'unreadable', stored: { anthropic: 'unreadable' } })
+  try {
+    await t.step('welcome')
+    t.store.pick(null)
+    await waitFor(t.store, (s) => !s.picker)
+    await t.store.quit()
+    expect(existsSync(join(home, 'config.json'))).toBe(false)
+  } finally {
+    opened.run = null
+  }
+})
+
+test('esc at the model step, after a key was saved, leaves a model that runs', async () => {
+  const t = await firstSteps({ listed: ['gpt-6.2-sol'] })
+  try {
+    await t.step('welcome')
+    t.store.pick('key')
+    await t.step('provider')
+    t.store.pick('openai')
+    await t.step('key')
+    t.store.pick('input', SENTINEL)
+    await t.step('model')
+    t.store.pick(null)
+    await vi.waitFor(() => expect(t.config().setup).toBe(SETUP))
+    expect(t.config().model).toBe(`openai/${openaiRoute.suggested}`)
+  } finally {
+    opened.run = null
+  }
+})
+
+test('esc at the model step writes nothing when no model can run', async () => {
+  const t = await firstSteps()
+  try {
+    await t.step('welcome')
+    t.store.pick('key')
+    await t.step('provider')
+    t.store.pick('openai-chat')
+    await t.step('address')
+    t.store.pick('input', 'https://api.example.com/v1')
+    await t.step('key')
+    t.store.pick('input', SENTINEL)
+    const field = await t.step('modelname')
+    expect(field).toMatchObject({
+      title: "Type the model's name · you can change it any time with /model",
+      input: 'plain',
+    })
+    t.store.pick(null)
+    await waitFor(t.store, (s) => !s.picker)
+    await t.store.quit()
+    expect(t.config().setup).toBeUndefined()
+    expect(t.config().model).toBeUndefined()
+  } finally {
+    opened.run = null
+  }
+})
+
+test('the model step asks no server', async () => {
+  const t = await firstSteps({ env: { OPENAI_API_KEY: 'o'.repeat(30) } })
+  try {
+    await t.step('welcome')
+    t.store.pick('env:openai')
+    const models = await t.step('model')
+    expect(models.rows.map((r) => r.id)).toEqual([`openai/${openaiRoute.suggested}`])
+    expect(t.fetched).toEqual([])
+    expect(t.config().model).toBe(`openai/${openaiRoute.suggested}`)
+  } finally {
+    opened.run = null
+  }
+})
+
+test('a failed config write is said and does not end the run', async () => {
+  const t = await firstSteps({ env: { OPENAI_API_KEY: 'o'.repeat(30) }, config: '[]' })
+  try {
+    await t.step('welcome')
+    t.store.pick('env:openai')
+    await t.step('model')
+    t.store.pick(`openai/${openaiRoute.suggested}`)
+    await t.step('theme')
+    t.store.pick('day')
+    await t.step('mode')
+    t.store.pick('ask')
+    await waitFor(t.store, (s) => textsOf(s).some((x) => x.startsWith('✓ Ready: OpenAI key')))
+    expect(textsOf(t.store.get()).some((x) => x.includes('could not be read'))).toBe(true)
+    expect(t.store.get().picker).toBeNull()
+    expect(t.store.get().theme).toBe('day')
+  } finally {
+    opened.run = null
+  }
+})
+
+describe('step 5: the mode', () => {
+  const ASK_DETAIL = 'Work inside this folder runs. Anything that steps outside asks first.'
+  const AUTO_DETAIL =
+    "Nothing asks. It reaches any site and reads this folder's .env files.\nIt never leaves the sandbox: what would is refused and shown to you."
+  /** The first run with a key in the environment, up to step 5. */
+  const toMode = async (store: Partial<Parameters<typeof createStore>[0]> = {}) => {
+    const t = await firstSteps({ env: { ANTHROPIC_API_KEY: 'a'.repeat(30) }, store })
+    await t.step('welcome')
+    t.store.pick('env:anthropic')
+    await t.step('model')
+    t.store.pick(`anthropic/${anthropicRoute.suggested}`)
+    await t.step('theme')
+    t.store.pick('night')
+    return { ...t, picker: await t.step('mode') }
+  }
+  const ready = (t: { store: Store }) =>
+    waitFor(t.store, (s) => textsOf(s).find((x) => x.startsWith('✓ Ready:')))
+
+  test('step 5 offers Ask and Auto with the spec’s words, and never Full access', async () => {
+    const t = await toMode()
+    try {
+      expect(t.picker.title).toBe('How much may it do without asking?')
+      expect(pairs(t.picker)).toEqual([
+        ['Ask', ASK_DETAIL],
+        ['Auto', AUTO_DETAIL],
+      ])
+      expect(t.picker.rows.map((r) => r.id)).toEqual(['ask', 'auto'])
+      expect(t.picker.foot).toEqual([
+        'shift+tab switches between the two while you work.',
+        'Full access turns the sandbox off. It is not offered here: /permissions full.',
+      ])
+      // Nothing offers Full access but the foot's own command.
+      for (const r of t.picker.rows)
+        expect(`${r.id} ${r.label} ${r.detail}`.toLowerCase()).not.toContain('full')
+    } finally {
+      opened.run = null
+    }
+  })
+
+  test('Auto is not offered where the sandbox cannot run', async () => {
+    for (const store of [
+      { contain: async () => fakeContainment({ unavailable: 'bubblewrap is not installed' }) },
+      { contain: undefined },
+    ]) {
+      const t = await toMode(store)
+      try {
+        expect(pairs(t.picker)).toEqual([['Ask', ASK_DETAIL]])
+      } finally {
+        opened.run = null
+      }
+    }
+  })
+
+  test('the pick is saved as config.mode, and full is never written', async () => {
+    const t = await toMode()
+    try {
+      t.store.pick('auto')
+      await ready(t)
+      expect(t.config().mode).toBe('auto')
+      expect(t.store.get().status).toMatchObject({ mode: 'auto', full: false })
+      expect(readFileSync(join(home, 'config.json'), 'utf8')).not.toContain('full')
+    } finally {
+      opened.run = null
+    }
+  })
+
+  test('the ready line ends with the mode', async () => {
+    const t = await toMode()
+    try {
+      t.store.pick('auto')
+      expect(await ready(t)).toBe(
+        `✓ Ready: Anthropic key · ${shortModel(anthropicRoute.suggested as string)} · night · auto`,
+      )
+    } finally {
+      opened.run = null
+    }
+  })
+
+  test('in a folder not answered yet, Auto waits for the trust question’s yes, with no refusal meanwhile', async () => {
+    const set = vi.fn(async () => {})
+    const t = await toMode({ trust: { now: undefined, set } })
+    try {
+      t.store.pick('auto')
+      await ready(t)
+      expect(t.config().mode).toBe('auto')
+      expect(t.store.get().status.mode).toBe('ask')
+      expect(textsOf(t.store.get()).some((x) => x.includes('for folders you trust'))).toBe(false)
+      void t.store.askTrust()
+      await t.step('trust')
+      t.store.pick('yes')
+      await waitFor(t.store, (s) => s.status.mode === 'auto')
+      expect(set).toHaveBeenCalledWith(true)
+    } finally {
+      opened.run = null
+    }
+  })
+
+  test('esc at step 5 leaves with the run set up and no mode written', async () => {
+    const t = await toMode()
+    try {
+      t.store.pick(null)
+      await vi.waitFor(() => expect(t.config().setup).toBe(SETUP))
+      expect(t.config().mode).toBeUndefined()
+      expect(textsOf(t.store.get()).some((x) => x.startsWith('✓ Ready:'))).toBe(false)
+    } finally {
+      opened.run = null
+    }
+  })
+
+  test('/config has Mode at start, after Theme; enter opens step 5’s list', async () => {
+    const t = await firstSteps({ env: { ANTHROPIC_API_KEY: 'a'.repeat(30) }, start: false })
+    opened.run = null
+    t.store.submit('/config')
+    const picker = await t.step('config')
+    expect(pairs(picker).slice(2, 4)).toEqual([
+      ['Theme', 'auto (night)'],
+      ['Mode at start', 'ask'],
+    ])
+    t.store.pick('mode')
+    const modes = await t.step('mode')
+    expect(modes.title).toBe('How much may it do without asking?')
+    expect(modes.rows.map((r) => r.id)).toEqual(['ask', 'auto'])
+    t.store.pick('auto')
+    const again = await t.step('config')
+    expect(pairs(again)[3]).toEqual(['Mode at start', 'auto'])
+    expect(t.config().mode).toBe('auto')
+    expect(t.store.get().status.mode).toBe('auto')
+  })
+
+  test('a mode picked from piped input is not saved; from another device /config is text and opens nothing', async () => {
+    const t = await firstSteps({ start: false, store: { piped: true } })
+    opened.run = null
+    t.store.submit('/config')
+    await t.step('config')
+    t.store.pick('mode')
+    await t.step('mode')
+    t.store.pick('auto')
+    await t.step('config')
+    expect(t.config().mode).toBeUndefined()
+    expect(t.store.get().status.mode).toBe('ask')
+    t.store.pick(null)
+
+    const { send, bodies } = scripted([[reply('only text')]])
+    // No sandbox here: the message's turn runs, and the fake containment runs none.
+    const remote = await firstSteps({
+      start: false,
+      store: { sendFor: () => send, contain: undefined },
+    })
+    opened.run = null
+    expect(remote.store.submitRemote('iPhone', '/config')).toBe(true)
+    await waitFor(remote.store, (s) => !s.busy && s.items.some((i) => i.kind === 'receipt'))
+    expect(JSON.stringify(bodies[0]?.input)).toContain('/config')
+    expect(remote.store.get().picker).toBeNull()
+    expect(remote.config().mode).toBeUndefined()
+    expect(remote.store.get().status.mode).toBe('ask')
+  })
+})
+
+test('/config lists a key the keychain did not answer for among the ways set up', async () => {
+  const t = await firstSteps({ stored: { anthropic: 'unreadable' }, start: false })
+  opened.run = null
+  t.store.submit('/config')
+  const picker = await t.step('config')
+  expect(picker.rows[0]?.detail).toBe('Anthropic key')
+})
+
+test('/config lists the five settings and each row opens its step', async () => {
+  const t = await firstSteps({ env: { ANTHROPIC_API_KEY: 'a'.repeat(30) }, start: false })
+  opened.run = null
+  t.store.submit('/config')
+  const picker = await t.step('config')
+  expect(picker.title).toBe('Settings · enter changes one')
+  expect(pairs(picker)).toEqual([
+    ['Ways to run models', 'Anthropic key'],
+    ['Model', 'anthropic/claude-haiku-5-5'],
+    ['Theme', 'auto (night)'],
+    ['Mode at start', 'ask'],
+    ['Still spinner', 'off'],
+  ])
+  for (const [id, kind] of [
+    ['ways', 'login'],
+    ['model', 'model'],
+    ['theme', 'theme'],
+  ] as const) {
+    t.store.pick(id)
+    await t.step(kind)
+    t.store.pick(null)
+    await waitFor(t.store, (s) => !s.picker)
+    t.store.submit('/config')
+    await t.step('config')
+  }
+  t.store.pick('spinner')
+  const again = await t.step('config')
+  expect(again.rows[4]?.detail).toBe('on')
+  expect(t.store.get().reducedMotion).toBe(true)
+  expect(t.config().reducedMotion).toBe(true)
+})
+
+for (const [name, route, at] of [
+  ['the provider list', null, 'provider'],
+  ['the key field', 'anthropic', 'key'],
+  ['the address field', 'openai-chat', 'address'],
+] as const) {
+  test(`quitting at ${name} of the first run settles`, async () => {
+    const t = await firstSteps({ start: false })
+    void t.store.setup()
+    await t.step('welcome')
+    t.store.pick('key')
+    await t.step('provider')
+    if (route) {
+      t.store.pick(route)
+      await t.step(at)
+    }
+    expect(await Promise.race([t.store.quit().then(() => 'quit'), settles(3000)])).toBe('quit')
+  })
+}
+
+test('quitting during a sign-in of the first run settles', async () => {
+  const t = await firstSteps({ start: false })
+  void t.store.setup()
+  await t.step('welcome')
+  t.store.pick('polytrope')
+  await t.step('login')
+  expect(await Promise.race([t.store.quit().then(() => 'quit'), settles(3000)])).toBe('quit')
+})
+const settles = (ms: number) => new Promise((r) => setTimeout(() => r('hung'), ms))
+
+test('the Polytrope account’s models show their prices in the first run', async () => {
+  const t = await firstSteps({
+    who: { email: 'ada@example.com', leftUsd: 1 },
+    accountModels: async () => [GATEWAY],
+  })
+  opened.run = null
+  await t.step('welcome')
+  t.store.pick('polytrope')
+  const models = await t.step('model')
+  expect(models.rows[0]?.detail).toBe('$0.10 in · $0.50 out a million tokens')
+})
+
+test('a failed account listing is said, not hidden', async () => {
+  const t = await firstSteps({
+    who: { email: 'ada@example.com', leftUsd: 1 },
+    accountModels: async () => {
+      throw new Error('offline')
+    },
+  })
+  await t.step('welcome')
+  t.store.pick('polytrope')
+  await t.step('model')
+  expect(textsOf(t.store.get())).toContain("Polytrope's models could not be listed: offline")
+})
+
+test('esc at the model step counts the real default, not a --model that is not remembered', async () => {
+  // The session runs openai/… from --model with a stored key, but the default is Anthropic's, which has none.
+  const t = await firstSteps({
+    model: `openai/${openaiRoute.suggested}`,
+    stored: { openai: 'o'.repeat(30) },
+  })
+  await t.step('welcome')
+  t.store.pick('key')
+  await t.step('provider')
+  t.store.pick('openai-chat')
+  await t.step('address')
+  t.store.pick('input', 'https://api.example.com/v1')
+  await t.step('key')
+  t.store.pick('input', SENTINEL)
+  await t.step('modelname')
+  t.store.pick(null)
+  await waitFor(t.store, (s) => !s.picker)
+  await t.store.quit()
+  expect(t.config().setup).toBeUndefined()
+})
+
+test('the theme preview follows the cursor and esc puts the theme back, saving nothing', async () => {
+  const t = await firstSteps({ env: { OPENAI_API_KEY: 'o'.repeat(30) } })
+  await t.step('welcome')
+  t.store.pick('env:openai')
+  await t.step('model')
+  t.store.pick(`openai/${openaiRoute.suggested}`)
+  await t.step('theme')
+  const before = t.store.get().theme
+  t.store.move('day')
+  expect(t.store.get().theme).toBe('day')
+  t.store.pick(null)
+  await waitFor(t.store, (s) => !s.picker)
+  expect(t.store.get().theme).toBe(before)
+  expect(t.config().theme).toBeUndefined()
+})
+
+for (const [name, steps] of [
+  ['the welcome picker', async () => {}],
+  [
+    'the model step',
+    async (t: Awaited<ReturnType<typeof firstSteps>>) => {
+      t.store.pick('env:openai')
+      await t.step('model')
+    },
+  ],
+] as const) {
+  test(`quitting at ${name} with a key held writes setup before quit resolves`, async () => {
+    const t = await firstSteps({ start: false, env: { OPENAI_API_KEY: 'o'.repeat(30) } })
+    void t.store.setup()
+    await t.step('welcome')
+    await steps(t)
+    await t.store.quit()
+    expect(t.config().setup).toBe(SETUP)
+  })
+}
+
+test('/status lists only the home file in a folder not trusted', async () => {
+  await writeFile(join(home, 'AGENTS.md'), 'Keep replies short.')
+  await writeFile(join(work, 'AGENTS.md'), 'Use tabs.')
+  const { send } = streamed([[reply('Done.')]])
+  const { store } = await makeStore(send, { trust: { now: false, set: async () => {} } })
+  store.submit('/status')
+  const text = (await lastNotice(store, 1)) ?? ''
+  expect(text).toContain('Instructions, loaded with the first message:')
+  expect(text).toContain(join(home, 'AGENTS.md'))
+  expect(text).not.toContain(join(work, 'AGENTS.md'))
+})
+
+describe('/permissions and /add-dir', () => {
+  const TITLE = 'Permissions · enter changes or forgets one'
+  const ASK_ROW = 'ask · shift+tab switches · Full access: /permissions full'
+  const AUTO_ROW = 'auto · shift+tab switches · Full access: /permissions full'
+  const IN_AUTO = 'on (bwrap) · any site, registries, .git read-only'
+  const IN_ASK = 'on (bwrap) · registries and the hosts below, .git read-only'
+  const TRUSTED =
+    'This folder is trusted. Its instruction files are read from the next new session: /clear starts one.'
+  /** A folder as the person reads it: under the home folder, with ~. */
+  const shown = (dir: string) =>
+    dir === homedir()
+      ? '~'
+      : dir.startsWith(`${homedir()}/`)
+        ? `~${dir.slice(homedir().length)}`
+        : dir
+  const notices = (s: State) => s.items.flatMap((i) => (i.kind === 'notice' ? [i.text] : []))
+  const rowsOf = (picker: { rows: { label: string; detail?: string }[] }) =>
+    picker.rows.map((r) => [r.label, r.detail ?? ''])
+  /** A store on a fake containment whose sandbox has said, in the mode asked. */
+  const viewOn = async (
+    fake: ReturnType<typeof fakeContainment>,
+    o: Partial<Parameters<typeof createStore>[0]> = {},
+  ) => {
+    const made = await makeStore(scripted([]).send, { contain: async () => fake, ...o })
+    await waitFor(made.store, (s) => s.header.sandbox !== 'starting')
+    return made.store
+  }
+  const open = async (store: Store, command = '/permissions') => {
+    store.submit(command)
+    return waitFor(store, (s) => (s.picker?.kind === 'sandbox' ? s.picker : undefined))
+  }
+  const pickRow = async (store: Store, label: string, command = '/permissions') => {
+    const picker = await open(store, command)
+    store.pick(picker.rows.find((r) => r.label === label)?.id ?? null)
+  }
+
+  test('/permissions lists the mode, the folder, the sandbox, then what is remembered', async () => {
+    const shared = join(homedir(), 'code', 'shared')
+    const fake = fakeContainment(
+      { platform: 'bwrap' },
+      { folders: [shared], commands: ['git push', 'gh pr create'] },
+    )
+    const store = await viewOn(fake, { trust: { now: true, set: vi.fn() } })
+    store.setMode('auto', 'local')
+    const picker = await open(store)
+    expect(picker.title).toBe(TITLE)
+    expect(rowsOf(picker)).toEqual([
+      ['Mode', AUTO_ROW],
+      ['This folder', `${shown(work)} · trusted`],
+      ['Sandbox', IN_AUTO],
+      ['folder  ·  ~/code/shared', ''],
+      ['command ·  git push', ''],
+      ['command ·  gh pr create', ''],
+    ])
+    store.pick(null)
+    // In Ask the sandbox reaches only the registries and the hosts allowed.
+    store.setMode('ask', 'local')
+    expect(rowsOf(await open(store)).slice(0, 3)).toEqual([
+      ['Mode', ASK_ROW],
+      ['This folder', `${shown(work)} · trusted`],
+      ['Sandbox', IN_ASK],
+    ])
+    store.pick(null)
+  })
+
+  test('/permissions lists a folder added for this run alone, which enter does not forget', async () => {
+    const shared = join(homedir(), 'code', 'shared')
+    const once = join(homedir(), 'code', 'once')
+    const fake = fakeContainment({ platform: 'bwrap' }, { folders: [shared] })
+    const store = await viewOn({ ...fake, folders: () => [shared, once] })
+    const picker = await open(store)
+    expect(rowsOf(picker).slice(3)).toEqual([
+      ['folder  ·  ~/code/shared', ''],
+      ['folder  ·  ~/code/once', 'for this run'],
+    ])
+    store.pick(picker.rows.find((r) => r.label === 'folder  ·  ~/code/once')?.id ?? null)
+    await waitFor(store, (s) => s.picker === null)
+    expect(fake.forgotten).toEqual([])
+    expect(notices(store.get()).filter((l) => l.startsWith('Forgot'))).toEqual([])
+  })
+
+  test('/permissions says a folder not trusted, a wide folder, a sandbox that cannot run, and Full access', async () => {
+    const untrusted = await viewOn(fakeContainment({ platform: 'bwrap' }), {
+      trust: { now: false, set: vi.fn() },
+    })
+    expect(rowsOf(await open(untrusted))[1]).toEqual([
+      'This folder',
+      `${shown(work)} · not trusted`,
+    ])
+    untrusted.pick(null)
+
+    const wide = await viewOn({
+      ...fakeContainment({ platform: 'bwrap' }),
+      folder: { wide: 'home' },
+    })
+    // The trust answer shows too, since enter on the row flips it.
+    expect(rowsOf(await open(wide))[1]).toEqual([
+      'This folder',
+      `${shown(work)} · trusted · read-only to commands`,
+    ])
+    wide.pick(null)
+
+    // Where nothing holds it read-only: no sandbox, or Full access.
+    const loose = await viewOn({
+      ...fakeContainment({ unavailable: 'no bubblewrap' }),
+      folder: { wide: 'home' },
+    })
+    expect(rowsOf(await open(loose))[1]).toEqual(['This folder', `${shown(work)} · trusted · wide`])
+    loose.pick(null)
+    const wideFull = await viewOn(
+      { ...fakeContainment({ platform: 'bwrap' }), folder: { wide: 'home' } },
+      { mode: 'full' },
+    )
+    expect(rowsOf(await open(wideFull))[1]).toEqual([
+      'This folder',
+      `${shown(work)} · trusted · wide`,
+    ])
+    wideFull.pick(null)
+
+    const cannot = await viewOn(fakeContainment({ unavailable: 'no bubblewrap' }))
+    expect(rowsOf(await open(cannot))[2]).toEqual(['Sandbox', 'cannot run here: no bubblewrap'])
+    cannot.pick(null)
+
+    const full = await viewOn(fakeContainment({ platform: 'bwrap' }), { mode: 'full' })
+    expect(rowsOf(await open(full)).slice(0, 3)).toEqual([
+      ['Mode', 'full access · shift+tab for Ask'],
+      ['This folder', `${shown(work)} · trusted`],
+      ['Sandbox', 'off · Full access'],
+    ])
+    full.pick(null)
+  })
+
+  test('/sandbox opens the same view', async () => {
+    const store = await viewOn(
+      fakeContainment({ platform: 'bwrap' }, { hosts: ['github.com:443'] }),
+    )
+    const picker = await open(store, '/sandbox')
+    expect(picker.title).toBe(TITLE)
+    expect(rowsOf(picker)).toEqual([
+      ['Mode', ASK_ROW],
+      ['This folder', `${shown(work)} · trusted`],
+      ['Sandbox', IN_ASK],
+      ['network ·  github.com:443', ''],
+    ])
+    store.pick(null)
+  })
+
+  test('/permissions auto and /permissions ask set the mode by name', async () => {
+    const store = await viewOn(fakeContainment({ platform: 'bwrap' }))
+    store.submit('/permissions auto')
+    await waitFor(store, (s) => s.status.mode === 'auto')
+    expect(notices(store.get()).at(-1)).toBe(
+      '  What would leave the sandbox is refused and shown. shift+tab for Ask.',
+    )
+    store.submit('/permissions ask')
+    await waitFor(store, (s) => s.status.mode === 'ask')
+    expect(notices(store.get()).at(-1)).toBe(
+      '● Ask. What steps outside the sandbox asks first. shift+tab for Auto.',
+    )
+    store.submit('/permissions sometimes')
+    expect(await lastNotice(store, 4)).toBe('/permissions takes ask, auto or full.')
+    // Enter on the mode's row switches Ask and Auto.
+    await pickRow(store, 'Mode')
+    await waitFor(store, (s) => s.status.mode === 'auto')
+    await pickRow(store, 'Mode')
+    await waitFor(store, (s) => s.status.mode === 'ask')
+  })
+
+  test('/permissions full asks its card', async () => {
+    const store = await viewOn(fakeContainment({ platform: 'bwrap' }))
+    store.submit('/permissions full')
+    const card = await waitFor(store, (s) => s.card)
+    expect(card).toMatchObject({ kind: 'confirm', title: 'Turn on Full access?' })
+    store.answer('once')
+    await waitFor(store, (s) => s.status.full)
+    // Enter on the mode's row in Full access goes to Ask, as shift+tab does.
+    await pickRow(store, 'Mode')
+    await waitFor(store, (s) => !s.status.full)
+    expect(store.get().status.mode).toBe('ask')
+  })
+
+  test('/permissions full from another device is text to the model: it asks nothing and changes nothing', async () => {
+    const { send, bodies } = scripted([[reply('only text')]])
+    // No sandbox here: the message's turn runs, and the fake containment runs none.
+    const { store } = await makeStore(send)
+    expect(store.submitRemote('iPhone', '/permissions full')).toBe(true)
+    await waitFor(store, (s) => !s.busy && s.items.some((i) => i.kind === 'receipt'))
+    expect(JSON.stringify(bodies[0]?.input)).toContain('/permissions full')
+    expect(store.get().card).toBeNull()
+    expect(store.get().picker).toBeNull()
+    expect(store.get().status).toMatchObject({ mode: 'ask', full: false })
+  })
+
+  test('enter on a folder forgets it; enter on This folder trusts it', async () => {
+    const shared = join(homedir(), 'code', 'shared')
+    const fake = fakeContainment({ platform: 'bwrap' }, { folders: [shared] })
+    const set = vi.fn(async () => {})
+    const store = await viewOn(fake, { trust: { now: false, set } })
+    await pickRow(store, 'folder  ·  ~/code/shared')
+    expect(await lastNotice(store, 1)).toBe(
+      'Forgot folder · ~/code/shared; commands and edits there ask again.',
+    )
+    expect(fake.forgotten).toEqual([['folders', shared]])
+    await pickRow(store, 'This folder')
+    expect(await lastNotice(store, 2)).toBe(TRUSTED)
+    expect(set).toHaveBeenCalledWith(true)
+    expect(store.get().folder.trusted).toBe(true)
+    // Trusted now, Auto may be set.
+    store.submit('/permissions auto')
+    await waitFor(store, (s) => s.status.mode === 'auto')
+  })
+
+  test('taking trust back in Auto, and in Full access, goes to Ask', async () => {
+    const set = vi.fn(async () => {})
+    const store = await viewOn(fakeContainment({ platform: 'bwrap' }), {
+      trust: { now: true, set },
+    })
+    store.setMode('auto', 'local')
+    await pickRow(store, 'This folder')
+    await waitFor(store, (s) => !s.folder.trusted)
+    expect(set).toHaveBeenLastCalledWith(false)
+    expect(store.get().status.mode).toBe('ask')
+    // The next turn already leaves the folder's files out (run.ts builds the instructions again): no /clear.
+    expect(notices(store.get())).toContain(
+      'This folder is not trusted now. Its instruction files are left out from the next turn.',
+    )
+    expect(notices(store.get())).toContain(
+      '● Ask. What steps outside the sandbox asks first. shift+tab for Auto.',
+    )
+
+    const full = await viewOn(fakeContainment({ platform: 'bwrap' }), {
+      trust: { now: true, set },
+      mode: 'full',
+    })
+    expect(full.get().status.full).toBe(true)
+    await pickRow(full, 'This folder')
+    await waitFor(full, (s) => !s.folder.trusted)
+    expect(full.get().status).toMatchObject({ mode: 'ask', full: false })
+  })
+
+  test('a folder is trusted only by a key at this terminal; from another device /permissions is text', async () => {
+    const REFUSED = 'A folder is trusted only by a key at this terminal.'
+    const set = vi.fn(async () => {})
+    const piped = await viewOn(fakeContainment({ platform: 'bwrap' }), {
+      trust: { now: false, set },
+      piped: true,
+    })
+    await pickRow(piped, 'This folder')
+    expect(await lastNotice(piped, 1)).toBe(REFUSED)
+    const { send, bodies } = scripted([[reply('only text')]])
+    const { store: remote } = await makeStore(send, { trust: { now: false, set } })
+    expect(remote.submitRemote('iPhone', '/permissions')).toBe(true)
+    await waitFor(remote, (s) => !s.busy && s.items.some((i) => i.kind === 'receipt'))
+    expect(JSON.stringify(bodies[0]?.input)).toContain('/permissions')
+    expect(remote.get().picker).toBeNull()
+    expect(set).not.toHaveBeenCalled()
+    expect(remote.get().folder.trusted).toBe(false)
+
+    // Taking trust back narrows what may happen: at this terminal it needs no more than the row.
+    const back = await viewOn(fakeContainment({ platform: 'bwrap' }), {
+      trust: { now: true, set },
+    })
+    await pickRow(back, 'This folder')
+    await waitFor(back, (s) => !s.folder.trusted)
+    expect(set).toHaveBeenCalledWith(false)
+  })
+
+  describe('/add-dir', () => {
+    /** A home folder of the person's own for these tests: what /add-dir refuses and makes is judged against it. */
+    let person: string
+    // Each test gets a home folder of its own, outside the temporary folder, which no folder may be under.
+    beforeEach(async () => {
+      person = await realpath(await mkdtemp(join(work, '..', 'stellarator-person-')))
+      vi.stubEnv('HOME', person)
+    })
+    afterEach(async () => {
+      await rm(person, { recursive: true, force: true })
+    })
+    const real = async (o: { cwd?: string; piped?: boolean; send?: Send } = {}) => {
+      const cwd = o.cwd ?? work
+      const session = await openSession({ home, cwd })
+      const made = await makeStore(o.send ?? scripted([]).send, {
+        cwd,
+        session,
+        contain: (sessionDir) => openContainment({ cwd, home, sessionDir }),
+        ...(o.piped && { piped: true }),
+      })
+      await waitFor(made.store, (s) => s.header.sandbox !== 'starting')
+      return made.store
+    }
+    const added = (store: Store) =>
+      waitFor(store, (s) => {
+        const all = notices(s)
+        const at = all.findIndex((l) => l.startsWith('✓ Added'))
+        return at < 0 || at + 1 >= all.length ? undefined : all.slice(at, at + 2)
+      })
+
+    test('/add-dir adds a folder and says the spec’s two lines', async () => {
+      await mkdir(join(person, 'code', 'shared'), { recursive: true })
+      const store = await real()
+      store.submit('/add-dir ~/code/shared')
+      expect(await added(store)).toEqual([
+        '✓ Added ~/code/shared. Commands and edits work there as in this folder.',
+        '  Your uncommitted work there is not held. /permissions lists and removes it.',
+      ])
+      expect((await openPermissions(home, work)).remembered.folders).toEqual([
+        join(person, 'code', 'shared'),
+      ])
+      // /permissions lists it.
+      const picker = await open(store)
+      expect(picker.rows.map((r) => r.label)).toContain('folder  ·  ~/code/shared')
+      store.pick(null)
+    })
+
+    test('/add-dir from a wide folder ends its first line at "work there."', async () => {
+      await mkdir(join(person, 'notes'))
+      const store = await real({ cwd: person })
+      store.submit('/add-dir notes')
+      expect((await added(store))[0]).toBe('✓ Added ~/notes. Commands and edits work there.')
+    })
+
+    test.each([
+      [
+        'a file',
+        () => writeFile(join(person, 'code', 'shared'), ''),
+        '~/code/shared',
+        '~/code/shared is not a folder.',
+      ],
+      ['the home folder', async () => {}, '~', '~ cannot be added: it is your home folder.'],
+      [
+        'a folder that holds a key store',
+        async () => {},
+        '~/.config',
+        '~/.config cannot be added: keys and passwords are kept inside it.',
+      ],
+      [
+        'a folder inside this one',
+        async () => {},
+        '~/code/app/src',
+        '~/code/app/src is already inside this folder.',
+      ],
+      [
+        'a hidden folder of the home folder',
+        async () => {},
+        '~/.config/x',
+        '~/.config/x cannot be added: it is in a hidden folder of your home folder, where programs keep their settings.',
+      ],
+      [
+        "a system folder of this platform's programs",
+        async () => {},
+        SYSTEM_DIRS[0] as string,
+        `${SYSTEM_DIRS[0]} cannot be added: it is a system folder.`,
+      ],
+      [
+        'the parent of this folder',
+        async () => {},
+        '~/code',
+        '~/code cannot be added: it holds this folder. Start Stellarator in ~/code to work there.',
+      ],
+    ])('/add-dir refuses %s with its line', async (_name, make, folder, line) => {
+      const app = join(person, 'code', 'app')
+      await mkdir(join(app, 'src'), { recursive: true })
+      await make()
+      const store = await real({ cwd: app })
+      store.submit(`/add-dir ${folder}`)
+      expect(await lastNotice(store, 1)).toBe(line)
+      expect(store.get().card).toBeNull()
+    })
+
+    test('/add-dir offers to make a folder that is not there', async () => {
+      const store = await real()
+      store.submit('/add-dir ~/notes')
+      const card = await waitFor(store, (s) => s.card)
+      expect(card).toMatchObject({
+        kind: 'confirm',
+        title: '~/notes is not there. Make it and add it?',
+        details: [],
+        keys: 'y · n',
+        piped: 'Nothing was made: make the folder first.',
+      })
+      store.answer('no')
+      await waitFor(store, (s) => s.card === null)
+      expect(existsSync(join(person, 'notes'))).toBe(false)
+      store.submit('/add-dir ~/notes')
+      await waitFor(store, (s) => s.card?.kind === 'confirm')
+      store.answer('once')
+      expect((await added(store))[0]).toBe(
+        '✓ Added ~/notes. Commands and edits work there as in this folder.',
+      )
+      expect(existsSync(join(person, 'notes'))).toBe(true)
+    })
+
+    test('/add-dir offers to make nothing where the folder would be refused', async () => {
+      const store = await real()
+      store.submit('/add-dir ~/.config/new')
+      expect(await lastNotice(store, 1)).toBe(
+        '~/.config/new cannot be added: it is in a hidden folder of your home folder, where programs keep their settings.',
+      )
+      expect(store.get().card).toBeNull()
+      expect(existsSync(join(person, '.config', 'new'))).toBe(false)
+    })
+
+    test('/add-dir with no folder says how', async () => {
+      const store = await real()
+      store.submit('/add-dir')
+      expect(await lastNotice(store, 1)).toBe('/add-dir takes a folder: /add-dir ~/code/app')
+    })
+
+    test('/add-dir from piped input adds the folder for this run only; from another device it adds none', async () => {
+      await mkdir(join(person, 'shared'))
+      const piped = await real({ piped: true })
+      piped.submit('/add-dir ~/shared')
+      await added(piped)
+      expect((await openPermissions(home, work)).remembered.folders).toEqual([])
+
+      const { send, bodies } = scripted([[reply('only text')]])
+      const remote = await real({ send })
+      expect(remote.submitRemote('iPhone', '/add-dir ~/shared')).toBe(true)
+      await waitFor(remote, (s) => !s.busy && s.items.some((i) => i.kind === 'receipt'))
+      expect(JSON.stringify(bodies[0]?.input)).toContain('/add-dir ~/shared')
+      expect(notices(remote.get()).some((l) => l.startsWith('✓ Added'))).toBe(false)
+      expect((await openPermissions(home, work)).remembered.folders).toEqual([])
+    })
+  })
+})
+
+test("after /clear and /fork in a --local process the new session's meta is local", async () => {
+  const { store, session } = await makeStore(scripted([]).send, { local: true })
+  const fresh = await readMeta(session.dir)
+  expect(fresh?.local).toBeUndefined()
+  store.submit('/clear')
+  await lastNotice(store, 1)
+  const cleared = (await listSessions({ home, cwd: work })).filter((s) => s.id !== session.id)
+  expect(cleared.map((s) => s.local)).toEqual([true])
+  expect(store.get().header.local).toBe(true)
+  store.submit('/fork')
+  await waitFor(store, (s) => s.picker)
+  store.pick('here')
+  await waitFor(store, (s) => s.header.session !== cleared[0]?.id)
+  const forked = store.get().header.session
+  expect((await readMeta(join(dirname(session.dir), forked)))?.local).toBe(true)
+})
+
+test('header.local follows /resume into a local session and back out', async () => {
+  const local = await openSession({ home, cwd: work, local: true })
+  await local.close()
+  const plain = await openSession({ home, cwd: work })
+  await plain.close()
+  const { store } = await makeStore(scripted([]).send)
+  expect(store.get().header.local).toBeUndefined()
+  store.submit('/resume')
+  await waitFor(store, (s) => s.picker)
+  store.pick(local.id)
+  await waitFor(store, (s) => s.header.session === local.id)
+  expect(store.get().header.local).toBe(true)
+  store.submit('/resume')
+  await waitFor(store, (s) => s.picker)
+  store.pick(plain.id)
+  await waitFor(store, (s) => s.header.session === plain.id)
+  expect(store.get().header.local).toBeUndefined()
 })

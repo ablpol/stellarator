@@ -1,10 +1,10 @@
 import { execFile } from 'node:child_process'
-import { mkdtemp, readdir, rm, stat, utimes, writeFile } from 'node:fs/promises'
+import { mkdtemp, readdir, readFile, rm, stat, utimes, writeFile } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { promisify } from 'node:util'
 import { afterEach, beforeEach, expect, test } from 'vitest'
-import { openPermissions } from '../../src/session/permissions.js'
+import { openPermissions, storedFolders, storedTrusted } from '../../src/session/permissions.js'
 import { openSources } from '../../src/session/sources.js'
 
 let home: string
@@ -17,7 +17,7 @@ afterEach(async () => {
 
 test('remembered answers survive reopen, without duplicates', async () => {
   const first = await openPermissions(home, '/work/a')
-  expect(first.remembered).toEqual({ hosts: [], commands: [], writes: [], reads: [] })
+  expect(first.remembered).toEqual({ hosts: [], commands: [], writes: [], reads: [], folders: [] })
   await first.add('hosts', 'api.x.com')
   await first.add('hosts', 'api.x.com')
   await first.add('commands', 'git push')
@@ -142,4 +142,94 @@ test('sources survive reopen, without duplicates', async () => {
   } finally {
     await rm(dir, { recursive: true, force: true })
   }
+})
+
+const fileIn = async (dir: string): Promise<string> => {
+  const sub = join(dir, 'permissions')
+  const name = (await readdir(sub)).find((n) => n.endsWith('.json'))
+  return join(sub, name as string)
+}
+
+test('writes trusted and folders, and a second holder reads them', async () => {
+  const a = await openPermissions(home, '/work/a')
+  const b = await openPermissions(home, '/work/a')
+  await a.setTrusted(true)
+  await a.add('folders', '/data/x')
+  expect(b.trusted).toBe(true)
+  expect(b.remembered.folders).toEqual(['/data/x'])
+  expect(storedFolders(home, '/work/a')).toEqual(['/data/x'])
+  await a.remove('folders', '/data/x')
+  expect(b.remembered.folders).toEqual([])
+})
+
+test('reads a file without either key', async () => {
+  const first = await openPermissions(home, '/work/a')
+  await first.add('hosts', 'h.x')
+  const file = await fileIn(home)
+  await writeFile(
+    file,
+    JSON.stringify({ project: '/work/a', hosts: ['h.x'], commands: [], writes: [], reads: [] }),
+  )
+  const again = await openPermissions(home, '/work/a')
+  expect(again.trusted).toBeUndefined()
+  expect(again.remembered).toEqual({
+    hosts: ['h.x'],
+    commands: [],
+    writes: [],
+    reads: [],
+    folders: [],
+  })
+  expect(storedFolders(home, '/work/a')).toEqual([])
+})
+
+test('keeps trusted when a folder is added and folders when trust is set', async () => {
+  const p = await openPermissions(home, '/work/a')
+  await p.setTrusted(false)
+  await p.add('folders', '/data/x')
+  await p.setTrusted(true)
+  const again = await openPermissions(home, '/work/a')
+  expect(again.trusted).toBe(true)
+  expect(again.remembered.folders).toEqual(['/data/x'])
+  expect(JSON.parse(await readFile(await fileIn(home), 'utf8')).trusted).toBe(true)
+})
+
+test('drops a folders entry that is not an absolute path', async () => {
+  const first = await openPermissions(home, '/work/a')
+  await first.add('hosts', 'h.x')
+  await writeFile(
+    await fileIn(home),
+    JSON.stringify({
+      project: '/work/a',
+      hosts: [],
+      commands: [],
+      writes: [],
+      reads: [],
+      folders: ['relative/x', 7, '/abs'],
+    }),
+  )
+  const again = await openPermissions(home, '/work/a')
+  expect(again.remembered.folders).toEqual(['/abs'])
+  expect(storedFolders(home, '/work/a')).toEqual(['/abs'])
+})
+
+test('a damaged file is not trusted and holds no folder', async () => {
+  const first = await openPermissions(home, '/work/a')
+  await first.add('folders', '/data/x')
+  const p = await openPermissions(home, '/work/a')
+  await writeFile(await fileIn(home), '{ broken')
+  expect(p.trusted).toBe(false)
+  expect(p.remembered.folders).toEqual([])
+  expect(storedFolders(home, '/work/a')).toEqual([])
+  await expect(p.setTrusted(true)).rejects.toThrow(/Could not read/)
+})
+
+test('the recorded answer is read at once, for the first paint; none when missing or damaged', async () => {
+  expect(storedTrusted(home, '/work/a')).toBeUndefined()
+  const p = await openPermissions(home, '/work/a')
+  await p.setTrusted(false)
+  expect(storedTrusted(home, '/work/a')).toBe(false)
+  await p.setTrusted(true)
+  expect(storedTrusted(home, '/work/a')).toBe(true)
+  await writeFile(await fileIn(home), '{ broken')
+  expect(storedTrusted(home, '/work/a')).toBeUndefined()
 })

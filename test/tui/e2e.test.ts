@@ -19,6 +19,7 @@ import { fileURLToPath } from 'node:url'
 import { afterEach, beforeAll, beforeEach, expect, test, vi } from 'vitest'
 import { credentialStore } from '../../src/polytrope/credentials.js'
 import { openContainment } from '../../src/safety/containment.js'
+import { openPermissions } from '../../src/session/permissions.js'
 import { projectDir } from '../../src/session/session.js'
 import { messageStream } from '../fake-anthropic.js'
 import { WRITE_REFUSED } from '../platform.js'
@@ -59,12 +60,19 @@ afterEach(async () => {
 /** The demo in its own home and project, as a person's terminal would start it. */
 function start(
   args: string[] = [],
-  o: { cols?: number; rows?: number; env?: Record<string, string>; kitty?: boolean } = {},
+  o: {
+    cols?: number
+    rows?: number
+    env?: Record<string, string>
+    kitty?: boolean | 'first'
+    onOutput?(text: string): void
+  } = {},
 ) {
   const t = openTerminal([process.execPath, CLI, '--demo', '--cwd', project, ...args], {
     cols: o.cols,
     rows: o.rows,
     kitty: o.kitty,
+    onOutput: o.onOutput,
     // The test runner's own settings are not the person's: React would run its development build,
     // and a colour hint from the machine would change the theme.
     env: {
@@ -204,9 +212,7 @@ test('alt+p opens the model picker over the draft; after a pick the draft is sti
   t.type('half a thought')
   await t.waitFor('› half a thought')
   t.type('\x1bp')
-  await t.waitFor('anthropic/claude-')
-  // The model in use comes after Polytrope's and Anthropic's: typing finds it.
-  t.type('demo/scr')
+  // The demo holds no key, so the model in use is all the picker has.
   await t.waitFor('demo/scripted')
   t.type('\r')
   await t.waitFor('Now using demo/scripted.')
@@ -241,7 +247,123 @@ test('a terminal that does not answer the kitty query is left in its own mode', 
   t.type('x')
   await t.waitFor('› x')
   expect(t.raw()).not.toContain('\x1b[>1u')
+  // Asked at the start and, with no answer once the interface had loaded, again by Ink.
+  expect(t.raw().split('\x1b[?u')).toHaveLength(3)
 })
+
+test('a terminal that answers the kitty query only when asked first: shift+enter starts a line, and the mode is put back around the editor and on the way out', async () => {
+  // Ink's own query comes once the interface has loaded and waits 200 ms: on a busy machine or a
+  // slow line the answer comes later, and shift+enter is lost for the session.
+  const t = start([], {
+    kitty: 'first',
+    env: { EDITOR: editorScript(`printf 'in the editor'\nprintf '\\nthree\\n' >> "$1"`) },
+  })
+  await started(t)
+  await t.waitFor(() => t.raw().includes('\x1b[>1u'))
+  t.type('one\x1b[13;2utwo')
+  await t.waitFor(() => t.screen().some((row) => row.trimEnd() === '  two'))
+  expect(t.screen().some((row) => row.trimEnd() === '› one')).toBe(true)
+  // ctrl+g: the editor has the terminal in its own mode, and the keys are on again after it.
+  t.type('\x07')
+  await t.waitFor(() => t.screen().some((row) => row.trimEnd() === '  three'))
+  const edited = t.raw()
+  const editor = edited.indexOf('in the editor')
+  expect(edited.lastIndexOf('\x1b[<u', editor)).toBeGreaterThan(edited.indexOf('\x1b[>1u'))
+  expect(edited.indexOf('\x1b[>1u', editor)).toBeGreaterThan(editor)
+  t.type('\x1b[27u')
+  await t.waitFor(() => !t.screen().some((row) => row.includes('three')))
+  t.type('\x1b[99;5u')
+  await t.waitFor(/ctrl\+c again/)
+  t.type('\x1b[99;5u')
+  expect(await t.exit()).toBe(0)
+  const raw = t.raw()
+  expect(raw.lastIndexOf('\x1b[<u')).toBeGreaterThan(raw.lastIndexOf('\x1b[>1u'))
+  expect(raw.lastIndexOf('\x1b[<u')).toBeLessThan(raw.indexOf('Resume with'))
+})
+
+test('with COLORFGBG set the background is not asked and the kitty query still is, first', async () => {
+  const t = start([], { kitty: 'first', env: { COLORFGBG: '15;0' } })
+  await started(t)
+  await t.waitFor(() => t.raw().includes('\x1b[>1u'))
+  expect(t.raw()).not.toContain('\x1b]11;?')
+})
+
+// The terminal's answers at the start, as the test sends them: to the kitty query (the flags now
+// on) and to the background question (white).
+const KEYS = '\x1b[?0u'
+const WHITE = '\x1b]11;rgb:ffff/ffff/ffff\x07'
+for (const [name, chunks, typed, day] of [
+  ['alone', [KEYS], '', false],
+  ['before the background, in one chunk', [KEYS + WHITE], '', true],
+  ['after the background, in one chunk', [WHITE + KEYS], '', true],
+  ['before the background, split', ['\x1b[?', '0u\x1b]11;rgb:ffff/', 'ffff/ffff\x07'], '', true],
+  ['after the background, split', ['\x1b]11;', 'rgb:ffff/ffff/ffff\x07\x1b[', '?0u'], '', true],
+  ['among keys typed meanwhile', [`a${KEYS}b${WHITE}c`], 'abc', true],
+] as const) {
+  test(`the terminal's answer to the kitty query, ${name}: the keys are on and it is not typed into the draft`, async () => {
+    let answered = false
+    const t = start([], {
+      onOutput() {
+        // Only a query made first is answered, as by the terminal above.
+        if (answered || !t.raw().startsWith('\x1b[?u')) return
+        answered = true
+        chunks.forEach((chunk, i) => {
+          setTimeout(() => t.type(chunk), i * 10)
+        })
+      },
+    })
+    await started(t)
+    await t.waitFor(() => t.raw().includes('\x1b[>1u'))
+    t.type('x')
+    await t.waitFor(`› ${typed}x`)
+    const row = t.screen().findIndex((r) => r.trimEnd() === `› ${typed}x`)
+    expect(row).toBeGreaterThanOrEqual(0)
+    // The background's answer still sets the colours: day's text on white, night's with none.
+    expect(t.cell(row, 2).fg).toBe(day ? '#0B0C0F' : '#EEECE6')
+  })
+}
+
+for (const [name, env] of [
+  ['its keyboard and its colours', {}],
+  ['its keyboard, with COLORFGBG set', { COLORFGBG: '15;0' }],
+] as const) {
+  test(`a usage error while the terminal has yet to say ${name}: the answers are not left to the shell`, async () => {
+    // The answers come once the error is on screen, as over a slow line. A shell holds the
+    // terminal after the command, as a person's does: an answer the command did not read is
+    // echoed there (as ^[ and the rest) and typed into the shell's next line.
+    let answered = false
+    const t = openTerminal(
+      [
+        'sh',
+        '-c',
+        '"$@"; echo "left $?"; sleep 0.3; echo over',
+        'sh',
+        process.execPath,
+        CLI,
+        '--demo',
+        '--cwd',
+        project,
+        '--resume',
+        'none',
+      ],
+      {
+        env: { STELLARATOR_HOME: home, NODE_ENV: undefined, COLORFGBG: undefined, ...env },
+        onOutput() {
+          if (answered || !t.raw().includes('No session none')) return
+          answered = true
+          t.type(
+            (t.raw().includes('\x1b[?u') ? KEYS : '') +
+              (t.raw().includes('\x1b]11;?') ? WHITE : ''),
+          )
+        },
+      },
+    )
+    open.push(t)
+    await t.waitFor('over')
+    expect(t.raw()).toContain('left 1')
+    expect(t.raw()).not.toContain('^[')
+  })
+}
 
 test('queue and steer: a message typed while it works queues, enter makes it a steer, the reply hears it', async () => {
   const t = start()
@@ -293,15 +415,15 @@ test('interrupt and go on: esc stops the step, and the next message gets its own
 })
 
 for (const [key, said] of [
-  ['y', 'Allowed once: registry.npmjs.org'],
-  ['a', 'Allowed for this project: registry.npmjs.org'],
-  ['n', 'Left zod out: you said no.'],
+  ['y', 'Allowed once: raw.githubusercontent.com:443'],
+  ['a', 'Allowed for this project: raw.githubusercontent.com:443'],
+  ['n', 'Left the .gitignore out: you said no.'],
 ] as const) {
   test(`the card answered with ${key}: the red dot on screen, then "${said.split(':')[0]}"`, async () => {
     const t = start()
     await started(t)
-    t.type('install zod\r')
-    await t.waitFor('registry.npmjs.org is not allowed for this project')
+    t.type('add a .gitignore for node\r')
+    await t.waitFor('raw.githubusercontent.com:443')
     await t.waitFor(' needs you ')
     const screen = t.screen()
     // The box around it, both corners.
@@ -325,7 +447,7 @@ for (const [key, said] of [
 test('tab on the card: the note is typed in the card, y and a in it answer nothing, enter refuses and the agent follows it', async () => {
   const t = start()
   await started(t)
-  t.type('install zod\r')
+  t.type('add a .gitignore for node\r')
   await t.waitFor(' needs you ')
   await t.waitFor('tab no, say instead')
   await new Promise((resolve) => setTimeout(resolve, 500))
@@ -347,7 +469,7 @@ test('tab on the card: the note is typed in the card, y and a in it answer nothi
   await t.waitFor('refused · said: use the local mirror')
   await t.waitFor('Going on as you said instead: use the local mirror.', 20_000)
   const text = t.scrollback().join('\n')
-  expect(text).toContain('Left zod out: you said no.')
+  expect(text).toContain('Left the .gitignore out: you said no.')
   expect(text).not.toContain('Allowed')
   neverCleared(t)
 })
@@ -358,12 +480,12 @@ test('the bell: once when a card shows, none for a short turn, once for a turn p
   await checkout(t)
   // The checkout takes a few seconds, well under the 20 s threshold: no bell.
   expect(t.bells()).toBe(0)
-  t.type('install zod\r')
+  t.type('add a .gitignore for node\r')
   await t.waitFor(' needs you ')
   await t.waitFor(() => t.bells() === 1)
   await new Promise((resolve) => setTimeout(resolve, 500))
   t.type('n')
-  await t.waitFor('Left zod out: you said no.')
+  await t.waitFor('Left the .gitignore out: you said no.')
   // That turn ended in under 20 s too: still the card's one bell.
   await new Promise((resolve) => setTimeout(resolve, 300))
   expect(t.bells()).toBe(1)
@@ -745,12 +867,12 @@ test('/copy in plain mode writes no escape: with no clipboard over ssh, the repl
 test('plain mode rings no bell: not for a card, not for a turn past the threshold', async () => {
   const t = start(['--plain'], { env: { STELLARATOR_BELL_AFTER_MS: '1' } })
   await t.waitFor(/^> /m)
-  t.type('install zod\n')
-  await t.waitFor('registry.npmjs.org is not allowed for this project')
+  t.type('add a .gitignore for node\n')
+  await t.waitFor('raw.githubusercontent.com:443')
   // A line entered within 400 ms of the card is taken as typed ahead, not as its answer.
   await new Promise((resolve) => setTimeout(resolve, 500))
   t.type('n\n')
-  await t.waitFor('Left zod out: you said no.')
+  await t.waitFor('Left the .gitignore out: you said no.')
   expect(t.raw()).not.toContain('\x07')
   expect(t.bells()).toBe(0)
 })
@@ -856,6 +978,19 @@ test('leaving with ctrl+d prints how to come back', async () => {
   expect(await t.exit()).toBe(0)
 })
 
+test('closing the window mid-command leaves cleanly: exit 0, the session saved and unlocked', async () => {
+  const t = start()
+  await started(t)
+  t.type('!echo started; sleep 30\r')
+  await t.waitFor(/^ {4}started$/m)
+  // The terminal hangs up: SIGHUP, then EIO on every read and write of it.
+  t.kill()
+  expect(await t.exit()).toBe(0)
+  const dir = join(home, 'sessions', readdirSync(join(home, 'sessions'))[0] as string)
+  expect(readdirSync(dir).filter((name) => name.endsWith('.lock'))).toEqual([])
+  expect(readFileSync(join(dir, 'history.jsonl'), 'utf8')).toContain('echo started; sleep 30')
+})
+
 test('--demo refuses a --cwd folder with files of its own: its script runs commands and edits there', () => {
   writeFileSync(join(project, 'notes.txt'), 'mine\n')
   const ran = spawnSync(process.execPath, [CLI, '--demo', '--cwd', project], {
@@ -907,6 +1042,29 @@ test('pty.py ignores a malformed resize line and still applies the next one', as
   await t.resize(40, 10)
   await t.waitFor('size 40 10')
   t.type('\r')
+  expect(await t.exit()).toBe(0)
+})
+
+test('the test terminal answers a kitty query that reaches it in two chunks', async () => {
+  // The command writes the first half of the query and the second only once told the first was
+  // read, so the two halves cannot arrive together; then it says whether it was answered.
+  const t = openTerminal(
+    [
+      'python3',
+      '-c',
+      'import os, tty\n' +
+        'tty.setraw(0)\n' +
+        'os.write(1, b"\\x1b[")\n' +
+        'os.read(0, 1)\n' +
+        'os.write(1, b"?u")\n' +
+        'os.write(1, b"answered" if os.read(0, 16) == b"\\x1b[?0u" else b"wrong")',
+    ],
+    { kitty: true },
+  )
+  open.push(t)
+  await t.waitFor(() => t.raw() === '\x1b[')
+  t.type('g')
+  await t.waitFor('answered')
   expect(await t.exit()).toBe(0)
 })
 
@@ -975,7 +1133,10 @@ afterEach(() => {
 })
 
 /** The interface on the fake model, with the sandbox on as a person starts it: no --no-sandbox. */
-function startReal(url: string, env: Record<string, string> = {}) {
+async function startReal(url: string, env: Record<string, string> = {}, o = { trusted: true }) {
+  // Set up already, and the folder trusted, so neither the first run's welcome nor the trust question takes the keys.
+  writeFileSync(join(home, 'config.json'), '{"setup":1}')
+  if (o.trusted) await (await openPermissions(home, project)).setTrusted(true)
   const t = openTerminal(
     [
       process.execPath,
@@ -1004,33 +1165,56 @@ function startReal(url: string, env: Record<string, string> = {}) {
   return t
 }
 
-test('a first run with no key and no sign-in opens /login, with a row for your own key; with a key set it does not', async () => {
-  /** Started as a person first starts it: no --model, no key unless given, nothing in the home. */
-  const fresh = (env: Record<string, string> = {}) => {
-    const t = openTerminal([process.execPath, CLI, '--cwd', project], {
-      cols: 120,
-      env: {
-        STELLARATOR_HOME: home,
-        STELLARATOR_KEYCHAIN: 'off',
-        STELLARATOR_POLYTROPE_URL: undefined,
-        STELLARATOR_SESSION: undefined,
-        ANTHROPIC_API_KEY: undefined,
-        ANTHROPIC_BASE_URL: undefined,
-        NODE_ENV: undefined,
-        COLORFGBG: undefined,
-        NO_COLOR: undefined,
-        ...env,
-      },
-    })
-    open.push(t)
-    return t
-  }
-  const first = fresh()
-  await first.waitFor('Polytrope (sign in with a code)')
-  expect(first.screen().join('\n')).toContain('Use your own key')
-  const keyed = fresh({ ANTHROPIC_API_KEY: 'sk-ant-e2e-0123456789-never-leaves' })
-  await started(keyed)
-  expect(keyed.screen().join('\n')).not.toContain('sign in with a code')
+/** Started as a person first starts it: no --model, nothing in the home, the key from the environment. */
+function fresh(url: string) {
+  const t = openTerminal([process.execPath, CLI, '--cwd', project], {
+    cols: 120,
+    env: {
+      STELLARATOR_HOME: home,
+      STELLARATOR_KEYCHAIN: 'off',
+      STELLARATOR_POLYTROPE_URL: undefined,
+      STELLARATOR_SESSION: undefined,
+      ANTHROPIC_API_KEY: 'sk-ant-e2e-0123456789-never-leaves',
+      ANTHROPIC_BASE_URL: url,
+      NODE_ENV: undefined,
+      COLORFGBG: undefined,
+      NO_COLOR: undefined,
+    },
+  })
+  open.push(t)
+  return t
+}
+
+test('a scratch home with no config shows the welcome', async () => {
+  const model = await fakeModel([])
+  const t = fresh(model.url)
+  await t.waitFor('Welcome to Stellarator.')
+  expect(t.screen().join('\n')).toContain('Use ANTHROPIC_API_KEY from your environment')
+})
+
+test('a second start does not', async () => {
+  const model = await fakeModel([])
+  const first = fresh(model.url)
+  await first.waitFor('Welcome to Stellarator.')
+  await first.waitFor(() => first.raw().includes('\x1b[?2004h'))
+  first.type('\x1b')
+  await first.waitFor(() => !first.screen().join('\n').includes('Welcome to Stellarator.'))
+  first.kill()
+  await first.exit()
+  const second = fresh(model.url)
+  await started(second)
+  expect(second.screen().join('\n')).not.toContain('Welcome to Stellarator.')
+})
+
+test('the trust question follows the first run', async () => {
+  const model = await fakeModel([])
+  const t = fresh(model.url)
+  await t.waitFor('Welcome to Stellarator.')
+  expect(t.screen().join('\n')).not.toContain('Do you trust this folder?')
+  await t.waitFor(() => t.raw().includes('\x1b[?2004h'))
+  t.type('\x1b')
+  await t.waitFor('Do you trust this folder?')
+  expect(t.screen().join('\n')).not.toContain('Welcome to Stellarator.')
 })
 
 /** A card has shown: its keys act only after a moment, so typing is not taken as an answer. */
@@ -1050,7 +1234,7 @@ test.skipIf(!bwrap && !required)(
         { tool: 'write', input: { path: allowed, content: 'outside\n' } },
         { tool: 'write', input: { path: refused, content: 'no\n' } },
       ])
-      const t = startReal(model.url)
+      const t = await startReal(model.url)
       await t.waitFor(/ · sandbox on · /)
       await t.waitFor(() => t.raw().includes('\x1b[?2004h'))
       t.type('go\r')
@@ -1096,7 +1280,7 @@ test.skipIf(!bwrap && !required)(
       { text: 'Done.' },
       { tool: 'bash', input: { command } },
     ])
-    const t = startReal(model.url)
+    const t = await startReal(model.url)
     await t.waitFor(/ · sandbox on · /)
     await t.waitFor(() => t.raw().includes('\x1b[?2004h'))
     t.type('go\r')
@@ -1123,9 +1307,10 @@ test.skipIf(!bwrap && !required)(
     expect(permissions().hosts).toEqual([remembered])
     t.type('/sandbox\r')
     const sandbox = process.platform === 'darwin' ? 'seatbelt' : 'bwrap'
-    await t.waitFor(`Sandbox on (${sandbox}): this project writable`)
-    await t.waitFor(`network · ${remembered}`)
-    t.type('\r')
+    await t.waitFor(`on (${sandbox}) · registries and the hosts below`)
+    await t.waitFor(`network ·  ${remembered}`)
+    // Below the mode, this folder and the sandbox.
+    t.type('\x1b[B\x1b[B\x1b[B\r')
     await t.waitFor(`Forgot network · ${remembered}; it asks again next time.`)
     expect(permissions().hosts).toEqual([])
     // Forgotten: the same request shows its card again.
@@ -1153,7 +1338,7 @@ test.skipIf(!bwrap && !required)(
     try {
       const target = join(outside, 'escaped.txt')
       const model = await fakeModel([{ tool: 'bash', input: { command: `echo out > ${target}` } }])
-      const t = startReal(model.url)
+      const t = await startReal(model.url)
       await t.waitFor(/ · sandbox on · /)
       await t.waitFor(() => t.raw().includes('\x1b[?2004h'))
       t.type('go\r')
@@ -1194,7 +1379,7 @@ test.skipIf(!bwrap && !required)(
         input: { command: 'git show HEAD:src/a.py > src/a.py', person_files: ['src/a.py'] },
       },
     ])
-    const t = startReal(model.url)
+    const t = await startReal(model.url)
     await t.waitFor(/ · sandbox on · /)
     await t.waitFor(() => t.raw().includes('\x1b[?2004h'))
     t.type('go\r')
@@ -1238,12 +1423,14 @@ test.skipIf(!bwrap && !required)(
       { tool: 'bash', input: { command: 'touch x' } },
       { tool: 'edit', input: { path: 'a.txt', old_string: 'one', new_string: 'two' } },
     ])
-    const t = startReal(model.url)
+    const t = await startReal(model.url)
     await t.waitFor(/ · sandbox on · /)
     await t.waitFor(() => t.raw().includes('\x1b[?2004h'))
     t.type('/plan\r')
     await t.waitFor('Plan mode: the agent investigates and proposes')
-    await t.waitFor(/claude-haiku-5-5 · plan · read-only · |haiku-5\.5 · plan · read-only · /)
+    await t.waitFor(
+      /claude-haiku-5-5 · ask · plan · read-only · |haiku-5\.5 · ask · plan · read-only · /,
+    )
     t.type('plan it\r')
     await t.waitFor('The plan: change one to two.', 20_000)
     const tools = (n: number) =>
@@ -1361,7 +1548,7 @@ test('@scout message: the reply streams, its card offers y or n, y at once does 
     deviceId: 'dev-1',
     deviceName: 'e2e',
   })
-  const t = startReal(model.url, {
+  const t = await startReal(model.url, {
     STELLARATOR_KEYCHAIN: 'off',
     STELLARATOR_POLYTROPE_URL: polytrope.url,
   })
@@ -1391,4 +1578,21 @@ test('@scout message: the reply streams, its card offers y or n, y at once does 
   expect(polytrope.decided).toEqual(['ap1 approve'])
   // Nothing went to the model.
   expect(model.bodies).toEqual([])
+})
+
+test('a new folder asks whether it is trusted, and enter on Yes is remembered', async () => {
+  writeFileSync(join(project, 'AGENTS.md'), 'Rule from the folder.')
+  const model = await fakeModel([{ text: 'Hello.' }])
+  const t = await startReal(model.url, {}, { trusted: false })
+  await t.waitFor('Do you trust this folder?')
+  await t.waitFor(
+    'Stellarator reads AGENTS.md and the files here, and the agent acts on what they say.',
+  )
+  await t.waitFor(() => t.raw().includes('\x1b[?2004h'))
+  await settle()
+  t.type('\r')
+  await vi.waitFor(async () => expect((await openPermissions(home, project)).trusted).toBe(true))
+  t.type('hi\r')
+  await t.waitFor('Hello.', 20_000)
+  expect(JSON.stringify(model.bodies[0])).toContain('Rule from the folder.')
 })

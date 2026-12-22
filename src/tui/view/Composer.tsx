@@ -17,6 +17,8 @@ import { branchOf } from '../git.js'
 import {
   AGENT_PREFIX,
   type CardRequest,
+  fullNow,
+  IMAGE_TYPES,
   type Picker,
   type Picture,
   type State,
@@ -40,13 +42,6 @@ const HINT_MS = 2000
 const TAIL_MS = 500
 /** Edits ctrl+_ can take back. */
 const UNDO_LIMIT = 100
-const IMAGE_TYPES: Record<string, string> = {
-  '.png': 'image/png',
-  '.jpg': 'image/jpeg',
-  '.jpeg': 'image/jpeg',
-  '.gif': 'image/gif',
-  '.webp': 'image/webp',
-}
 
 /**
  * A picker's rows for a filter: those whose label matches it loosely, best first; then, in their
@@ -116,13 +111,16 @@ const BRANCH_MS = 2000
 
 const money = (usd: number) => `$${usd.toFixed(usd >= 1 ? 2 : 3)}`
 
-/**
- * `haiku-5.5 · main · context ▓▓░░░░░░ 21% · $0.006 · sandbox off · esc interrupts`, with
- * `$12.30 left` after the cost on Polytrope (in the warning tone when low); parts drop
- * from the right when the terminal is too narrow, and the line never wraps.
- */
 /** The status line's part in plan mode. */
 const PLAN = 'plan · read-only'
+
+/**
+ * `haiku-5.5 · ask · main · context ▓▓░░░░░░ 21% · $0.006 · sandbox on · esc interrupts`, with
+ * `$12.30 left` after the cost on Polytrope (in the warning tone when low); parts drop
+ * from the right when the terminal is too narrow, and the line never wraps. The mode is the one the running turn
+ * has, else the next turn's: `full access until this turn ends` while a turn begun in Full access runs on after
+ * leaving it, then `sandbox off` too, both in the warning tone. `remote on` while another device can reach the session.
+ */
 
 export function statusLine(
   state: State,
@@ -156,28 +154,46 @@ export function statusLine(
         ? 'enter again steers'
         : 'esc interrupts'
       : '/ for commands'
-  const parts = [
-    inert(
-      status.effort ? `${shortModel(status.model)} ${status.effort}` : shortModel(status.model),
-    ),
-    status.plan ? PLAN : null,
-    branch ? inert(branch) : null,
-    pct === null ? 'context –' : `context ${meter(pct)} ${Math.round(pct)}%`,
-    cost,
-    balance,
-    status.jobs ? `${status.jobs} ${status.jobs === 1 ? 'job' : 'jobs'}` : null,
-    header.demo ? 'demo' : `sandbox ${header.sandbox}`,
-    keys,
-  ].filter((p): p is string => p !== null)
+  const full = fullNow(state)
+  const mode =
+    status.turnFull === true && !status.full
+      ? 'full access until this turn ends'
+      : full
+        ? 'full access'
+        : status.mode
+  const sandbox = full ? 'sandbox off' : `sandbox ${header.sandbox}`
+  /** `keep`: never dropped for room. */
+  const all: { text: string | null; keep?: true }[] = [
+    {
+      text: inert(
+        status.effort ? `${shortModel(status.model)} ${status.effort}` : shortModel(status.model),
+      ),
+    },
+    { text: header.demo ? null : mode, keep: true },
+    { text: status.plan ? PLAN : null, keep: true },
+    { text: status.remote ? 'remote on' : null, keep: true },
+    { text: branch ? inert(branch) : null },
+    { text: pct === null ? 'context –' : `context ${meter(pct)} ${Math.round(pct)}%` },
+    { text: cost },
+    { text: balance },
+    { text: status.jobs ? `${status.jobs} ${status.jobs === 1 ? 'job' : 'jobs'}` : null },
+    { text: header.demo ? 'demo' : sandbox },
+    { text: keys },
+  ]
+  const shown = all.filter((p): p is { text: string; keep?: true } => p.text !== null)
   const room = cols - 2
-  // Plan mode is never dropped for room: the model goes first, then the rest from the right.
-  while (parts.length > 1 && width(parts.join(' · ')) > room) {
-    if (parts.length === 2 && parts[1] === PLAN) parts.shift()
-    else parts.pop()
+  const fits = () => width(shown.map((p) => p.text).join(' · ')) <= room
+  // The mode and plan mode are never dropped for room: parts go from the right, then the model.
+  while (shown.length > 1 && !fits()) {
+    const last = shown.at(-1)
+    if (last && !last.keep) shown.pop()
+    else if (!shown[0]?.keep) shown.shift()
+    else break
   }
+  const parts = shown.map((p) => p.text)
   if (parts.length === 1) return [MARGIN, { text: truncate(parts[0] ?? '', room), tone: 'text3' }]
-  // Commands that run unprotected are worth the eye: the sandbox's state is then in the warning tone.
-  const exposed = header.sandbox === 'off' || header.sandbox === 'unavailable'
+  // Commands that run unprotected are worth the eye: the sandbox's state is then in the warning tone, and Full access.
+  const exposed = full || header.sandbox === 'off' || header.sandbox === 'unavailable'
   return [
     MARGIN,
     ...parts.flatMap((part, i): Span[] => [
@@ -185,7 +201,8 @@ export function statusLine(
       {
         text: part,
         tone:
-          (exposed && part === `sandbox ${header.sandbox}`) ||
+          (exposed && part === sandbox) ||
+          (full && part === mode) ||
           (status.balance?.low && part === balance)
             ? 'warn'
             : 'text3',
@@ -229,8 +246,9 @@ interface Composing {
   lastEscape: number
   lastCtrlC: number
   lastInterrupt: number
-  /** The card last seen showing, and when it was first seen. */
+  /** The card last seen showing, its showing's number (`State.cardSeq`), and when it was first seen. */
   card: CardRequest | null
+  cardSeq: number
   cardSince: number
   /**
    * What the person writes on the card after tab: what to do instead. In memory only; it moves to
@@ -359,7 +377,8 @@ export function listsOf(s: Composing, state: State) {
     agentRows = agents.length
     found = [...agents, ...found].slice(0, 50)
   }
-  const picked = state.picker ? pickerMatches(s.filter, state.picker.rows) : []
+  const picked =
+    state.picker && !state.picker.input ? pickerMatches(s.filter, state.picker.rows) : []
   const list = state.picker ? null : s.searching
   if (list && (s.searched?.query !== text || s.searched.list !== list)) {
     // Matches stay newest first: the best-scored old prompt is not what ctrl+r is for.
@@ -427,6 +446,7 @@ export function Composer(p: {
     lastCtrlC: 0,
     lastInterrupt: 0,
     card: null,
+    cardSeq: 0,
     cardSince: 0,
     note: null,
     searching: null,
@@ -443,9 +463,10 @@ export function Composer(p: {
   const s = ref.current
   if (s.branch === undefined) s.branch = branchOf(state.header.cwd)
   /** Notes when a card appeared: drawn, or met by a key that came before the drawing. */
-  const seeCard = (card: CardRequest | null, now: number) => {
+  const seeCard = (card: CardRequest | null, seq: number, now: number) => {
     if (card === s.card) return
     s.card = card
+    s.cardSeq = seq
     s.cardSince = now
     // The note is the person's own words, so a card withdrawn while it is open does not take it:
     // it stays open on the card that follows, or goes into the input when none does.
@@ -456,7 +477,7 @@ export function Composer(p: {
       s.note = null
     }
   }
-  seeCard(state.card, Date.now())
+  seeCard(state.card, state.cardSeq, Date.now())
   const { text } = s.editor
 
   // What a rewind or an interrupt hands back goes into the input once, its pictures with it.
@@ -546,6 +567,11 @@ export function Composer(p: {
   }, [tokenOn, state.header.cwd, state.header.shell, state.header.home, s, store])
 
   const { open, palette, found, agentRows, picked, searched, chosen } = listsOf(s, state)
+  // A picker that previews as the cursor moves is told which row it is on.
+  const on = open === 'picker' ? picked[chosen]?.item.id : undefined
+  useEffect(() => {
+    if (on !== undefined) store.move(on)
+  }, [on, store])
   const input = inputLines(s.editor, cols)
   const overlay: Line[] =
     open === 'picker' && state.picker
@@ -687,7 +713,8 @@ export function Composer(p: {
       case 'none':
         return
       case 'answer':
-        store.answer(action.answer)
+        // The card drawn, by its showing: one answered from afar meanwhile takes no key meant for it.
+        store.answer(action.answer, undefined, s.cardSeq)
         return
       case 'note':
         s.note = { text: '', cursor: 0 }
@@ -710,7 +737,7 @@ export function Composer(p: {
           return
         }
         s.note = null
-        store.answer('no', note)
+        store.answer('no', note, s.cardSeq)
         return
       }
       case 'edit': {
@@ -807,12 +834,18 @@ export function Composer(p: {
       case 'close':
         // The list of keys closes below, as it does on any key but ?.
         if (open === 'keys') break
-        if (live.picker) store.pick(null)
-        else if (open === 'history') s.searching = null
+        if (live.picker) {
+          // Emptied first: the next screen opens at once, and would draw what was typed in clear.
+          s.filter = ''
+          store.pick(null)
+        } else if (open === 'history') s.searching = null
         else s.dismissed = s.editor.text
         break
       case 'rewind':
         store.command('/rewind')
+        break
+      case 'mode':
+        store.setMode(live.status.mode === 'ask' && !live.status.full ? 'auto' : 'ask', 'local')
         break
       case 'command':
         store.command(action.name)
@@ -922,10 +955,16 @@ export function Composer(p: {
         break
       }
       case 'pick':
-        store.pick(picked[chosen]?.item.id ?? null)
+        if (live.picker?.input) {
+          // The field is emptied at once; what was typed goes to the handler and nowhere else.
+          const text = s.filter.trim()
+          s.filter = ''
+          if (text) store.pick('input', text)
+        } else store.pick(picked[chosen]?.item.id ?? null)
         break
       case 'filter':
-        s.filter = (s.filter + action.text).replace(/^\//, '')
+        s.filter = s.filter + action.text
+        if (!live.picker?.input) s.filter = s.filter.replace(/^\//, '')
         s.chosen = 0
         break
       case 'unfilter':
@@ -951,7 +990,7 @@ export function Composer(p: {
     const e = s.editor
     const where = position(e)
     const now = Date.now()
-    seeCard(live.card, now)
+    seeCard(live.card, live.cardSeq, now)
     const { open } = listsOf(s, live)
     const action = decide(value, key, {
       text: e.text,
@@ -963,9 +1002,12 @@ export function Composer(p: {
       queuedAny: live.queue.length > 0,
       card: live.card?.options ?? null,
       hosted: live.card?.kind === 'agent',
+      confirm: live.card?.kind === 'confirm',
       cardSince: s.cardSince,
       note: s.note?.text ?? null,
       open,
+      field: !!live.picker?.input,
+      pickerBusy: !!live.picker?.busy,
       now,
       lastEscape: s.lastEscape,
       lastCtrlC: s.lastCtrlC,
@@ -999,7 +1041,7 @@ export function Composer(p: {
       return
     }
     if (live.picker) {
-      act({ type: 'filter', text: pasted.split('\n')[0] ?? '' })
+      if (!live.picker.busy) act({ type: 'filter', text: pasted.split(/\r\n?|\n/)[0] ?? '' })
       return
     }
     const path = imagePath(pasted, live.header.cwd)

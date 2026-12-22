@@ -1,6 +1,7 @@
 import { createHash } from 'node:crypto'
 import { existsSync } from 'node:fs'
 import { dirname, join } from 'node:path'
+import { under } from './sandbox.js'
 
 const NAMED: Record<string, string> = { '\n': '\\n', '\r': '\\r', '\t': '\\t', '\\': '\\\\' }
 
@@ -27,9 +28,17 @@ export function inGitTree(dir: string): boolean {
   if (process.env.GIT_DIR) return true
   for (let current = dir; ; current = dirname(current)) {
     if (existsSync(join(current, '.git'))) return true
-    if (['HEAD', 'objects', 'refs'].every((name) => existsSync(join(current, name)))) return true
-    if (dirname(current) === current) return false
+    if (dirname(current) === current) return bareOnTheWay(dir, current)
   }
+}
+
+/** Whether a folder from `dir` up to `top` (the root included) is a bare git repository, which git would find first. */
+export function bareOnTheWay(dir: string, top: string): boolean {
+  for (let at = dir; under(at, top); at = dirname(at)) {
+    if (['HEAD', 'objects', 'refs'].every((name) => existsSync(join(at, name)))) return true
+    if (dirname(at) === at) break
+  }
+  return false
 }
 
 const PLAIN_PREFIX = /^[A-Za-z0-9_\-.,/:=@%+]+( [A-Za-z0-9_\-.,/:=@%+]+)*$/
@@ -79,9 +88,22 @@ const NETWORK = new Set(
 /** A program named bare, as `PATH` finds it: no path, no variable set before it. */
 const BARE_PROGRAM = /^[A-Za-z0-9_][A-Za-z0-9_.+-]*$/
 
-/** Whether a command prefix may be remembered ("always"), and so whether a remembered one applies. */
+/** Subcommands that run another program, or set one to run, outside the sandbox (`git bisect run make`). */
+const RUNS_PROGRAMS = new Map([
+  ['git', new Set('bisect submodule config difftool mergetool filter-branch rebase'.split(' '))],
+  ['gh', new Set('extension alias api'.split(' '))],
+])
+
+/**
+ * Whether a command prefix may be remembered ("always"), and so whether a remembered one applies. `git` and `gh`
+ * only by subcommand: bare, with an option first, or with a subcommand that runs another program, never.
+ */
 export function rememberable(prefix: string): boolean {
-  const name = prefix.split(' ')[0] as string
+  const [name = '', subcommand] = prefix.split(' ')
+  const runs = RUNS_PROGRAMS.get(name)
+  if (runs && (subcommand === undefined || subcommand.startsWith('-') || runs.has(subcommand))) {
+    return false
+  }
   return BARE_PROGRAM.test(name) && !broadProgram(prefix) && !NETWORK.has(name)
 }
 
@@ -91,12 +113,33 @@ const IRREVERSIBLE =
     ' ',
   )
 
+/**
+ * Words that make a `git` or `gh` command overwrite or delete: a forced refspec (`+main`), one with a colon
+ * (`:old` deletes the remote branch), a force or delete option (`-f`, `-uf`, `-D`, `--force-with-lease`,
+ * `--mirror`), and `clear` (`git stash clear`). The table is in SECURITY.md.
+ */
+const GIT_FORCES = /^(?:\+|(?!-).*:|-[A-Za-z]*[fdD]|--force|--mirror|clear$)/
+
 /** A command with a word that destroys or pays, which is never remembered (a stem list: it errs toward asking). */
 export function irreversible(command: string): boolean {
+  const words = command.split(' ')
+  if (/^(git|gh)$/.test(words[0] ?? '') && words.some((word) => GIT_FORCES.test(word))) return true
   return command
     .toLowerCase()
     .split(/[^a-z]+/)
     .some((word) => IRREVERSIBLE.some((stem) => word.startsWith(stem)))
+}
+
+/**
+ * A command with a word, split on everything but letters, that is `stellarator` or `stella`: one that could run
+ * Stellarator's own commands (approve a folder, pair a device), which always asks. Errs toward asking, as
+ * `irreversible` does.
+ */
+export function namesStellarator(command: string): boolean {
+  return command
+    .toLowerCase()
+    .split(/[^a-z]+/)
+    .some((word) => word === 'stellarator' || word === 'stella')
 }
 
 /** A stable id for one request, so the same question is the same id. */

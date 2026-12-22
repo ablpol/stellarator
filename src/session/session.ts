@@ -55,7 +55,7 @@ export interface Session {
   /** `provider/model` the session last ran with, or undefined (a session from before this field). */
   model: string | undefined
   /** What the session last ran with, as `setModel` recorded it, and whether it is in plan mode. */
-  meta: { model?: string; effort?: string; baseUrl?: string; plan?: true }
+  meta: { model?: string; effort?: string; baseUrl?: string; plan?: true; local?: true }
   /** Records the model, and the effort and address it runs with (absent ones are cleared). */
   setModel(model: string, o?: { effort?: string; baseUrl?: string }): Promise<void>
   /** Records plan mode (/plan), so a restart, /resume or a crash keeps it; a fork copies it. */
@@ -112,7 +112,8 @@ export interface Session {
    * not before the agent's own write.
    */
   snapshot(absPath: string, from?: FileHandle | null, command?: boolean): Promise<void>
-  setInstructions(text: string): Promise<void>
+  /** Stores the system prompt; a second, different text is refused unless `replace`. */
+  setInstructions(text: string, o?: { replace?: boolean }): Promise<void>
 }
 
 /**
@@ -223,14 +224,18 @@ export interface Turn {
   prompt: string
 }
 
-interface Meta {
+export interface Meta {
   model?: string
   effort?: string
   baseUrl?: string
   plan?: true
+  /** Kept off remote access (`--local`) for the session's life: a resume without the flag does not clear it. */
+  local?: true
   name?: string
   cwd: string
   forkedFrom?: { id: string; turn: number }
+  /** Made by this version or a later one: a folder with no session but such is asked whether it is trusted. */
+  since?: 2
 }
 
 /**
@@ -405,7 +410,7 @@ export function jobsNear(home: string, project: string, except?: string): boolea
 }
 
 /** `meta.json` of the session in `dir`, or null for a session from before it. */
-async function readMeta(dir: string): Promise<Meta | null> {
+export async function readMeta(dir: string): Promise<Meta | null> {
   const file = join(dir, 'meta.json')
   const text = await readIfThere(file)
   try {
@@ -542,11 +547,13 @@ export function machineOf(o: {
 }
 
 /** What a lock records: the hostname (for the message), machine, pid and that process's start. */
-interface Holder {
+export interface Holder {
   host: string
   machine?: string
   pid: number
   start?: string
+  /** Held by the machine service for remote access (`openSession`'s `served`). */
+  served?: true
 }
 
 /**
@@ -599,6 +606,44 @@ async function place(from: string, lock: string, text: string): Promise<void> {
 const EMPTY_MS = 5000
 
 /**
+ * Whether `holder`'s process is running: one of another machine counts as running (it cannot be checked
+ * from here), one of this machine by its pid and the start time the lock recorded.
+ */
+function live(holder: Holder, here: string, machineId: string, project: string): boolean {
+  const { host, pid, start } = holder
+  const local = holder.machine === undefined ? host === here : holder.machine === machineId
+  if (!local) return true
+  const now = startOf(pid, project)
+  return now === undefined ? alive(pid) : now !== null && (start ?? now) === now
+}
+
+/**
+ * The live process holding session `id` of `cwd`, by `takeLock`'s own test; null when it is free or the lock is
+ * stale. It reads only: nothing on disk changes.
+ */
+export async function lockHolder(o: {
+  home: string
+  cwd: string
+  id: string
+}): Promise<Holder | null> {
+  const text = await readIfThere(`${join(projectDir(o.home, o.cwd), o.id)}.lock`)
+  const here = hostname()
+  const holder = text === null ? null : holderOf(text, here)
+  return holder && live(holder, here, machine(o.cwd), o.cwd) ? holder : null
+}
+
+/** A session folder's `state.json`, parsed; null when it has none. It takes no lock. */
+export async function readSaved(dir: string): Promise<SavedState | null> {
+  const file = join(dir, 'state.json')
+  const text = await readIfThere(file)
+  try {
+    return text === null ? null : (JSON.parse(text) as SavedState)
+  } catch (error) {
+    throw new Error(`Could not read ${file}: ${message(error)}`, { cause: error })
+  }
+}
+
+/**
  * Takes `lock` for this process, or throws naming the live process that holds it. The lock holds
  * a `Holder`, written to a file of its own first and then linked into place, so a lock is never
  * seen half written (where links cannot be made, an empty lock is given EMPTY_MS to be written).
@@ -607,7 +652,12 @@ const EMPTY_MS = 5000
  * it was written; so is one that reads as no holder. A lock of an earlier version names no
  * machine, and its hostname decides.
  */
-async function takeLock(lock: string, id: string, project: string): Promise<void> {
+export async function takeLock(
+  lock: string,
+  id: string,
+  project: string,
+  served?: true,
+): Promise<void> {
   const unique = () => `${lock}.${process.pid}.${randomBytes(4).toString('hex')}`
   const temp = `${unique()}.tmp`
   const here = hostname()
@@ -616,6 +666,7 @@ async function takeLock(lock: string, id: string, project: string): Promise<void
     machine: machine(project),
     pid: process.pid,
     start: startOf(process.pid, project) ?? undefined,
+    ...(served && { served }),
   }
   const mine = JSON.stringify(self)
   await writeFile(temp, mine, { mode: 0o600, flag: 'wx' })
@@ -644,15 +695,17 @@ async function takeLock(lock: string, id: string, project: string): Promise<void
         const { host, pid, start } = holder
         const local = holder.machine === undefined ? host === here : holder.machine === self.machine
         if (local && pid === process.pid && (start ?? self.start) === self.start) break
-        const now = local ? startOf(pid, project) : undefined
-        const running = now === undefined ? alive(pid) : now !== null && (start ?? now) === now
-        if (!local || running) {
+        if (live(holder, here, self.machine as string, project)) {
           throw new Error(
-            `Session ${id} is in use by process ${pid}${local && host === here ? '' : ` on ${host}`}. ` +
-              'Close it there, or start a new session. ' +
-              // A crashed container's lock names another machine for good (its own pid namespace),
-              // on the same hostname: only the person can tell it is gone.
-              `If no other Stellarator runs this session, remove ${lock}.`,
+            holder.served
+              ? `Session ${id} is held by the machine service for remote access (process ${pid}). ` +
+                  'It lets go ten minutes after its work ends. ' +
+                  `To take it now, stop it from your other device, or run: kill ${pid}`
+              : `Session ${id} is in use by process ${pid}${local && host === here ? '' : ` on ${host}`}. ` +
+                  'Close it there, or start a new session. ' +
+                  // A crashed container's lock names another machine for good (its own pid namespace),
+                  // on the same hostname: only the person can tell it is gone.
+                  `If no other Stellarator runs this session, remove ${lock}.`,
           )
         }
       }
@@ -1024,6 +1077,10 @@ export function openSession(o: {
   home: string
   cwd: string
   resume?: string | 'last'
+  /** The machine service holds it for remote access: its lock says so (`takeLock`). */
+  served?: true
+  /** Keep it off remote access, for its life (`Meta.local`). */
+  local?: true
 }): Promise<Session> {
   return openOrFork(o)
 }
@@ -1032,6 +1089,8 @@ async function openOrFork(o: {
   home: string
   cwd: string
   resume?: string | 'last'
+  served?: true
+  local?: true
   fork?: Meta
 }): Promise<Session> {
   const project = projectDir(o.home, o.cwd)
@@ -1040,12 +1099,18 @@ async function openOrFork(o: {
     id = newId()
     await mkdir(project, { recursive: true, mode: 0o700 })
     await mkdir(join(project, id), { mode: 0o700 })
+    // Marked at once, so the folder never holds a session of this version that reads as one from before.
+    if (!o.fork)
+      await writeAtomic(
+        join(project, id, 'meta.json'),
+        JSON.stringify({ cwd: o.cwd, since: 2, ...(o.local && { local: true }) }),
+      )
   } else {
     id = await resolveId(o.home, o.cwd, o.resume)
   }
   const dir = join(project, id)
   const lock = `${dir}.lock`
-  await takeLock(lock, id, o.cwd)
+  await takeLock(lock, id, o.cwd, o.served)
   try {
     return await load(o, id, dir, lock)
   } catch (error) {
@@ -1059,7 +1124,7 @@ async function openOrFork(o: {
 }
 
 async function load(
-  o: { home: string; cwd: string; fork?: Meta },
+  o: { home: string; cwd: string; local?: true; fork?: Meta },
   id: string,
   dir: string,
   lock: string,
@@ -1078,7 +1143,10 @@ async function load(
   const instructionsFile = join(dir, 'instructions.txt')
   const metaFile = join(dir, 'meta.json')
   let meta: Meta = o.fork ?? (await readMeta(dir)) ?? { cwd: o.cwd }
-  if (o.fork) await writeAtomic(metaFile, JSON.stringify(meta))
+  // A session a --local process opens is local for good; one opened without the flag keeps what it was.
+  const marking = o.local === true && !meta.local
+  if (marking) meta = { ...meta, local: true }
+  if (o.fork || marking) await writeAtomic(metaFile, JSON.stringify(meta))
   const indexFile = join(files, 'index.jsonl')
   // What is already kept, one copy per path per turn.
   let kept = await mendJsonl<Kept>(indexFile)
@@ -1190,7 +1258,13 @@ async function load(
     state,
     instructions: await readIfThere(instructionsFile),
     model: meta.model,
-    meta: { model: meta.model, effort: meta.effort, baseUrl: meta.baseUrl, plan: meta.plan },
+    meta: {
+      model: meta.model,
+      effort: meta.effort,
+      baseUrl: meta.baseUrl,
+      plan: meta.plan,
+      local: meta.local,
+    },
     name: meta.name,
     turn: turns.at(-1)?.n ?? 0,
     save(next) {
@@ -1314,10 +1388,10 @@ async function load(
         keys.add(key)
       })
     },
-    setInstructions(text) {
+    setInstructions(text, o) {
       return serial(async () => {
         if (session.instructions === text) return
-        if (session.instructions !== null) {
+        if (session.instructions !== null && !o?.replace) {
           throw new Error(`The session's instructions are already set in ${instructionsFile}`)
         }
         await writeAtomic(instructionsFile, text)
@@ -1330,7 +1404,13 @@ async function load(
         await writeAtomic(metaFile, JSON.stringify(next))
         meta = next
         session.model = model
-        session.meta = { model, effort: next.effort, baseUrl: next.baseUrl, plan: next.plan }
+        session.meta = {
+          model,
+          effort: next.effort,
+          baseUrl: next.baseUrl,
+          plan: next.plan,
+          local: next.local,
+        }
       })
     },
     setPlan(on) {
@@ -1860,6 +1940,7 @@ export async function listSessions(o: { home: string; cwd: string }): Promise<
     /** The address the model was last sent to, when one was given. */
     baseUrl?: string
     name?: string
+    local?: true
   }[]
 > {
   const project = projectDir(o.home, o.cwd)
@@ -1894,11 +1975,39 @@ export async function listSessions(o: { home: string; cwd: string }): Promise<
         ...(model !== undefined && { model }),
         ...(typeof meta?.baseUrl === 'string' && { baseUrl: meta.baseUrl }),
         ...(name !== undefined && { name }),
+        ...(meta?.local && { local: true as const }),
       }
     }),
   )
   // Ids sort by the time they were made, which breaks a tie of two turns in one millisecond.
   return list.sort((a, b) => b.at - a.at || (b.id > a.id ? 1 : -1))
+}
+
+/**
+ * Whether `cwd` has a session made before this version: one whose meta.json lacks `since`, or that has none but
+ * holds a conversation (a folder a crash left before its meta.json was written holds none, and is not counted). Such
+ * a folder was worked in before trust was asked, and is trusted without asking. An unreadable meta.json counts as
+ * neither. It reads only, and takes no lock.
+ */
+export async function hadSessionsBefore(home: string, cwd: string): Promise<boolean> {
+  const project = projectDir(home, cwd)
+  let ids: string[]
+  try {
+    ids = (await readdir(project, { withFileTypes: true }))
+      .filter((entry) => entry.isDirectory() && SAFE_ID.test(entry.name))
+      .map((entry) => entry.name)
+  } catch (error) {
+    if (isMissing(error)) return false
+    throw error
+  }
+  for (const id of ids) {
+    const dir = join(project, id)
+    const meta = await readMeta(dir).catch(() => undefined)
+    if (meta !== undefined && meta !== null && meta.since !== 2) return true
+    if (meta === null && ['state.json', 'events.jsonl'].some((f) => existsSync(join(dir, f))))
+      return true
+  }
+  return false
 }
 
 /**
@@ -1911,6 +2020,7 @@ export async function forkSession(o: {
   cwd: string
   from: Session
   turn?: number
+  local?: true
 }): Promise<Session> {
   const { from } = o
   let state = from.state
@@ -1923,11 +2033,13 @@ export async function forkSession(o: {
   const fork = await openOrFork({
     home: o.home,
     cwd: o.cwd,
+    ...(o.local && { local: true as const }),
     // The state before turn `turn`; the current one is the state before the next turn.
     fork: {
       ...from.meta,
       cwd: o.cwd,
       forkedFrom: { id: from.id, turn: o.turn ?? from.turn + 1 },
+      since: 2,
     },
   })
   await fork.save({ ...state, id: fork.id })

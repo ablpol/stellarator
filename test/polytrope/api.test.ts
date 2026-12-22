@@ -86,6 +86,21 @@ describe('call', () => {
     const e = await rejection(call(S, '/v1/x'))
     expect(e.body?.windowEndsAt).toBe('2026-11-20T10:00:00Z')
   })
+  it('a 429 carries its Retry-After in seconds', async () => {
+    const error = { code: 'rate_limited', message: 'Wait.' }
+    const answer = (retry?: string) => async () =>
+      new Response(JSON.stringify({ error }), {
+        status: 429,
+        headers: retry === undefined ? {} : { 'retry-after': retry },
+      })
+    const wait = async (retry?: string) => {
+      vi.stubGlobal('fetch', answer(retry))
+      return (await rejection(call(S, '/v1/x'))).retryAfterS
+    }
+    expect(await wait('7')).toBe(7)
+    for (const bad of [undefined, '0', '-3', '1.5', 'soon', '', 'Wed, 21 Oct 2026 07:28:00 GMT'])
+      expect(await wait(bad)).toBeUndefined()
+  })
   it('maps a 2xx that is not JSON to http_error', async () => {
     vi.stubGlobal('fetch', async () => new Response('<html>', { status: 200 }))
     const e = await rejection(call(S, '/v1/x'))

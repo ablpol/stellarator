@@ -16,9 +16,19 @@ import { afterAll, afterEach, describe, expect, it, vi } from 'vitest'
 import { machineFacts } from '../../src/prompt.js'
 import type { Send } from '../../src/providers/shared.js'
 import { runTurn } from '../../src/run.js'
-import { headlessAsker } from '../../src/safety/ask.js'
+import { type AskAnswer, type Asker, type AskRequest, headlessAsker } from '../../src/safety/ask.js'
 import { openContainment } from '../../src/safety/containment.js'
-import { gitDirArgs, hands, repoOf, type Trusted } from '../../src/safety/hands.js'
+import {
+  gitDirArgs,
+  hands,
+  repoOf,
+  type Trusted,
+  writableByCommands,
+} from '../../src/safety/hands.js'
+import { bareOnTheWay } from '../../src/safety/policy.js'
+import { writableOf } from '../../src/safety/programs.js'
+import { outsideEnv, outsideProgram } from '../../src/safety/sandbox.js'
+import { openPermissions } from '../../src/session/permissions.js'
 import { openSession } from '../../src/session/session.js'
 import { clipboardImage, copyText } from '../../src/tui/clipboard.js'
 import { editDraft } from '../../src/tui/external.js'
@@ -667,5 +677,303 @@ describe.skipIf(!available && !required)('in the sandbox', () => {
     }
     expect(existsSync(join(dir, '.venv', 'bin', 'git'))).toBe(true)
     expect(planted(marker)).toBe('')
+  })
+})
+
+describe('what commands can write is a set of folders', () => {
+  const folder = (name: string) => {
+    const dir = join(root, `${name}${++n}`)
+    mkdirSync(dir)
+    return dir
+  }
+
+  it('a program in a second writable folder is not run outside the sandbox', () => {
+    const a = folder('a')
+    const b = folder('b')
+    mkdirSync(join(b, 'bin'))
+    writeFileSync(join(b, 'bin', 'tool'), '#!/bin/sh\n', { mode: 0o755 })
+    const env = { PATH: `${join(b, 'bin')}:/usr/bin:/bin` }
+    expect(outsideEnv(env, [a, b]).PATH).toBe('/usr/bin:/bin')
+    expect(outsideProgram('tool', env, [a, b])).toBeUndefined()
+    // Folder A alone does not make B's folder unsafe.
+    expect(outsideProgram('tool', env, [a])).toBe(join(b, 'bin', 'tool'))
+  })
+
+  it('a repository whose config includes a file in a second writable folder is not read', async () => {
+    const { dir } = project()
+    const b = folder('b')
+    writeFileSync(join(b, 'inc.cfg'), '[user]\n\tname = x\n')
+    git(dir, 'config', 'include.path', join(b, 'inc.cfg'))
+    const shell = join(stHome, 'sessions', 'p', `s${n}`, 'shell')
+    const repo = (await repoOf(dir, shell, stHome)) as Trusted
+    await expect(gitDirArgs(repo)).resolves.toBeInstanceOf(Array)
+    await expect(gitDirArgs({ ...repo, writable: [dir, b] })).rejects.toThrow(
+      `includes ${join(b, 'inc.cfg')}, which lies where commands can write`,
+    )
+  })
+
+  it('a repository whose git folder lies in a second writable folder is not trusted', async () => {
+    const a = folder('a')
+    const b = folder('b')
+    const reach = await writableByCommands([a, b], stHome)
+    expect(await reach(join(b, 'sub', 'gitdir'))).toBe(true)
+    expect(await reach(join(a, 'x'))).toBe(true)
+    // Each folder's own .git is the one place its commands cannot write.
+    expect(await reach(join(b, '.git', 'config'))).toBe(false)
+    expect(await reach(join(root, 'elsewhere'))).toBe(false)
+  })
+
+  it('with no writable folder only the temporary folders and Stellarator’s folder count', async () => {
+    const a = folder('a')
+    const reach = await writableByCommands([], stHome)
+    expect(await reach(join(a, 'x'))).toBe(false)
+    expect(await reach(join(stHome, 'x'))).toBe(true)
+    expect(await reach('/tmp/x')).toBe(true)
+    const env = { PATH: `${a}:/tmp:/usr/bin` }
+    expect(outsideEnv(env, []).PATH).toBe(`${a}:/usr/bin`)
+  })
+
+  it('a repo.json that names its own writable set is not believed', async () => {
+    const { dir } = project()
+    const shell = join(stHome, 'sessions', 'p', `s${n}`, 'shell')
+    const first = await repoOf(dir, shell, stHome)
+    expect(first.writable).toEqual(writableOf(dir, stHome))
+    const file = join(shell, 'repo.json')
+    // Not written either: the set is worked out at each look.
+    expect(JSON.parse(readFileSync(file, 'utf8'))).not.toHaveProperty('writable')
+    writeFileSync(file, JSON.stringify({ ...JSON.parse(readFileSync(file, 'utf8')), writable: [] }))
+    expect((await repoOf(dir, shell, stHome)).writable).toEqual(writableOf(dir, stHome))
+  })
+
+  it('writableOf leaves a wide start folder out and holds every folder added', async () => {
+    const b = folder('b')
+    expect(writableOf(home, stHome)).toEqual([])
+    const permissions = await openPermissions(stHome, home)
+    await permissions.add('folders', b)
+    expect(writableOf(home, stHome)).toEqual([b])
+    // Forgotten, it stays: a program planted there while it was writable is still not trusted.
+    await permissions.remove('folders', b)
+    expect(writableOf(home, stHome)).toEqual([b])
+    const { dir } = project(false)
+    expect(writableOf(dir, stHome)).toEqual([dir])
+    // A wide folder inside /tmp is written through the /tmp bind, so it counts.
+    const tmp = realpathSync(mkdtempSync('/tmp/stellarator-wide-'))
+    try {
+      for (let i = 0; i <= 200; i++) mkdirSync(join(tmp, `r${i}`, '.git'), { recursive: true })
+      expect(writableOf(tmp, stHome)).toEqual([tmp])
+    } finally {
+      rmSync(tmp, { recursive: true, force: true })
+    }
+  })
+})
+
+describe.skipIf(!available && !required)(
+  'git and gh allowed always in the trusted repository',
+  () => {
+    const opened: { close(): Promise<void> }[] = []
+    afterEach(async () => {
+      for (const c of opened.splice(0)) await c.close()
+    })
+    let m = 0
+    /** A guard on `cwd`, and the asker that answers from a list and records what it was asked. */
+    async function guarded(cwd: string, ...answers: AskAnswer[]) {
+      const sessionDir = join(stHome, 'sessions', `g${++m}`)
+      mkdirSync(sessionDir, { recursive: true })
+      const c = await openContainment({ cwd, home: stHome, sessionDir })
+      opened.push(c)
+      const asked: AskRequest[] = []
+      const asker: Asker = {
+        async ask(request) {
+          asked.push(request)
+          return answers.shift() ?? 'no'
+        },
+      }
+      const guard = c.turn({ asker, signal: new AbortController().signal })
+      const run = (command: string, o: { cwd?: string; prefix?: string } = {}) =>
+        guard.command(
+          { command, cwd: o.cwd ?? cwd, outside: true, ...(o.prefix && { prefix: o.prefix }) },
+          new AbortController().signal,
+        )
+      return { c, guard, asked, run }
+    }
+    const hooksLine = (path: string) =>
+      `This repository runs hooks from ${path}, which commands can change, so this asks each time.`
+
+    it('git push offers always with the default hooks folder, and the remembered prefix then runs', async () => {
+      const { dir } = project()
+      const { asked, run, c } = await guarded(dir, 'always')
+      expect(await run('git push', { prefix: 'git push' })).toBe('outside')
+      expect(asked[0]?.options).toEqual(['once', 'always', 'no'])
+      expect(c.remembered().commands).toEqual(['git push'])
+      expect(await run('git push origin')).toBe('outside')
+      expect(asked).toHaveLength(1)
+    })
+
+    it('a remembered git push or git stash asks for a forced push, a deleting refspec or stash clear', async () => {
+      const { dir } = project()
+      await (await openPermissions(stHome, dir)).add('commands', 'git push')
+      await (await openPermissions(stHome, dir)).add('commands', 'git stash')
+      const { asked, run } = await guarded(dir)
+      for (const command of ['git push origin +main', 'git push origin :old', 'git stash clear']) {
+        await expect(run(command, { prefix: 'git push' }), command).rejects.toThrow()
+      }
+      expect(asked.map((r) => [r.command, r.options])).toEqual([
+        ['git push origin +main', ['once', 'no']],
+        ['git push origin :old', ['once', 'no']],
+        ['git stash clear', ['once', 'no']],
+      ])
+      // The plain form still runs under the remembered prefix.
+      expect(await run('git push origin main')).toBe('outside')
+      expect(asked).toHaveLength(3)
+    })
+
+    it('a card for git names no always for the bare program', async () => {
+      const { dir } = project()
+      const { asked, run } = await guarded(dir, 'once')
+      await run('git push', { prefix: 'git' })
+      expect(asked[0]?.options).toEqual(['once', 'no'])
+      expect(asked[0]?.details).toBeUndefined()
+    })
+
+    it('a record of bare git made before covers nothing', async () => {
+      const { dir } = project()
+      await (await openPermissions(stHome, dir)).add('commands', 'git')
+      const { asked, run } = await guarded(dir, 'once', 'once')
+      await run('git bisect run make')
+      await run('git status')
+      expect(asked.map((r) => r.command)).toEqual(['git bisect run make', 'git status'])
+    })
+
+    it('core.hooksPath in the work tree: once or no, and the card says why', async () => {
+      const { dir } = project()
+      git(dir, 'config', 'core.hooksPath', '.husky')
+      const { asked, run } = await guarded(dir, 'once')
+      await run('git push', { prefix: 'git push' })
+      expect(asked[0]?.options).toEqual(['once', 'no'])
+      expect(asked[0]?.title.endsWith(hooksLine('.husky'))).toBe(true)
+    })
+
+    it('core.hooksPath set in the global config is read, not the safe git’s /dev/null', async () => {
+      const { dir } = project()
+      writeFileSync(join(home, '.gitconfig'), `[core]\n\thooksPath = ${join(dir, '.githooks')}\n`)
+      try {
+        const { asked, run } = await guarded(dir, 'once')
+        await run('git push', { prefix: 'git push' })
+        expect(asked[0]?.options).toEqual(['once', 'no'])
+        expect(asked[0]?.title.endsWith(hooksLine('.githooks'))).toBe(true)
+      } finally {
+        rmSync(join(home, '.gitconfig'), { force: true })
+      }
+    })
+
+    it('core.hooksPath outside every folder commands write: always is offered', async () => {
+      const { dir } = project()
+      const hooks = join(root, `hooks${n}`)
+      mkdirSync(hooks)
+      git(dir, 'config', 'core.hooksPath', hooks)
+      const { asked, run } = await guarded(dir, 'once')
+      await run('git push', { prefix: 'git push' })
+      expect(asked[0]?.options).toEqual(['once', 'always', 'no'])
+    })
+
+    it('a .git planted in a subfolder of the trusted repository: once or no', async () => {
+      const { dir } = project()
+      const { asked, run } = await guarded(dir, 'always', 'once')
+      await run('git push', { prefix: 'git push' })
+      const sub = join(dir, 'sub')
+      mkdirSync(sub)
+      git(sub, 'init', '-q')
+      await run('git push', { cwd: sub })
+      expect(asked).toHaveLength(2)
+      expect(asked[1]?.options).toEqual(['once', 'no'])
+      expect(
+        asked[1]?.title.endsWith(
+          'The git repository here is not the one Stellarator trusts, so this asks each time.',
+        ),
+      ).toBe(true)
+    })
+
+    it('a bare repository planted on the way up, and GIT_DIR set: once or no', async () => {
+      const { dir } = project()
+      const { asked, run } = await guarded(dir, 'always', 'once', 'once')
+      await run('git push', { prefix: 'git push' })
+      const sub = join(dir, 'bare')
+      mkdirSync(join(sub, 'objects'), { recursive: true })
+      mkdirSync(join(sub, 'refs'))
+      writeFileSync(join(sub, 'HEAD'), 'ref: refs/heads/main\n')
+      mkdirSync(join(sub, 'deeper'))
+      await run('git push', { cwd: join(sub, 'deeper') })
+      expect(asked[1]?.options).toEqual(['once', 'no'])
+      vi.stubEnv('GIT_DIR', join(dir, '.git'))
+      await run('git push')
+      expect(asked[2]?.options).toEqual(['once', 'no'])
+      expect(asked[2]?.title).toContain('is not the one Stellarator trusts')
+    })
+
+    it('a config include in a folder added later: once or no', async () => {
+      const { dir } = project()
+      const added = join(root, `added${n}`)
+      mkdirSync(added)
+      writeFileSync(join(added, '.gitconfig-work'), '[user]\n\tname = w\n')
+      writeFileSync(
+        join(home, '.gitconfig'),
+        `[include]\n\tpath = ${join(added, '.gitconfig-work')}\n`,
+      )
+      try {
+        const { asked, run, c } = await guarded(dir, 'always', 'once')
+        await run('git push', { prefix: 'git push' })
+        await c.addFolder(added, { remember: false })
+        expect(await run('git push')).toBe('outside')
+        expect(asked).toHaveLength(2)
+        expect(asked[1]?.options).toEqual(['once', 'no'])
+        expect(asked[1]?.title).toContain(
+          "Git's settings for this repository can be changed by commands, so this asks each time: git's config includes",
+        )
+        expect(asked[1]?.title.endsWith('lies where commands can write.')).toBe(true)
+      } finally {
+        rmSync(join(home, '.gitconfig'), { force: true })
+      }
+    })
+
+    it('an untrusted repository: once or no', async () => {
+      const { dir } = project(false)
+      const { asked, run } = await guarded(dir, 'once')
+      // The first look, made as the session starts, finds no repository.
+      await repoOf(dir, join(stHome, 'sessions', `g${m}`, 'shell'), stHome)
+      git(dir, 'init', '-q')
+      await run('git push', { prefix: 'git push' })
+      expect(asked[0]?.options).toEqual(['once', 'no'])
+      expect(asked[0]?.title).toContain('is not the one Stellarator trusts')
+    })
+
+    it('make in a repository: once or no, as today', async () => {
+      const { dir } = project()
+      const { asked, run } = await guarded(dir, 'once')
+      await run('make', { prefix: 'make' })
+      expect(asked[0]?.options).toEqual(['once', 'no'])
+      expect(asked[0]?.title).toBe('Run a command outside the sandbox.')
+    })
+
+    it('git with an option after a remembered prefix is not covered', async () => {
+      const { dir } = project()
+      const { asked, run } = await guarded(dir, 'always', 'once')
+      await run('git push', { prefix: 'git push' })
+      await run('git push --force')
+      expect(asked).toHaveLength(2)
+    })
+  },
+)
+
+describe('bareOnTheWay', () => {
+  it('ends at the root when the trusted repository’s top is the root', () => {
+    expect(bareOnTheWay(tmpdir(), '/')).toBe(false)
+  })
+  it('finds a bare repository on the way up', () => {
+    const dir = mkdtempSync(join(tmpdir(), 'bare-'))
+    for (const name of ['objects', 'refs']) mkdirSync(join(dir, name))
+    writeFileSync(join(dir, 'HEAD'), 'ref: refs/heads/main\n')
+    mkdirSync(join(dir, 'sub'))
+    expect(bareOnTheWay(join(dir, 'sub'), dir)).toBe(true)
+    expect(bareOnTheWay(join(dir, 'sub'), join(dir, 'sub'))).toBe(false)
   })
 })

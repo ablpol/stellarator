@@ -1,6 +1,9 @@
 import { resolve } from 'node:path'
 import { createInterface } from 'node:readline'
+import { stellaratorHome } from '../prompt.js'
+import { heldOf, type KeyStore, keepKey, removeKey } from '../providers/keep.js'
 import { accountModels } from '../providers/polytrope.js'
+import { addressProblem, checkKey, keyLine, ROUTES, type Route } from '../providers/routes.js'
 import { account, deviceName, openPage, signIn, signOut } from './account.js'
 import {
   answersHere,
@@ -31,6 +34,8 @@ export interface CommandIo {
   signal?: AbortSignal
   /** Opens a sign-in's page in the browser; the CLI uses openPage. */
   open?(url: string): void
+  /** Reaches a provider for `login key` and `models <route>`; only in-process tests set it, the CLI never does. */
+  fetch?: typeof fetch
 }
 
 const LOGIN = 'Run stellarator login.'
@@ -79,13 +84,15 @@ export async function signedIn(
 const COMMANDS = new Set(['login', 'logout', 'whoami', 'models', 'agents', 'agent'])
 const AGENT_USAGE =
   'Usage: stellarator agent <name> "<message>", or - to read the message from stdin, or -- before a message that starts with -.'
-/** Each command's one line, for `--help`; the commands but `agent` take no argument. */
+const KEY_ROUTES = ROUTES.filter((r) => r.kind === 'key')
+/** Each command's one line, for `--help`; the commands but `agent` take no argument but a route. */
 const USAGE: Record<string, string> = {
-  login:
-    'Usage: stellarator login. Signs this machine in to Polytrope with a code you enter in the app.',
-  logout: 'Usage: stellarator logout. Signs this device out of Polytrope and removes its token.',
+  login: `Usage: stellarator login [polytrope], or stellarator login key <provider> [address] with the key on stdin (provider: ${KEY_ROUTES.map((r) => r.id).join(', ')}; an address only for openai-chat). Signs this machine in to Polytrope with a code you enter in the app, or saves an API key.`,
+  logout:
+    'Usage: stellarator logout [route] [--all]. Signs this device out of Polytrope and removes its token; a route removes that way, --all every key and the sign-in.',
   whoami: 'Usage: stellarator whoami. Shows the account, this device and the balance.',
-  models: 'Usage: stellarator models. Lists the models the account may use, with their prices.',
+  models:
+    'Usage: stellarator models [route]. Lists the models the account may use, with their prices; a key route lists its own.',
   agents: 'Usage: stellarator agents. Lists your agents with their state and id.',
   agent: AGENT_USAGE,
 }
@@ -117,40 +124,167 @@ function readLine(input: NodeJS.ReadableStream, signal: AbortSignal): Promise<st
   })
 }
 
-/** The key each provider other than Polytrope reads from the environment. */
-const KEY_OF: Record<string, string> = {
-  anthropic: 'ANTHROPIC_API_KEY',
-  'openai-chat': 'OPENAI_API_KEY',
+/**
+ * One line typed at a terminal with echo off: what was typed, or null for ^C. Nothing is written
+ * back, so the key is on no screen; the line's end (or ^D) ends it.
+ */
+function readSecret(
+  input: NodeJS.ReadableStream & { setRawMode?(on: boolean): unknown },
+): Promise<string | null> {
+  return new Promise((resolve) => {
+    let typed = ''
+    const done = (value: string | null) => {
+      input.off('data', onData)
+      input.setRawMode?.(false)
+      input.pause()
+      resolve(value)
+    }
+    const onData = (chunk: Buffer | string) => {
+      for (const ch of String(chunk)) {
+        if (ch === '\r' || ch === '\n' || ch === '\x04') return done(typed)
+        if (ch === '\x03') return done(null)
+        if (ch === '\x7f' || ch === '\b') typed = Array.from(typed).slice(0, -1).join('')
+        else if (ch >= ' ') typed += ch
+      }
+    }
+    input.setRawMode?.(true)
+    input.on('data', onData)
+    input.resume()
+  })
+}
+
+/** The store of route keys for this environment, and the folder of its config.json. */
+const keyStore = (env: NodeJS.ProcessEnv): KeyStore => {
+  const store = storeFor(env)
+  return {
+    home: stellaratorHome(env),
+    env,
+    read: (id) => store.readRoute(id),
+    save: (id, value) => store.saveRoute(id, value),
+    remove: (id) => store.removeRoute(id),
+  }
+}
+
+const NOT_AN_ADDRESS = (why: string) => `▲ That is not an address a key can be sent to: ${why}.\n`
+
+/**
+ * `stellarator login key <provider> [address]`: the key is read from stdin (a terminal: one line,
+ * echo off), tried at its own address, kept and told in one line. A key is in no argument and no line
+ * this prints. Exit 0 for a saved key, 1 for any other outcome.
+ */
+async function loginKey(
+  route: Route,
+  address: string | undefined,
+  o: {
+    io: CommandIo
+    env: NodeJS.ProcessEnv
+    out(s: string): void
+    err(s: string): void
+    stop: AbortController
+  },
+): Promise<number> {
+  const { io, env, out, err, stop } = o
+  // An empty answer is no address either: refused before the key is asked for.
+  if (address !== undefined) {
+    const why = addressProblem(address)
+    if (why) {
+      err(NOT_AN_ADDRESS(why))
+      return 1
+    }
+  }
+  const host = address ? new URL(address).host : route.label
+  const stdin = io.stdin ?? process.stdin
+  let typed: string | null
+  if (stdin.isTTY) {
+    err(`Paste the key for ${host} (nothing is shown): `)
+    typed = await readSecret(stdin)
+    err('\n')
+    if (typed === null) {
+      stop.abort()
+      stop.signal.throwIfAborted()
+    }
+  } else typed = await readLine(stdin, stop.signal)
+  const key = (typed ?? '').trim()
+  const result = await keepKey(route, address, key, {
+    ...keyStore(env),
+    fetch: io.fetch,
+    remedy: `run stellarator logout ${route.id} to remove it.`,
+  })
+  // Whatever a line holds, the exact key in it is replaced.
+  const shown = (text: string) => (key.length >= 16 ? text.split(key).join('****') : text)
+  if (typeof result === 'object' && 'stuck' in result) {
+    out(`${shown(result.stuck)}\n`)
+    return 1
+  }
+  out(`${shown(keyLine(host, result, false))}\n`)
+  // A model taken from the address's own list may be any kind: say which, so the next run's error has a cause.
+  if (typeof result === 'object' && 'model' in result && result.model && route.id === 'openai-chat')
+    out(`${shown(`Remembered ${printable(result.model)}; --model or /model changes it.`)}\n`)
+  return typeof result === 'object' && 'saved' in result ? 0 : 1
+}
+
+/** `stellarator models <route>`: that route's list, one per line, from the key it uses. */
+async function routeModels(
+  route: Route,
+  o: { io: CommandIo; env: NodeJS.ProcessEnv; out(s: string): void; err(s: string): void },
+): Promise<number> {
+  const { env, out, err } = o
+  const held = await heldOf(
+    keyStore(env),
+    route,
+    route.id === 'anthropic' ? env.ANTHROPIC_BASE_URL || undefined : undefined,
+  )
+  if (held === 'unreadable') {
+    err(
+      `The keychain could not be read, so the ${route.label} key cannot be used. Unlock it and try again.\n`,
+    )
+    return 1
+  }
+  if (!held) {
+    err(`No ${route.label} key. Run stellarator login key ${route.id}.\n`)
+    return 1
+  }
+  const checked = await checkKey(route, held, { fetch: o.io.fetch })
+  const shown = (text: string) => (held.key.length >= 16 ? text.split(held.key).join('****') : text)
+  if ('refused' in checked) {
+    err(`${keyLine(route.label, checked, false)}\n`)
+    return 1
+  }
+  if ('unreachable' in checked) {
+    err(`${shown(`▲ ${route.label} could not be reached (${checked.unreachable}).`)}\n`)
+    return 1
+  }
+  const models = checked.models ?? []
+  for (const id of models) out(`${shown(printable(id))}\n`)
+  if (models.length === 0) {
+    if (route.suggested) out(`${route.suggested}\n`)
+    err(`${route.label} gave no list of models.\n`)
+  }
+  return 0
 }
 
 /**
- * /login's title: the Polytrope sign-in this machine holds (and the server, when the environment
- * sets another), then what `model` runs on: the sign-in, or a key from the environment.
+ * Who is signed in, for /login's list: null when nobody is, `'unreadable'` when the keychain did not
+ * answer (a sign-in would not help), else the account's email and balance, each null when the server
+ * did not give it in two seconds: a token that is held is a sign-in, whatever the network does.
  */
-export async function activeLine(env: NodeJS.ProcessEnv, model: string): Promise<string> {
-  const server = polytropeServer(env)
-  const at =
-    server === DEFAULT_SERVER
-      ? ''
-      : ` (at ${printable(server)}, which STELLARATOR_POLYTROPE_URL sets)`
-  const held = await storeFor(env).read(server)
-  const signed =
-    held === 'unreadable'
-      ? `The keychain could not be read, so whether this machine is signed in to Polytrope${at} is unknown.`
-      : held
-        ? `Signed in to Polytrope on ${printable(held.deviceName)}${at}.`
-        : `Not signed in to Polytrope${at}.`
-  const provider = model.split('/')[0] ?? ''
-  const key = KEY_OF[provider]
-  const uses =
-    provider === 'polytrope'
-      ? ` ${model} runs on this sign-in.`
-      : key
-        ? env[key]
-          ? ` ${model} uses ${key} from the environment.`
-          : ` ${model} needs ${key}, which is not set.`
-        : ''
-  return signed + uses
+export async function whoIs(
+  env: NodeJS.ProcessEnv,
+): Promise<'unreadable' | null | { email: string | null; leftUsd: number | null }> {
+  let held: Awaited<ReturnType<typeof signedIn>>
+  try {
+    held = await signedIn(env)
+  } catch (error) {
+    if (error instanceof PolytropeError && error.code === 'not_signed_in')
+      return error.message === KEYCHAIN_UNREADABLE ? 'unreadable' : null
+    return 'unreadable'
+  }
+  try {
+    const me = await account(held.server, held.credential.token, AbortSignal.timeout(2000))
+    return { email: me.email ? printable(String(me.email)) : null, leftUsd: me.balanceLeftUsd }
+  } catch {
+    return { email: null, leftUsd: null }
+  }
 }
 
 /**
@@ -323,15 +457,28 @@ export function polytropeCommand(argv: string[], io: CommandIo = {}): Promise<nu
       out(`${usage}\n`)
       return 0
     }
-    if (argv[0] !== 'agent' && argv.length > 1) {
-      err(`${usage}\n`)
-      return 1
-    }
     // None is for an agent's commands: what they print would go to the model provider too.
     if (env[IN_SESSION]) {
       err(`${GUARD_LINE}\n`)
       return 1
     }
+    const [, what, provider, address] = argv
+    const routeId = ROUTES.some((r) => r.id === what)
+    const fits =
+      argv[0] === 'agent' ||
+      argv.length === 1 ||
+      (argv[0] === 'login' &&
+        ((argv.length === 2 && what === 'polytrope') ||
+          (what === 'key' &&
+            KEY_ROUTES.some((r) => r.id === provider) &&
+            argv.length === (provider === 'openai-chat' ? 4 : 3)))) ||
+      (argv[0] === 'logout' && argv.length === 2 && (routeId || what === '--all')) ||
+      (argv[0] === 'models' && argv.length === 2 && routeId)
+    if (!fits) {
+      err(`${usage}\n`)
+      return 1
+    }
+    const say = { io, env, out, err }
     if (argv[0] === 'login') {
       // ^C: SIGINT (or `io.signal`) ends the wait for the code at once, and nothing is saved.
       const stop = new AbortController()
@@ -340,15 +487,45 @@ export function polytropeCommand(argv: string[], io: CommandIo = {}): Promise<nu
         if (io.signal.aborted) ctrlC()
         else io.signal.addEventListener('abort', ctrlC, { once: true })
       else process.once('SIGINT', ctrlC)
+      const stdin = io.stdin ?? process.stdin
+      const polytrope = () =>
+        login({ env, err, sleep: io.sleep, now: io.now, signal: stop.signal, open: io.open })
+      /** The numbered list at a terminal: the first run's two ways, then that way. */
+      const ways = async () => {
+        const ask = async (prompt: string) => {
+          err(prompt)
+          return (await readLine(stdin, stop.signal)).trim()
+        }
+        const index = (text: string, length: number) =>
+          /^\d+$/.test(text) && Number(text) >= 1 && Number(text) <= length ? Number(text) - 1 : -1
+        err(
+          'How do you want to run models?\n  1. Polytrope account  credits, every model\n  2. An API key  Anthropic, OpenAI, OpenRouter, any compatible address\n',
+        )
+        const way = index(await ask('Number: '), 2)
+        if (way === 0) return polytrope()
+        if (way < 0) {
+          err('That is not one of the numbers.\n')
+          return 1
+        }
+        err(
+          `${KEY_ROUTES.map((r, i) => `  ${i + 1}. ${r.label}${r.detail ? `  ${r.detail}` : ''}`).join('\n')}\n`,
+        )
+        const route = KEY_ROUTES[index(await ask('Number: '), KEY_ROUTES.length)]
+        if (!route) {
+          err('That is not one of the numbers.\n')
+          return 1
+        }
+        const url = route.id === 'openai-chat' ? await ask('Address: ') : undefined
+        return loginKey(route, url, { ...say, stop })
+      }
       try {
-        return await login({
-          env,
-          err,
-          sleep: io.sleep,
-          now: io.now,
-          signal: stop.signal,
-          open: io.open,
-        })
+        if (what === 'key')
+          return await loginKey(KEY_ROUTES.find((r) => r.id === provider) as Route, address, {
+            ...say,
+            stop,
+          })
+        const here = !!stdin.isTTY && (io.errTTY ?? !!process.stderr.isTTY)
+        return await (argv.length === 1 && here ? ways() : polytrope())
       } catch (e) {
         if (!stop.signal.aborted) throw e
         err(`${CANCELLED}\n`)
@@ -358,7 +535,36 @@ export function polytropeCommand(argv: string[], io: CommandIo = {}): Promise<nu
         process.off('SIGINT', ctrlC)
       }
     }
-    if (argv[0] === 'logout') return logout({ env, err })
+    if (argv[0] === 'logout') {
+      const store = keyStore(env)
+      if (what && what !== '--all' && what !== 'polytrope') {
+        const { tone, text } = await removeKey(ROUTES.find((r) => r.id === what) as Route, store)
+        err(`${text}\n`)
+        return tone === 'ok' || tone === 'info' ? 0 : 1
+      }
+      let code = 0
+      if (what === '--all')
+        for (const route of KEY_ROUTES) {
+          const { tone, text } = await removeKey(route, store)
+          if (tone === 'info') continue
+          err(`${text}\n`)
+          if (tone !== 'ok') code = 1
+        }
+      code = Math.max(code, await logout({ env, err }))
+      // What stays: a variable's key, a stored one; a keychain that did not answer is named apart.
+      const held = await Promise.all(KEY_ROUTES.map((r) => heldOf(store, r)))
+      const named = (unreadable: boolean) =>
+        KEY_ROUTES.filter(
+          (_, i) => (held[i] === 'unreadable') === unreadable && held[i] !== null,
+        ).map((r) => `${r.label} key`)
+      const left = named(false)
+      if (left.length > 0) err(`Still set up: ${left.join(', ')}.\n`)
+      const unknown = named(true)
+      if (unknown.length > 0) err(`The keychain did not answer for ${unknown.join(', ')}.\n`)
+      return code
+    }
+    if (argv[0] === 'models' && what && what !== 'polytrope')
+      return routeModels(ROUTES.find((r) => r.id === what) as Route, say)
     let message: string | undefined
     // After `--` the message is taken as it is, `-` and `--help` included.
     const literal = argv[2] === '--'

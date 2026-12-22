@@ -9,6 +9,7 @@ import { dirname, join } from 'node:path'
 import { fileURLToPath } from 'node:url'
 import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, test } from 'vitest'
 import { credentialStore } from '../../src/polytrope/credentials.js'
+import { ROUTES, storeId } from '../../src/providers/routes.js'
 import { messageStream } from '../fake-anthropic.js'
 
 // The built command as a child process against a small fake of Polytrope's gateway. It is built
@@ -327,7 +328,8 @@ describe('the stored device token, read by a command on a model of another provi
     }
     const ran = await run(['--plain', ...ANTHROPIC, url], { ANTHROPIC_API_KEY: KEY }, [
       ['', '/login\n'],
-      ['Type a number', '1\n'],
+      // The key from the environment is set up, so it is listed first and Polytrope second.
+      ['Type a number', '2\n'],
       ['Signed in to Polytrope', 'hi\n'],
     ])
     expect(ran.code).toBe(0)
@@ -819,4 +821,222 @@ test("--demo's /model reaches neither the stored token nor Polytrope", async () 
   expect(ran.stdout).toContain('Model')
   expect(ran.stdout).not.toContain('polytrope/')
   expect(seen).toHaveLength(0)
+})
+
+test("--demo's /model reads no stored key and lists no route for one", async () => {
+  await store().saveRoute('openai', 'sk-demo-test-0123456789abcdef')
+  const ran = await run(['--demo', '--plain'], {}, '/model\n\n')
+  expect(ran.stdout).toContain('Model')
+  expect(ran.stdout).not.toContain('openai/')
+  expect(ran.stdout).not.toContain('OpenAI')
+})
+
+describe('stellarator login key, the built command', () => {
+  const SENTINEL = `sk-ant-sentinel-${'Z9'.repeat(20)}4f2a`
+  const HEAD = SENTINEL.slice(0, -4)
+  const chat = () => ['login', 'key', 'openai-chat', `${url}/v1`]
+  /** The name a key saved with Another address at `address` is kept under. */
+  const chatId = (address: string) =>
+    storeId(ROUTES.find((r) => r.id === 'openai-chat') as (typeof ROUTES)[number], address)
+  const quiet = (ran: { stdout: string; stderr: string }) => {
+    expect(ran.stdout).not.toContain(HEAD)
+    expect(ran.stderr).not.toContain(HEAD)
+  }
+
+  test('the key is in no output and no argv, and goes only to its own address', async () => {
+    answer = () => ({ status: 200, json: { data: [{ id: 'local-1' }] } })
+    const ran = await run(chat(), {}, `${SENTINEL}\n`)
+    expect(ran.code).toBe(0)
+    expect(ran.stdout).toContain('✓ The key for 127.0.0.1:')
+    quiet(ran)
+    expect(seen.map((s) => [s.path, s.auth])).toEqual([['/v1/models', `Bearer ${SENTINEL}`]])
+    expect(await store().readRoute(chatId(`${url}/v1`))).toBe(SENTINEL)
+    expect(JSON.parse(readFileSync(join(home, 'config.json'), 'utf8'))).toEqual({
+      model: 'openai-chat/local-1',
+      routes: { 'openai-chat': { baseUrl: `${url}/v1` } },
+    })
+    expect(statSync(join(home, 'auth', 'credentials.json')).mode & 0o777).toBe(0o600)
+    expect(sessionText()).not.toContain(HEAD)
+  })
+
+  /**
+   * A stand-in for Linux's secret-tool, one for the whole machine as the real keychain is: its entries
+   * live in `work`, whatever STELLARATOR_HOME says. Answers the environment that turns it on, and the
+   * log of its calls.
+   */
+  const fakeKeychain = async () => {
+    const log = join(work, 'keychain.log')
+    const tool = join(work, 'fake-secret-tool.mjs')
+    await writeFile(
+      tool,
+      [
+        "import fs from 'node:fs'",
+        'const [verb, ...rest] = process.argv.slice(2)',
+        `const slot = ${JSON.stringify(join(work, 'slot-'))} + Buffer.from(rest.at(-1) ?? '').toString('hex')`,
+        "const input = verb === 'store' ? fs.readFileSync(0, 'utf8') : ''",
+        `fs.appendFileSync(${JSON.stringify(log)}, JSON.stringify({ args: process.argv.slice(2), input }) + '\\n')`,
+        "if (verb === 'store') fs.writeFileSync(slot, input)",
+        "else if (verb === 'lookup') { if (!fs.existsSync(slot)) process.exit(1); process.stdout.write(fs.readFileSync(slot, 'utf8')) }",
+        "else if (verb === 'clear') fs.rmSync(slot, { force: true })",
+        'else process.exit(1)',
+        '',
+      ].join('\n'),
+    )
+    const preload = join(work, 'keychain.mjs')
+    await writeFile(
+      preload,
+      [
+        "import cp from 'node:child_process'",
+        "import fs from 'node:fs'",
+        "import { syncBuiltinESMExports } from 'node:module'",
+        "const TOOL = '/usr/bin/secret-tool'",
+        'const exists = fs.existsSync',
+        'fs.existsSync = (p) => p === TOOL || exists(p)',
+        'const spawn = cp.spawn',
+        `cp.spawn = (cmd, args, o) => cmd === TOOL ? spawn(process.execPath, [${JSON.stringify(tool)}, ...args], o) : spawn(cmd, args, o)`,
+        'syncBuiltinESMExports()',
+        '',
+      ].join('\n'),
+    )
+    return { env: { STELLARATOR_KEYCHAIN: 'on', NODE_OPTIONS: `--import=${preload}` }, log }
+  }
+
+  test('says which model it remembered, when the address’s list chose it', async () => {
+    answer = () => ({ status: 200, json: { data: [{ id: 'embed-1' }, { id: 'chat-1' }] } })
+    const ran = await run(chat(), {}, `${SENTINEL}\n`)
+    expect(ran.code).toBe(0)
+    expect(ran.stdout).toContain('Remembered openai-chat/embed-1; --model or /model changes it.')
+    quiet(ran)
+  })
+
+  // The stand-in is Linux's secret-tool; macOS's `security` takes its value in its own script.
+  test.runIf(process.platform === 'linux')(
+    'the keychain program sees the key on its stdin only, never in its arguments',
+    async () => {
+      const { env, log } = await fakeKeychain()
+      answer = () => ({ status: 200, json: { data: [{ id: 'local-1' }] } })
+      const ran = await run(chat(), env, `${SENTINEL}\n`)
+      expect(ran.code).toBe(0)
+      expect(ran.stdout).toContain('It is in the keychain.')
+      quiet(ran)
+      const calls = readFileSync(log, 'utf8')
+        .trim()
+        .split('\n')
+        .map((l) => JSON.parse(l) as { args: string[]; input: string })
+      expect(calls.length).toBeGreaterThan(0)
+      for (const call of calls) expect(call.args.join(' ')).not.toContain(HEAD)
+      expect(calls.some((c) => c.input === SENTINEL)).toBe(true)
+      expect(readFileSync(join(home, 'auth', 'credentials.json'), 'utf8')).not.toContain(HEAD)
+    },
+  )
+
+  test.runIf(process.platform === 'linux')(
+    'two homes saving two addresses in one keychain each send their own key, and a home naming another address sends none',
+    async () => {
+      const { env } = await fakeKeychain()
+      const SECOND = `sk-oai-second-${'Y8'.repeat(20)}9c1b`
+      const [b, c] = await Promise.all([
+        mkdtemp(join(tmpdir(), 'stl-gw-cli-home-')),
+        mkdtemp(join(tmpdir(), 'stl-gw-cli-home-')),
+      ])
+      try {
+        answer = () => ({ status: 200, json: { data: [{ id: 'local-1' }] } })
+        const login = (home: string, address: string, key: string) =>
+          run(
+            ['login', 'key', 'openai-chat', address],
+            { ...env, STELLARATOR_HOME: home },
+            `${key}\n`,
+          )
+        expect((await login(home, `${url}/a/v1`, SENTINEL)).code).toBe(0)
+        expect((await login(b, `${url}/b/v1`, SECOND)).code).toBe(0)
+        await writeFile(
+          join(c, 'config.json'),
+          JSON.stringify({ routes: { 'openai-chat': { baseUrl: `${url}/c/v1` } } }),
+        )
+        seen.length = 0
+        const models = (home: string) =>
+          run(['models', 'openai-chat'], { ...env, STELLARATOR_HOME: home })
+        expect((await models(home)).code).toBe(0)
+        expect((await models(b)).code).toBe(0)
+        const stranger = await models(c)
+        expect(stranger.code).toBe(1)
+        quiet(stranger)
+        expect(seen.map((s) => [s.path, s.auth])).toEqual([
+          ['/a/v1/models', `Bearer ${SENTINEL}`],
+          ['/b/v1/models', `Bearer ${SECOND}`],
+        ])
+      } finally {
+        await Promise.all([b, c].map((d) => rm(d, { recursive: true, force: true })))
+      }
+    },
+  )
+
+  test.runIf(process.platform === 'linux')(
+    'a key the keychain holds is masked in an export whether or not config.json lists its route',
+    async () => {
+      const { env } = await fakeKeychain()
+      // No known key's shape, so only the list of stored values can mask them.
+      const ANY = `qz${'Z9'.repeat(20)}4f2a`
+      // The stand-in keeps each entry in a file named after its account.
+      const slot = (account: string) => join(work, `slot-${Buffer.from(account).toString('hex')}`)
+      await writeFile(slot('route:anthropic'), ANY)
+      await writeFile(
+        join(home, 'config.json'),
+        JSON.stringify({ routes: { 'openai-chat': { baseUrl: `${url}/v1` } } }),
+      )
+      const ran = await run(
+        ['-p', `remember ${ANY}`, '--no-sandbox', '--model', `polytrope/${MODEL}`],
+        env,
+      )
+      expect(ran.code).toBe(0)
+      // The one session's folder: <home>/sessions/<project>/<id>.
+      const [project = ''] = readdirSync(join(home, 'sessions'))
+      const id =
+        readdirSync(join(home, 'sessions', project)).find((name) => !name.includes('.')) ?? ''
+      const out = join(work, 'out.json')
+      expect((await run(['export', id, '--out', out], env)).code).toBe(0)
+      const text = readFileSync(out, 'utf8')
+      expect(text).toContain('remember')
+      expect(text).not.toContain(ANY.slice(0, -4))
+    },
+  )
+
+  test('a key given as a word is refused without being printed', async () => {
+    const ran = await run(['login', 'key', 'anthropic', SENTINEL], {}, `${SENTINEL}\n`)
+    expect(ran.code).toBe(1)
+    expect(ran.stderr).toMatch(/^Usage: stellarator login\b/)
+    quiet(ran)
+    expect(seen).toHaveLength(0)
+    expect(await store().readRoute('anthropic')).toBeNull()
+  })
+
+  test('a provider that echoes the key in its 401 is not quoted', async () => {
+    answer = () => ({ status: 401, json: { error: { message: `bad key ${SENTINEL}` } } })
+    const ran = await run(chat(), {}, `${SENTINEL}\n`)
+    expect(ran.code).toBe(1)
+    expect(ran.stdout).toBe(`▲ ${new URL(url).host} refused this key (401).\n`)
+    quiet(ran)
+    expect(await store().readRoute(chatId(`${url}/v1`))).toBeNull()
+  })
+
+  test('a provider that echoes the key in a 429 is masked', async () => {
+    answer = () => ({ status: 429, json: { error: { message: `slow down ${SENTINEL}` } } })
+    const ran = await run(chat(), {}, `${SENTINEL}\n`)
+    expect(ran.stdout).toContain('could not be checked.')
+    quiet(ran)
+  })
+
+  test('logout <route> and logout --all through the command', async () => {
+    await store().saveRoute('openai', SENTINEL)
+    await writeFile(join(home, 'config.json'), '{"routes":{"openai":{}}}')
+    const ran = await run(['logout', 'openai'])
+    expect(ran.code).toBe(0)
+    expect(ran.stderr).toBe('Removed the OpenAI key.\n')
+    expect(await store().readRoute('openai')).toBeNull()
+    answer = () => ({ status: 200, json: {} })
+    const all = await run(['logout', '--all'])
+    expect(all.code).toBe(0)
+    expect(all.stderr).toContain('Signed out of Polytrope.')
+    expect(all.stderr).not.toContain('Still set up')
+  })
 })

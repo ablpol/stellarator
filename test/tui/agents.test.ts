@@ -4,6 +4,7 @@ import { PassThrough } from 'node:stream'
 import { expect, test, vi } from 'vitest'
 import { type Agent, type Card, hostedAgents, type RunEvent } from '../../src/polytrope/agents.js'
 import { PolytropeError } from '../../src/polytrope/api.js'
+import type { Containment } from '../../src/safety/containment.js'
 import { openSession } from '../../src/session/session.js'
 import { runPlain } from '../../src/tui/plain.js'
 import { createStore, type HostedAgents, type State } from '../../src/tui/store.js'
@@ -63,7 +64,11 @@ function fakeAgents(
   return { agents, calls }
 }
 
-async function makeStore(agents: HostedAgents, answers: Parameters<typeof scripted>[0] = []) {
+async function makeStore(
+  agents: HostedAgents,
+  answers: Parameters<typeof scripted>[0] = [],
+  extra: Partial<Parameters<typeof createStore>[0]> = {},
+) {
   const session = await openSession({ home, cwd: work })
   const { send, bodies } = scripted(answers)
   const store = createStore({
@@ -75,6 +80,7 @@ async function makeStore(agents: HostedAgents, answers: Parameters<typeof script
     sendFor: () => send,
     secrets: () => [KEY],
     agents,
+    ...extra,
   })
   stores.push(store)
   return { store, bodies }
@@ -655,4 +661,32 @@ test('@name on a run parked at the plan line stops following and says when the p
     clock.mockRestore()
     vi.unstubAllGlobals()
   }
+})
+
+test('a hosted agent’s card is the person’s even in Auto: it is shown, never answered by Auto', async () => {
+  const { agents, calls } = fakeAgents(async (o) => {
+    await o.onEvent(ev(4, 'approval.requested', SEND_CARD))
+    expect(await o.onPause([ev(4, 'approval.requested', SEND_CARD)])).toBe(true)
+    await o.onEvent(ev(6, 'run.finished'))
+    return 'finished'
+  })
+  const sandbox = {
+    sandbox: { platform: 'bwrap' },
+    turn: () => {
+      throw new Error('no turn in this test')
+    },
+    remembered: () => ({ hosts: [], commands: [], writes: [], reads: [], folders: [] }),
+    forget: async () => {},
+    close: async () => {},
+  } as unknown as Containment
+  const { store } = await makeStore(agents, [], { mode: 'auto', contain: async () => sandbox })
+  expect(store.get().status.mode).toBe('auto')
+  store.submit('@scout check the overnight run')
+  const card = await waitFor(store, (s) => s.card)
+  expect(card).toMatchObject({ kind: 'agent' })
+  expect(calls).not.toContain('decide ap_1 approve')
+  store.answer('no')
+  await waitFor(store, (s) => !s.busy)
+  expect(calls).toContain('decide ap_1 deny')
+  expect(store.get().items.some((i) => i.kind === 'auto')).toBe(false)
 })

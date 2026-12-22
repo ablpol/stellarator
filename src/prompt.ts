@@ -8,8 +8,8 @@ import { dirname, join, resolve } from 'node:path'
  * Where Stellarator keeps its sessions and the person's own AGENTS.md; a relative
  * STELLARATOR_HOME is taken from the folder the command starts in, since commands run elsewhere.
  */
-export const stellaratorHome = (): string =>
-  resolve(process.env.STELLARATOR_HOME || join(homedir(), '.stellarator'))
+export const stellaratorHome = (env: NodeJS.ProcessEnv = process.env): string =>
+  resolve(env.STELLARATOR_HOME || join(homedir(), '.stellarator'))
 
 /** The most the project's instructions may take, in bytes, the notice of a cut included. */
 const INSTRUCTIONS_MAX = 32 * 1024
@@ -139,10 +139,15 @@ export function instructionFiles(
 
 /**
  * The instructions the person and the project left for agents: `<home>/AGENTS.md`, then
- * `AGENTS.md` (else `CLAUDE.md`) of each folder from the git root down to `cwd`. At most 32 KiB in
- * all; a cut ends with a line naming the files it cut. Null when there are none.
+ * `AGENTS.md` (else `CLAUDE.md`) of each folder from the git root down to `cwd`; with `folder: false`
+ * (a folder the person does not trust) only the first. At most 32 KiB in all; a cut ends with a line
+ * naming the files it cut. Null when there are none.
  */
-export async function projectInstructions(home: string, cwd: string): Promise<string | null> {
+export async function projectInstructions(
+  home: string,
+  cwd: string,
+  o: { folder: boolean } = { folder: true },
+): Promise<string | null> {
   const parts: { path: string; text: string }[] = []
   const add = async (path: string) => {
     const body = await readIfFile(path)
@@ -151,7 +156,7 @@ export async function projectInstructions(home: string, cwd: string): Promise<st
     return true
   }
   await add(join(home, 'AGENTS.md'))
-  for (const dir of foldersDown(cwd)) {
+  for (const dir of o.folder ? foldersDown(cwd) : []) {
     if (!(await add(join(dir, 'AGENTS.md')))) await add(join(dir, 'CLAUDE.md'))
   }
   if (parts.length === 0) return null

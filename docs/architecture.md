@@ -41,6 +41,8 @@ The loop speaks one wire format. Each adapter turns that request into its API's 
 | `anthropic.ts` | Anthropic's Messages API. |
 | `openai-chat.ts` | Any OpenAI-compatible `/chat/completions` endpoint. |
 | `polytrope.ts` | Polytrope's gateway, on your account's balance. |
+| `routes.ts` | Every place a model can be reached, in one table: its key variable, the one address its key goes to, how a key is tried, and which key goes to which address. |
+| `keep.ts` | Saving a key (checked first), and taking it back out, for the interface and `stellarator login key`. |
 | `prices.ts` | Model prices, for `/cost` and `--budget`, and the default model, which follows the credential. |
 | `shared.ts` | What the adapters share: refusals, waiting out a rate limit. |
 
@@ -60,6 +62,7 @@ The loop speaks one wire format. Each adapter turns that request into its API's 
 | --- | --- |
 | `sandbox.ts` | The sandbox: bubblewrap on Linux, Seatbelt on macOS. |
 | `seccomp.ts` | The system-call filter the Linux sandbox installs. |
+| `wsl.ts` | Whether this is WSL, its Windows drives, and a path at a drive's own spelling. |
 | `proxy.ts` | The network proxy commands go through: registries and the hosts you allowed. |
 | `containment.ts` | One per session: decides what runs, what asks, what is refused. |
 | `hands.ts` | Keeping commands off files that hold your uncommitted work. |
@@ -84,6 +87,39 @@ The loop speaks one wire format. Each adapter turns that request into its API's 
 | `api.ts` | The calls to Polytrope's API. |
 | `agents.ts` | Your hosted agents: sending a message, following a run, answering its cards. |
 | `commands.ts` | `login`, `logout`, `whoami`, `models`, `agents`, `agent`. |
+
+### `src/machines/`: the sealed protocol between your devices
+
+| File | What it holds |
+| --- | --- |
+| `cpace.ts` | The password-keyed exchange (CPace) that pairs a new device with the six digits. |
+| `noise.ts` | The handshake and the encryption of a channel between two devices (Noise KKpsk0). |
+| `frames.ts` | Frames: the header, opening a channel between two devices, and splitting a message into frames and putting it back. |
+| `keys.ts` | A device's key pair and proof, checking a list of devices, and the sealed letters that carry a new account key. |
+| `pairing.ts` | A pairing's rounds: the code, the answers, the keys and the grant. |
+| `messages.ts` | The messages a device sends a machine and a machine sends back. |
+| `wire.ts` | The bodies of the Polytrope routes a machine calls. |
+| `bytes.ts` | Base64, and the error the protocol throws. |
+
+### `src/machine-service/`: `stellarator machine` and its service
+
+| File | What it holds |
+| --- | --- |
+| `commands.ts` | `stellarator machine`: setup, start, status, folders, approve, unpair. |
+| `config.ts` | The approved folders, kept in the machine's folder. |
+| `keys.ts` | The machine's keys, kept in the keychain. |
+| `pairing.ts` | This machine as the new device and as the approver of one. |
+| `trust.ts` | Reading the list of devices and keeping the account key current. |
+| `server.ts` | The machine's calls to Polytrope. |
+| `link.ts` | The one outgoing connection, its frames and its backoff. |
+| `service.ts` | The service: answers a device's messages from the sessions, from disk, or by starting one. |
+| `socket.ts` | The lines between the service and the session processes. |
+| `remote-view.ts` | A session's second view, which a device reads and steers it by. |
+| `sessions.ts` | The sessions on disk the service lists, read only. |
+| `served.ts` | A session the service started: its start, and leaving after ten idle minutes. |
+| `children.ts` | The login shell's environment, and starting a session process. |
+| `units.ts` | The launchd or systemd unit. |
+| `self.ts` | How to run this program again. |
 
 ### `src/tui/`: the interface
 

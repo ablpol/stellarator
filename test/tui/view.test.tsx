@@ -3,7 +3,7 @@ import xterm from '@xterm/headless'
 import type { ReactElement } from 'react'
 import { beforeAll, describe, expect, test, vi } from 'vitest'
 import type { AskRequest } from '../../src/safety/ask.js'
-import type { Item, State, Store } from '../../src/tui/store.js'
+import type { CardRequest, Item, State, Store } from '../../src/tui/store.js'
 import { width } from '../../src/tui/text.js'
 import { type Depth, makeTheme } from '../../src/tui/theme.js'
 import { decide, type KeyContext, type KeyPress, keysOf } from '../../src/tui/view/keys.js'
@@ -62,6 +62,7 @@ function stateOf(patch: Partial<State> = {}): State {
       sandbox: 'off',
       model: MODEL,
       demo: false,
+      session: 'session-1',
     },
     busy: false,
     streaming: '',
@@ -70,8 +71,18 @@ function stateOf(patch: Partial<State> = {}): State {
     thinking: null,
     queue: [],
     card: null,
+    cardSeq: 0,
     picker: null,
-    status: { model: MODEL, contextPct: 21, costUsd: 0.006, budgetUsd: null, balance: null },
+    status: {
+      model: MODEL,
+      contextPct: 21,
+      costUsd: 0.006,
+      budgetUsd: null,
+      balance: null,
+      mode: 'ask',
+      full: false,
+      turnFull: null,
+    },
     theme: 'auto',
     reducedMotion: false,
     draft: null,
@@ -88,11 +99,18 @@ function storeOf(state: State): Store {
     get: () => state,
     subscribe: () => () => {},
     submit: vi.fn(),
+    submitRemote: vi.fn(() => true),
+    setMode: vi.fn(),
     steerQueued: vi.fn(() => false),
     takeQueue: vi.fn(() => []),
     interrupt: vi.fn(),
-    answer: vi.fn(),
+    answer: vi.fn(() => true),
+    answerRemote: vi.fn(() => true),
+    stopJobs: vi.fn(async () => 0),
+    reachable: vi.fn(),
     pick: vi.fn(),
+    move: vi.fn(),
+    setup: vi.fn(async () => {}),
     expandStep: vi.fn(),
     command: vi.fn(),
     asker: { ask: vi.fn() },
@@ -524,7 +542,7 @@ describe('the live region', () => {
     const out = rows(draw({})).filter((r) => r.trim())
     expect(out).toEqual([
       '› ',
-      '  haiku-5.5 · context ▓▓░░░░░░ 21% · $0.006 · sandbox off · / for commands',
+      '  haiku-5.5 · ask · context ▓▓░░░░░░ 21% · $0.006 · sandbox off · / for commands',
     ])
   })
 
@@ -543,7 +561,7 @@ describe('the palette, the status line and the input', () => {
       80,
     )
     const text = lines.map((l) => l.map((s) => s.text).join(''))
-    expect(text[0]).toMatch(/^ {2}› \/model {2,}\[provider\/model\] {2}Switch the model/)
+    expect(text[0]).toMatch(/^ {2}› \/model {2,}\[route\/model\] {2}Switch the model/)
     expect(lines[0]?.find((s) => s.text === '›')?.bold).toBe(true)
     const underlined = lines[0]
       ?.filter((s) => s.underline)
@@ -552,6 +570,28 @@ describe('the palette, the status line and the input', () => {
     expect(underlined).toBe('/mo')
     expect(lines.length).toBeLessThanOrEqual(8)
     for (const t of text) expect(width(t)).toBeLessThanOrEqual(80)
+  })
+
+  test('shows from iPhone on a remote message, and remote on while reachable', () => {
+    const lines = views
+      .itemLines({ kind: 'user', text: 'fix the cart', images: 0, from: 'iPhone' }, undefined, 80)
+      .map((l) => l.map((s) => s.text).join(''))
+    expect(lines.join('\n')).toContain('fix the cart')
+    expect(lines.join('\n')).toContain('from iPhone')
+    const mine = views
+      .itemLines({ kind: 'user', text: 'fix the cart', images: 0 }, undefined, 80)
+      .map((l) => l.map((s) => s.text).join(''))
+    expect(mine.join('\n')).not.toContain('from')
+    const line = (remote: boolean) =>
+      views
+        .statusLine(
+          stateOf({ status: { ...stateOf().status, ...(remote && { remote: true as const }) } }),
+          100,
+        )
+        .map((s) => s.text)
+        .join('')
+    expect(line(true)).toContain('remote on')
+    expect(line(false)).not.toContain('remote')
   })
 
   test("the status line names the sandbox's state; off and unavailable are in the warning tone", () => {
@@ -565,7 +605,7 @@ describe('the palette, the status line and the input', () => {
       spans('on')
         .map((s) => s.text)
         .join(''),
-    ).toBe('  haiku-5.5 · context ▓▓░░░░░░ 21% · $0.006 · sandbox on · / for commands')
+    ).toBe('  haiku-5.5 · ask · context ▓▓░░░░░░ 21% · $0.006 · sandbox on · / for commands')
   })
 
   test('in plan mode the status line says plan · read-only after the model, and keeps it when narrow', () => {
@@ -576,7 +616,7 @@ describe('the palette, the status line and the input', () => {
         .map((s) => s.text)
         .join(''),
     ).toBe(
-      '  haiku-5.5 · plan · read-only · context ▓▓░░░░░░ 21% · $0.006 · sandbox off · / for commands',
+      '  haiku-5.5 · ask · plan · read-only · context ▓▓░░░░░░ 21% · $0.006 · sandbox off · / for commands',
     )
     expect(
       views
@@ -584,6 +624,36 @@ describe('the palette, the status line and the input', () => {
         .map((s) => s.text)
         .join(''),
     ).toContain('plan · read-only')
+  })
+
+  test('the status line has the mode after the model and never drops it', () => {
+    const text = (s: State, cols: number, branch?: string) =>
+      views
+        .statusLine(s, cols, null, branch)
+        .map((x) => x.text)
+        .join('')
+    expect(text(stateOf(), 100, 'main')).toBe(
+      '  haiku-5.5 · ask · main · context ▓▓░░░░░░ 21% · $0.006 · sandbox off · / for commands',
+    )
+    const auto = stateOf({ status: { ...stateOf().status, mode: 'auto' } })
+    for (const cols of [60, 30, 24]) {
+      const line = text(auto, cols, 'main')
+      expect(line).toContain('auto')
+      expect(width(line)).toBeLessThanOrEqual(cols)
+    }
+    // The model is the first to go when even the mode and plan mode do not leave it room.
+    const plan = stateOf({ status: { ...stateOf().status, mode: 'auto', plan: true } })
+    expect(text(plan, 100)).toContain('haiku-5.5 · auto · plan · read-only · context')
+    expect(text(plan, 30)).toBe('  auto · plan · read-only')
+  })
+
+  test('with --demo the status line has no mode part', () => {
+    const demo = stateOf({ header: { ...stateOf().header, demo: true } })
+    const line = views
+      .statusLine(demo, 100)
+      .map((x) => x.text)
+      .join('')
+    expect(line).not.toMatch(/ask|auto/)
   })
 
   test('on Polytrope the status line shows the balance left after the cost, low in the warning tone', () => {
@@ -597,7 +667,7 @@ describe('the palette, the status line and the input', () => {
         .map((s) => s.text)
         .join(''),
     ).toBe(
-      '  haiku-5.5 · context ▓▓░░░░░░ 21% · $0.006 · $12.30 left · sandbox off · / for commands',
+      '  haiku-5.5 · ask · context ▓▓░░░░░░ 21% · $0.006 · $12.30 left · sandbox off · / for commands',
     )
     expect(spans(false).find((s) => s.text === '$12.30 left')?.tone).toBe('text3')
     expect(spans(true).find((s) => s.text === '$12.30 left')?.tone).toBe('warn')
@@ -637,10 +707,11 @@ describe('the palette, the status line and the input', () => {
         .map((x) => x.text)
         .join('')
     expect(text(stateOf(), 80)).toBe(
-      '  haiku-5.5 · context ▓▓░░░░░░ 21% · $0.006 · sandbox off · / for commands',
+      '  haiku-5.5 · ask · context ▓▓░░░░░░ 21% · $0.006 · sandbox off · / for commands',
     )
     expect(text(stateOf({ busy: true }), 80)).toMatch(/· esc interrupts$/)
-    expect(text(stateOf({ busy: true, queue: [{ text: 'x', steer: false }] }), 80)).toMatch(
+    // The mode takes a part of the line: 90 columns, where 80 held this one before.
+    expect(text(stateOf({ busy: true, queue: [{ text: 'x', steer: false }] }), 90)).toMatch(
       /· enter again steers$/,
     )
     // A queued message with a picture cannot be a steer: enter would do nothing.
@@ -658,15 +729,34 @@ describe('the palette, the status line and the input', () => {
     const agent = { ...NETWORK, kind: 'agent' as const, options: ['once', 'no'] as const }
     expect(text(stateOf({ busy: true, card: agent }), 120)).toMatch(/· esc stops following$/)
     expect(
-      text(stateOf({ status: { model: MODEL, contextPct: 50, costUsd: 0.006, budgetUsd: 2 } }), 80),
+      text(
+        stateOf({
+          status: {
+            ...stateOf().status,
+            model: MODEL,
+            contextPct: 50,
+            costUsd: 0.006,
+            budgetUsd: 2,
+          },
+        }),
+        80,
+      ),
     ).toContain('▓▓▓▓░░░░ 50% · $0.006 of $2.00')
     // After a rewind or a fork the meter does not know, and says so rather than show a stale share.
     expect(
       text(
-        stateOf({ status: { model: MODEL, contextPct: null, costUsd: 0.006, budgetUsd: null } }),
+        stateOf({
+          status: {
+            ...stateOf().status,
+            model: MODEL,
+            contextPct: null,
+            costUsd: 0.006,
+            budgetUsd: null,
+          },
+        }),
         80,
       ),
-    ).toContain('haiku-5.5 · context – · $0.006 ·')
+    ).toContain('haiku-5.5 · ask · context – · $0.006 ·')
     // The branch goes after the model, and drops before it when the terminal is narrow.
     const withBranch = (s: State, cols: number, branch: string) =>
       views
@@ -674,14 +764,14 @@ describe('the palette, the status line and the input', () => {
         .map((x) => x.text)
         .join('')
     expect(withBranch(stateOf(), 100, 'main')).toBe(
-      '  haiku-5.5 · main · context ▓▓░░░░░░ 21% · $0.006 · sandbox off · / for commands',
+      '  haiku-5.5 · ask · main · context ▓▓░░░░░░ 21% · $0.006 · sandbox off · / for commands',
     )
-    expect(withBranch(stateOf(), 30, 'main')).toBe('  haiku-5.5 · main')
+    expect(withBranch(stateOf(), 30, 'main')).toBe('  haiku-5.5 · ask · main')
     // A HEAD file can hold anything: the name is drawn inert.
     expect(withBranch(stateOf(), 100, 'x\x1b]0;t\x07')).not.toContain('\x1b')
     const narrow = text(stateOf(), 30)
     expect(width(narrow)).toBeLessThanOrEqual(30)
-    expect(narrow).toBe('  haiku-5.5')
+    expect(narrow).toBe('  haiku-5.5 · ask')
     expect(text(stateOf({ header: { ...stateOf().header, demo: true } }), 100)).toContain(
       '· demo ·',
     )
@@ -689,11 +779,18 @@ describe('the palette, the status line and the input', () => {
     expect(
       text(
         stateOf({
-          status: { model: MODEL, contextPct: 21, costUsd: 0.006, budgetUsd: null, effort: 'high' },
+          status: {
+            ...stateOf().status,
+            model: MODEL,
+            contextPct: 21,
+            costUsd: 0.006,
+            budgetUsd: null,
+            effort: 'high',
+          },
         }),
         80,
       ),
-    ).toMatch(/^ {2}haiku-5\.5 high · context/)
+    ).toMatch(/^ {2}haiku-5\.5 high · ask · context/)
   })
 
   test('the input wraps by width, keeps the last eight rows and places the cursor', () => {
@@ -750,6 +847,54 @@ describe('keys', () => {
     expect(key('\n', {}, { text: 'a' })).toBe('newline')
     expect(key('j', { ctrl: true })).toBe('newline')
     expect(key('', { return: true }, { text: 'a\\', backslash: true })).toBe('continue')
+  })
+
+  test('an Auto entry is drawn as its lines, ✓ in the ok tone and ▲ in the warning tone', () => {
+    const rows = (item: Item) => views.itemLines(item, undefined, 80)
+    const ok = rows({ kind: 'auto', ok: true, title: 'reach api.github.com:443', lines: [] })
+    expect(ok.map((l) => l.map((s) => s.text).join('')).join('\n')).toContain(
+      '✓ auto · reach api.github.com:443',
+    )
+    expect(ok.flat().find((s) => s.text === '✓')?.tone).toBe('ok')
+    const no = rows({
+      kind: 'auto',
+      ok: false,
+      title: 'write /etc/x',
+      lines: [
+        'It is outside this folder and the folders you added.',
+        'shift+tab for Ask and it will ask',
+      ],
+    })
+    const shown = no.map((l) =>
+      l
+        .map((s) => s.text)
+        .join('')
+        .trimEnd(),
+    )
+    expect(shown.filter(Boolean)).toEqual([
+      '  ▲ auto refused · write /etc/x',
+      '    It is outside this folder and the folders you added.',
+      '    shift+tab for Ask and it will ask',
+    ])
+    expect(no.flat().find((s) => s.text === '▲')?.tone).toBe('warn')
+  })
+
+  test('shift+tab switches the mode; a plain tab never does', () => {
+    expect(key('', { tab: true, shift: true })).toBe('mode')
+    expect(key('', { tab: true, shift: true }, { text: 'half a message' })).toBe('mode')
+    expect(key('', { tab: true, shift: true }, { busy: true })).toBe('mode')
+    expect(key('', { tab: true })).not.toBe('mode')
+    expect(key('', { tab: true }, { text: 'a' })).not.toBe('mode')
+    expect(key('\t', {}, { text: 'a' })).not.toBe('mode')
+  })
+
+  test('shift+tab does nothing while a card or a list is open', () => {
+    const shifted = { tab: true, shift: true }
+    expect(key('', shifted, { card: ['once', 'no'], cardSince: 0 })).toBe('none')
+    expect(key('', shifted, { card: ['once', 'no'], note: 'x' })).toBe('none')
+    for (const open of ['palette', 'files', 'picker', 'keys', 'history'] as const) {
+      expect(key('', shifted, { open })).toBe('none')
+    }
   })
 
   test('alt+p opens the model picker over the input; not on a card or in a list', () => {
@@ -1721,7 +1866,12 @@ async function typing(patch: Partial<State> = {}, history: string[] = []) {
   const stdout = Object.assign(new PassThrough(), { isTTY: true, columns: 80, rows: 40 })
   // A terminal's own line discipline turns each line feed into a return and a feed.
   const term = new xterm.Terminal({ cols: 80, rows: 40, allowProposedApi: true, convertEol: true })
-  stdout.on('data', (chunk) => term.write(String(chunk)))
+  // Every byte drawn, a frame later drawn over included.
+  let written = ''
+  stdout.on('data', (chunk) => {
+    written += String(chunk)
+    term.write(String(chunk))
+  })
   const app = ink.render(
     <App store={store} theme={makeTheme('night', 'none')} cols={80} rows={40} />,
     {
@@ -1752,6 +1902,8 @@ async function typing(patch: Partial<State> = {}, history: string[] = []) {
     },
     /** Past the 400 ms a new card ignores its answer keys for. */
     read: () => settle(450),
+    /** Everything written to the terminal so far. */
+    written: () => written,
     /** What the terminal shows, row by row. */
     screen: () => {
       const buffer = term.buffer.active
@@ -1797,6 +1949,21 @@ describe('pictures and history', () => {
     expect(t.store.submit).toHaveBeenCalledWith('[image 1: shot.png]', [
       { ...shot, stand: '[image 1: shot.png]' },
     ])
+    t.done()
+  })
+})
+
+describe('shift+tab as a terminal sends it', () => {
+  test('ESC [ Z switches the mode; a plain tab does not', async () => {
+    const t = await typing()
+    await t.keys('\x1b[Z')
+    expect(t.store.setMode).toHaveBeenCalledWith('auto', 'local')
+    await t.set({ status: { ...stateOf().status, mode: 'auto' } })
+    await t.keys('\x1b[Z')
+    expect(t.store.setMode).toHaveBeenLastCalledWith('ask', 'local')
+    ;(t.store.setMode as ReturnType<typeof vi.fn>).mockClear()
+    await t.keys('\t')
+    expect(t.store.setMode).not.toHaveBeenCalled()
     t.done()
   })
 })
@@ -1923,6 +2090,27 @@ describe('ctrl+r', () => {
 })
 
 describe('a card and the note on it', () => {
+  test('a card answered from afar leaves the terminal and the key pressed after it answers nothing', async () => {
+    const t = await typing({ card: NETWORK, cardSeq: 3, busy: true })
+    await t.read()
+    // A key answers the card drawn, naming its showing.
+    await t.keys('y')
+    expect(t.store.answer).toHaveBeenCalledWith('once', undefined, 3)
+    vi.mocked(t.store.answer).mockClear()
+    // Another device answered the next one: it is gone from the screen, and a key meant for it lands on no card.
+    await t.set({
+      card: { ...NETWORK, id: 'net:example.com', title: 'example.com next' },
+      cardSeq: 4,
+    })
+    await t.read()
+    expect(t.screen()).toContain('example.com next')
+    await t.set({ card: null, items: [{ kind: 'card', request: NETWORK, answer: 'once' }] })
+    expect(t.screen()).not.toContain('example.com next')
+    await t.keys('y')
+    expect(t.store.answer).not.toHaveBeenCalled()
+    t.done()
+  })
+
   test('a paste into the open note goes in as one line; with no note it is refused, with a hint', async () => {
     const t = await typing({ card: NETWORK, busy: true })
     await t.paste('use the\nlocal mirror')
@@ -1933,7 +2121,7 @@ describe('a card and the note on it', () => {
     await t.paste('use the\r\nlocal\x07 mirror')
     expect(t.screen()).toContain('instead › use the local mirror')
     await t.keys('\r')
-    expect(t.store.answer).toHaveBeenCalledWith('no', 'use the local mirror')
+    expect(t.store.answer).toHaveBeenCalledWith('no', 'use the local mirror', 0)
     t.done()
   })
 
@@ -2117,5 +2305,282 @@ describe('alt+p', () => {
     await t.set({ picker: null })
     expect(t.screen()).toContain('› half a message')
     t.done()
+  })
+})
+
+describe('a picker with a typed field', () => {
+  const HEAD = 'zq9-head'
+  const SENTINEL = `${HEAD}-0123456789-4f2a`
+  const field = (more: Partial<NonNullable<State['picker']>> = {}) => ({
+    picker: {
+      kind: 'key' as const,
+      title: 'Your key',
+      input: 'masked' as const,
+      rows: [],
+      ...more,
+    },
+  })
+
+  test('draws a masked field as dots and the last four', async () => {
+    const t = await typing(field())
+    await t.keys(SENTINEL)
+    const shown = t.screen()
+    expect(shown).toContain(`${'•'.repeat(SENTINEL.length - 4)}4f2a`)
+    expect(shown).not.toContain(HEAD)
+    t.done()
+  })
+
+  test.each([
+    ['a plain field', field({ kind: 'address', title: 'Address', input: 'plain' })],
+    [
+      'a list',
+      { picker: { kind: 'provider' as const, title: 'Which?', rows: [{ id: 'a', label: 'A' }] } },
+    ],
+  ])(
+    'esc from a masked field never draws what was typed, not even for a frame, when %s opens',
+    async (_, next) => {
+      const t = await typing(field())
+      await t.keys(SENTINEL)
+      // The field's close handler opens the screen before it at once, as the key steps do.
+      vi.mocked(t.store.pick).mockImplementation((id) => {
+        if (id === null) void t.set(next)
+      })
+      await t.keys('\x1b')
+      await t.read()
+      expect(t.written()).not.toContain(HEAD)
+      t.done()
+    },
+  )
+
+  test('shows only dots for four characters or fewer', async () => {
+    const t = await typing(field())
+    await t.keys('abcd')
+    expect(t.screen()).toContain('› ••••')
+    expect(t.screen()).not.toContain('abcd')
+    t.done()
+  })
+
+  test('a plain field shows what is typed', async () => {
+    const t = await typing(field({ input: 'plain' }))
+    await t.keys('https://example.test')
+    expect(t.screen()).toContain('› https://example.test')
+    t.done()
+  })
+
+  test.each(['\n', '\r', '\r\n'])('cuts a paste at its first line break (%j)', async (br) => {
+    const t = await typing(field())
+    await t.paste(`${SENTINEL}${br}rm -rf`)
+    await t.keys('\r')
+    expect(t.store.pick).toHaveBeenCalledWith('input', SENTINEL)
+    t.done()
+  })
+
+  test('trims spaces around what was typed', async () => {
+    const t = await typing(field())
+    await t.keys(`  ${SENTINEL}  `)
+    await t.keys('\r')
+    expect(t.store.pick).toHaveBeenCalledWith('input', SENTINEL)
+    t.done()
+  })
+
+  test('enter on an empty field picks nothing', async () => {
+    const t = await typing(field())
+    await t.keys('   ')
+    await t.keys('\r')
+    expect(t.store.pick).not.toHaveBeenCalled()
+    t.done()
+  })
+
+  test('what follows the break of an unbracketed paste is dropped', async () => {
+    const t = await typing(field())
+    await t.keys(`${SENTINEL}\rrm -rf\r`)
+    expect(t.store.pick).toHaveBeenCalledWith('input', SENTINEL)
+    // The handler is running: the picker is busy, and nothing more reaches the field or the chat.
+    await t.set(field({ busy: true }))
+    await t.keys('rm -rf')
+    await t.keys('\r')
+    await t.keys('\x1b')
+    expect(t.store.pick).toHaveBeenCalledTimes(1)
+    expect(t.store.submit).not.toHaveBeenCalled()
+    await t.set({ picker: null })
+    expect(t.screen()).not.toContain('rm -rf')
+    t.done()
+  })
+
+  test('draws every line of a title and the foot under the field and under rows', async () => {
+    const t = await typing(field({ title: 'Your key\nfrom the provider', foot: ['esc goes back'] }))
+    expect(t.screen()).toMatch(/Your key\n.*from the provider\n.*›.*\n.*esc goes back/)
+    await t.set({
+      picker: {
+        kind: 'way',
+        title: 'Way\nsecond',
+        rows: [{ id: 'a', label: 'Alpha', detail: '' }],
+        foot: ['the foot'],
+      },
+    })
+    expect(t.screen()).toMatch(/Way\n.*second\n.*Alpha\n.*the foot/)
+    t.done()
+  })
+
+  test('the typed text is dropped when the picker closes', async () => {
+    const t = await typing(field())
+    await t.keys(SENTINEL)
+    await t.set({ picker: null })
+    await t.keys('x')
+    expect(t.screen()).not.toContain(HEAD)
+    t.done()
+  })
+})
+
+test('a picker’s body is drawn under its title', async () => {
+  const t = await typing({
+    picker: {
+      kind: 'trust',
+      title: 'Do you trust this folder?   ~/code/app',
+      body: ['Stellarator reads AGENTS.md and the files here.', 'A second line.'],
+      rows: [
+        { id: 'yes', label: 'Yes, I trust it', detail: 'remembered for this folder' },
+        { id: 'no', label: 'No', detail: '' },
+      ],
+    },
+  })
+  expect(t.screen()).toMatch(
+    /Do you trust this folder\? {3}~\/code\/app\n.*\n.*Stellarator reads AGENTS\.md and the files here\.\n.*A second line\.\n.*\n.*Yes, I trust it +remembered for this folder\n.*No/,
+  )
+  t.done()
+})
+
+test('a row’s detail may hold a line break: each line after the first stands under the detail column', async () => {
+  const t = await typing({
+    picker: {
+      kind: 'mode',
+      title: 'How much may it do without asking?',
+      rows: [
+        { id: 'ask', label: 'Ask', detail: 'Work inside this folder runs.' },
+        { id: 'auto', label: 'Auto', detail: 'Nothing asks.\nIt never leaves the sandbox.' },
+      ],
+    },
+  })
+  const lines = t.screen().split('\n')
+  const at = lines.findIndex((l) => l.includes('Nothing asks.'))
+  expect(lines[at + 1]?.indexOf('It never leaves the sandbox.')).toBe(
+    lines[at]?.indexOf('Nothing asks.'),
+  )
+  expect(lines[at - 1]).toContain('Work inside this folder runs.')
+  t.done()
+})
+
+describe('Full access in the view', () => {
+  const CONFIRM: CardRequest = {
+    id: 'confirm-1',
+    kind: 'confirm',
+    title: 'Turn on Full access?',
+    details: [
+      'The sandbox goes off. Commands run with your rights: they can read your keys',
+      'and password stores, change or delete any file you can, and reach any address.',
+      'Nothing asks. It lasts until you switch back or leave, and is never remembered.',
+    ],
+    keys: 'y turn it on · n stay in ask',
+    piped: 'Full access is not turned on from piped input. Start with --mode full.',
+    sources: [],
+    options: ['once', 'no'],
+  }
+  const status = (patch: Partial<State['status']>, sandbox: State['header']['sandbox'] = 'on') =>
+    stateOf({
+      header: { ...stateOf().header, sandbox },
+      status: { ...stateOf().status, ...patch },
+    })
+  const text = (s: State) =>
+    views
+      .statusLine(s, 120)
+      .map((x) => x.text)
+      .join('')
+
+  test('the status line says full access and sandbox off, both in the warning tone', () => {
+    const spans = views.statusLine(status({ full: true }), 120)
+    expect(spans.map((s) => s.text).join('')).toBe(
+      '  haiku-5.5 · full access · context ▓▓░░░░░░ 21% · $0.006 · sandbox off · / for commands',
+    )
+    expect(spans.find((s) => s.text === 'full access')?.tone).toBe('warn')
+    expect(spans.find((s) => s.text === 'sandbox off')?.tone).toBe('warn')
+    // Never dropped for room.
+    expect(
+      views
+        .statusLine(status({ full: true }), 30)
+        .map((s) => s.text)
+        .join(''),
+    ).toContain('full access')
+  })
+
+  test('leaving during a turn keeps full access and sandbox off on the status line until it ends', () => {
+    const left = status({ full: false, turnFull: true, mode: 'ask' })
+    const spans = views.statusLine(left, 120)
+    expect(text(left)).toBe(
+      '  haiku-5.5 · full access until this turn ends · context ▓▓░░░░░░ 21% · $0.006 · sandbox off · / for commands',
+    )
+    expect(spans.find((s) => s.text === 'full access until this turn ends')?.tone).toBe('warn')
+    expect(spans.find((s) => s.text === 'sandbox off')?.tone).toBe('warn')
+    expect(text(left)).not.toMatch(/ask ·.*sandbox on/)
+    // Once it ends, the mode it left for.
+    expect(text(status({ full: false, turnFull: null, mode: 'ask' }))).toMatch(
+      /^ {2}haiku-5\.5 · ask · .* · sandbox on · /,
+    )
+  })
+
+  test('entering during a turn: the status line keeps the running turn’s mode', () => {
+    expect(text(status({ full: true, turnFull: false, mode: 'ask' }))).toMatch(
+      /^ {2}haiku-5\.5 · ask · .* · sandbox on · /,
+    )
+  })
+
+  test('shift+tab never enters Full access, and leaves it for Ask', async () => {
+    const t = await typing({ status: { ...stateOf().status, full: true } })
+    await t.keys('\x1b[Z')
+    expect(t.store.setMode).toHaveBeenCalledWith('ask', 'local')
+    await t.set({ status: { ...stateOf().status, mode: 'auto' } })
+    await t.keys('\x1b[Z')
+    expect(t.store.setMode).toHaveBeenLastCalledWith('ask', 'local')
+    expect(t.store.setMode).not.toHaveBeenCalledWith('full', expect.anything())
+    t.done()
+  })
+
+  test('the confirm card shows its three lines and its own keys, with no note', async () => {
+    const { cardLines } = await import('../../src/tui/view/Card.js')
+    const shown = cardLines(CONFIRM, 100, 40)
+      .map((line) => line.map((s) => s.text).join(''))
+      .join('\n')
+    expect(shown).toContain('Turn on Full access?')
+    // Wrapped to the card's width: the words, in order, inside its borders.
+    const words = shown.replace(/[│┌┐└┘─]/g, ' ').replace(/\s+/g, ' ')
+    expect(words).toContain((CONFIRM.details ?? []).join(' '))
+    expect(shown).toContain('y turn it on · n stay in ask')
+    expect(shown).not.toContain('tab')
+    expect(shown).not.toContain('y once')
+  })
+
+  test('a confirm card takes y and n, and tab opens no note on it', () => {
+    const c = {
+      text: '',
+      first: true,
+      last: true,
+      backslash: false,
+      busy: false,
+      queued: false,
+      queuedAny: false,
+      card: CONFIRM.options,
+      confirm: true,
+      cardSince: 0,
+      note: null,
+      open: null,
+      now: 10_000,
+      lastEscape: 0,
+      lastCtrlC: 0,
+      lastInterrupt: 0,
+      asking: false,
+    } as KeyContext
+    expect(decide('y', {}, c)).toEqual({ type: 'answer', answer: 'once' })
+    expect(decide('n', {}, c)).toEqual({ type: 'answer', answer: 'no' })
+    expect(decide('a', {}, c).type).toBe('none')
+    expect(decide('', { tab: true }, c).type).toBe('none')
   })
 })

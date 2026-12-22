@@ -1,74 +1,85 @@
 import { execFileSync } from 'node:child_process'
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync } from 'node:fs'
+import {
+  existsSync,
+  mkdirSync,
+  mkdtempSync,
+  readFileSync,
+  realpathSync,
+  rmSync,
+  writeFileSync,
+} from 'node:fs'
 import { mkdir, mkdtemp, readdir, readFile, realpath, rm, stat, writeFile } from 'node:fs/promises'
 import { createServer } from 'node:http'
 import type { AddressInfo } from 'node:net'
 import { homedir, tmpdir } from 'node:os'
 import { join } from 'node:path'
-import { expect, test, vi } from 'vitest'
+import { fileURLToPath } from 'node:url'
+import { describe, expect, test, vi } from 'vitest'
 import { ResponsesError } from '../../src/engine/index.js'
 import { newState } from '../../src/engine/state.js'
+import { readConfig } from '../../src/machine-service/config.js'
 import { CUT_OFF, TOP_UP } from '../../src/providers/polytrope.js'
+import { ROUTES } from '../../src/providers/routes.js'
 import { askWhileBusy, eventStreamResponse, type Send } from '../../src/providers/shared.js'
+import { runTurn } from '../../src/run.js'
 import type { AskRequest } from '../../src/safety/ask.js'
 import { type Containment, openContainment } from '../../src/safety/containment.js'
+import type { Wide } from '../../src/safety/sandbox.js'
+import { openPermissions } from '../../src/session/permissions.js'
 import { redact } from '../../src/session/redact.js'
 import { openSession } from '../../src/session/session.js'
 import {
-  createStore,
   endNotice,
   readEnd,
   type State,
   tailLines,
   usageOf,
+  wideHint,
 } from '../../src/tui/store.js'
 import {
   call,
+  gate,
   home,
   type Json,
+  KEY,
+  makeStore,
+  type Options,
   reply,
   run,
   scripted,
-  stores,
   waitFor,
   withTempFolders,
   work,
 } from './helpers.js'
 
+// A test may swap what `/theme` does, to open a picker the way a later command will.
+const opened = vi.hoisted(() => ({
+  run: null as null | ((ctx: import('../../src/tui/store.js').CommandContext) => Promise<void>),
+}))
+vi.mock('../../src/tui/commands.js', async (original) => {
+  const real = await original<typeof import('../../src/tui/commands.js')>()
+  return {
+    ...real,
+    runCommand: (
+      ctx: import('../../src/tui/store.js').CommandContext,
+      name: string,
+      args: string,
+    ) => (opened.run && name === '/theme' ? opened.run(ctx) : real.runCommand(ctx, name, args)),
+  }
+})
+
+// Every turn's options are seen as they were given; the turn runs as it would.
+vi.mock('../../src/run.js', async (original) => {
+  const real = await original<typeof import('../../src/run.js')>()
+  return { ...real, runTurn: vi.fn(real.runTurn) }
+})
+
 // The store is the interface without a terminal: each test drives it with a provider that streams
 // scripted answers and waits on what the store shows, never on a clock.
 
-const KEY = 'sk-ant-api03-test0123456789abcdefghij'
+const OTHER_KEY = 'sk-ant-api03-other0123456789abcdefgh'
 
 withTempFolders()
-
-/** A promise a test opens when it chooses, to hold a stream or a step until then. */
-function gate(): { promise: Promise<void>; open(): void } {
-  let open = () => {}
-  const promise = new Promise<void>((resolve) => {
-    open = resolve
-  })
-  return { promise, open }
-}
-
-type Options = Parameters<typeof createStore>[0]
-
-/** A store on a new session of the work folder, unless one is given; quit after the test. */
-async function makeStore(send: Send, o: Partial<Options> = {}) {
-  const session = o.session ?? (await openSession({ home, cwd: work }))
-  const store = createStore({
-    version: '0.1.0',
-    home,
-    cwd: work,
-    session,
-    model: 'anthropic/claude-haiku-5-5',
-    sendFor: () => send,
-    secrets: () => [KEY],
-    ...o,
-  })
-  stores.push(store)
-  return { store, session }
-}
 
 const notices = (s: State) => s.items.flatMap((i) => (i.kind === 'notice' ? [i.text] : []))
 const kinds = (s: State) => s.items.map((i) => i.kind)
@@ -527,17 +538,20 @@ test('a thrown error is a notice, masked, and the store goes on', async () => {
   expect(texts(store.get())).toEqual(['fine'])
 })
 
-test("a provider's refusal shows its reason, masked, and what to do", async () => {
+// A correction to the rule, not a loosening: a key route's 401 never shows the provider's words,
+// whether or not the send says where the key came from.
+test("a key route's 401 never shows the provider's words, even from a bare send", async () => {
   const send: Send = async () =>
     new Response(JSON.stringify({ error: { message: `invalid x-api-key ${KEY}` } }), {
       status: 401,
       headers: { 'content-type': 'application/json' },
     })
-  const { store } = await makeStore(send)
+  const { store } = await makeStore(send, { account: {} as never })
   await run(store, 'hello')
-  const text = notices(store.get()).at(-1) ?? ''
-  expect(text).toContain('invalid x-api-key ****')
-  expect(text).toMatch(/say go on to try again\.$/)
+  expect(notices(store.get()).at(-1)).toBe(
+    'Anthropic refused the key (401). /login replaces it. The work so far is saved.',
+  )
+  expect(JSON.stringify(store.get())).not.toContain('invalid x-api-key')
   expect(JSON.stringify(store.get())).not.toContain(KEY)
 })
 
@@ -777,6 +791,9 @@ test('the context meter is the last call over the compaction point; cost is the 
     costUsd: 0.5,
     budgetUsd: null,
     balance: null,
+    mode: 'ask',
+    full: false,
+    turnFull: null,
   })
   await run(store, 'go')
   // 45,000 of the 90,000 at which this model's conversation is compacted.
@@ -2129,7 +2146,7 @@ test('a sandbox that cannot run says why and what to do, and the status line say
     turn: () => {
       throw new Error('no turn in this test')
     },
-    remembered: () => ({ hosts: [], commands: [], writes: [], reads: [] }),
+    remembered: () => ({ hosts: [], commands: [], writes: [], reads: [], folders: [] }),
     forget: async () => {},
     close: async () => {},
   }
@@ -2172,7 +2189,7 @@ test('a sandbox that failed to open is opened again by the next message, once it
       turn: () => {
         throw new Error('no turn in this test')
       },
-      remembered: () => ({ hosts: [], commands: [], writes: [], reads: [] }),
+      remembered: () => ({ hosts: [], commands: [], writes: [], reads: [], folders: [] }),
       forget: async () => {},
       close: async () => {},
     }
@@ -2197,7 +2214,7 @@ test('without a way to contain, the sandbox is off; with one, each session gets 
       turn: () => {
         throw new Error('no turn in this test')
       },
-      remembered: () => ({ hosts: [], commands: [], writes: [], reads: [] }),
+      remembered: () => ({ hosts: [], commands: [], writes: [], reads: [], folders: [] }),
       forget: async () => {},
       close: async () => {
         closed += 1
@@ -2224,7 +2241,7 @@ test("the status line's sandbox follows the session: a fork whose sandbox cannot
     turn: () => {
       throw new Error('no turn in this test')
     },
-    remembered: () => ({ hosts: [], commands: [], writes: [], reads: [] }),
+    remembered: () => ({ hosts: [], commands: [], writes: [], reads: [], folders: [] }),
     forget: async () => {},
     close: async () => {},
   })
@@ -2924,4 +2941,1759 @@ test('a Polytrope refusal is told to try again only when trying again can help',
   expect(notices(store.get()).at(-1)).toBe(
     `${CUT_OFF} The work so far is saved; say go on to try again.`,
   )
+})
+
+test('a saved address is in no meta.json after /effort and /model', async () => {
+  const { send, bodies } = scripted([[reply('hi')]])
+  const { store, session } = await makeStore(send, {
+    model: 'openai-chat/m',
+    sendFor: () => ({ send, from: 'store' }),
+  })
+  await run(store, 'go')
+  expect(bodies).toHaveLength(1)
+  store.submit('/effort high')
+  await waitFor(store, (s) => notices(s).includes('Effort high from the next turn.'))
+  store.submit('/model openai-chat/m2')
+  await waitFor(store, (s) => s.status.model === 'openai-chat/m2')
+  const { meta } = session
+  expect(meta.effort).toBe('high')
+  expect(meta.model).toBe('openai-chat/m2')
+  expect(meta.baseUrl).toBeUndefined()
+})
+
+test('a keychain that does not answer keeps the model and says its line', async () => {
+  const line =
+    'The keychain could not be read, so the OpenAI key cannot be used. Unlock it and try again.'
+  const { send } = scripted([])
+  const { store } = await makeStore(send, {
+    model: 'openai/gpt-x',
+    sendFor: () => {
+      throw new Error(line)
+    },
+  })
+  await run(store, 'go')
+  expect(notices(store.get())).toContain(line)
+  expect(store.get().status.model).toBe('openai/gpt-x')
+})
+
+test('a picker with a field is picked with what was typed; it stays, emptied and busy, until its handler settles', async () => {
+  const HEAD = 'zq9-head'
+  const SENTINEL = `${HEAD}-0123456789-4f2a`
+  const { store } = await makeStore(scripted([]).send)
+  let finish = () => {}
+  const got: (string | undefined)[][] = []
+  opened.run = async (ctx) => {
+    ctx.picker({ kind: 'key', title: 'Your key', input: 'masked', rows: [] }, (id, typed) => {
+      got.push([id, typed])
+      return new Promise<void>((done) => {
+        finish = done
+      })
+    })
+  }
+  try {
+    store.submit('/theme')
+    await waitFor(store, (s) => s.picker)
+    store.pick('input')
+    expect(got).toEqual([])
+    store.pick('input', SENTINEL)
+    expect(got).toEqual([['input', SENTINEL]])
+    expect(store.get().picker).toMatchObject({ kind: 'key', busy: true })
+    // A second pick while it runs does nothing.
+    store.pick('input', SENTINEL)
+    expect(got).toHaveLength(1)
+    // The typed text is in no state and no history.
+    expect(JSON.stringify(store.get())).not.toContain(HEAD)
+    expect(store.history().join('\n')).not.toContain(HEAD)
+    finish()
+    await waitFor(store, (s) => !s.picker)
+    expect(JSON.stringify(store.get())).not.toContain(HEAD)
+  } finally {
+    opened.run = null
+  }
+})
+
+test('a handler that opens the next picker keeps it open when it settles', async () => {
+  const { store } = await makeStore(scripted([]).send)
+  opened.run = async (ctx) => {
+    ctx.picker({ kind: 'address', title: 'Address', input: 'plain', rows: [] }, async () => {
+      ctx.picker({ kind: 'key', title: 'Key', input: 'masked', rows: [] }, async () => {})
+    })
+  }
+  try {
+    store.submit('/theme')
+    await waitFor(store, (s) => s.picker)
+    store.pick('input', 'https://example.test')
+    await waitFor(store, (s) => s.picker?.kind === 'key' && !s.picker.busy)
+    expect(store.get().picker?.title).toBe('Key')
+  } finally {
+    opened.run = null
+  }
+})
+
+test('a store made for plain mode says so to its commands', async () => {
+  const { store } = await makeStore(scripted([]).send, { plain: true })
+  let plain: boolean | undefined
+  opened.run = async (ctx) => {
+    plain = ctx.plain
+  }
+  try {
+    store.submit('/theme')
+    await waitFor(store, () => plain !== undefined)
+    expect(plain).toBe(true)
+  } finally {
+    opened.run = null
+  }
+})
+
+test('a field handler that fails with the typed key in its words says it with the key cut out', async () => {
+  const HEAD = 'zq9-head'
+  const SENTINEL = `${HEAD}-0123456789-4f2a`
+  const { store } = await makeStore(scripted([]).send)
+  opened.run = async (ctx) => {
+    ctx.picker(
+      { kind: 'key', title: 'Your key', input: 'masked', rows: [] },
+      async (_id, typed) => {
+        throw new Error(`the provider said ${typed} is wrong`)
+      },
+    )
+  }
+  try {
+    store.submit('/theme')
+    await waitFor(store, (s) => s.picker)
+    store.pick('input', SENTINEL)
+    await waitFor(store, (s) => !s.picker && notices(s).length > 0)
+    expect(notices(store.get()).at(-1)).toBe('the provider said **** is wrong')
+    expect(JSON.stringify(store.get())).not.toContain(HEAD)
+  } finally {
+    opened.run = null
+  }
+})
+
+describe('a message that is nothing but a key', () => {
+  const SENTINEL = `sk-ant-sentinel-${'Z9'.repeat(20)}4f2a`
+  const HEAD = SENTINEL.slice(0, -4)
+  const stored = (key: string | null) => ({
+    read: async () => key,
+    save: async () => 'keychain' as const,
+    remove: async () => [],
+    where: () => 'keychain' as const,
+    env: {},
+    keychain: true,
+    note: () => {},
+  })
+
+  test('is not sent and not kept while nothing is set up and nobody is signed in', async () => {
+    const { send, bodies } = scripted([[reply('no')]])
+    const { store } = await makeStore(send, {
+      routes: stored(null),
+      accountModels: async () => null,
+    })
+    store.submit(SENTINEL)
+    await waitFor(store, (s) => notices(s).length > 0)
+    expect(notices(store.get())).toEqual([
+      'That looks like a key. It was not sent: /login saves it.',
+    ])
+    expect(bodies).toEqual([])
+    expect(kinds(store.get())).not.toContain('user')
+    expect(store.history()).toEqual([])
+    expect(JSON.stringify(store.get())).not.toContain(HEAD)
+  })
+
+  test('reads every route’s key at once: a locked keychain is waited for once, not once a route', async () => {
+    let open = 0
+    let most = 0
+    const { send } = scripted([])
+    const { store } = await makeStore(send, {
+      routes: {
+        ...stored(null),
+        read: async () => {
+          open++
+          most = Math.max(most, open)
+          await new Promise((done) => setTimeout(done, 20))
+          open--
+          return null
+        },
+      },
+      accountModels: async () => null,
+    })
+    store.submit(SENTINEL)
+    await waitFor(store, (s) => notices(s).length > 0)
+    expect(most).toBe(ROUTES.filter((r) => r.kind === 'key').length)
+  })
+
+  test('is sent, masked as before, once a way is set up', async () => {
+    const { send, bodies } = scripted([[reply('ok')]])
+    const { store } = await makeStore(send, {
+      routes: stored(OTHER_KEY),
+      accountModels: async () => null,
+      secrets: () => [SENTINEL],
+    })
+    store.submit(SENTINEL)
+    await until(() => bodies.length === 1)
+    expect(JSON.stringify(bodies[0])).not.toContain(HEAD)
+    expect(notices(store.get())).toEqual([])
+  })
+
+  test('is sent when someone is signed in', async () => {
+    const { send, bodies } = scripted([[reply('ok')]])
+    const { store } = await makeStore(send, { routes: stored(null), accountModels: async () => [] })
+    store.submit(SENTINEL)
+    await until(() => bodies.length === 1)
+  })
+})
+
+describe('a wrong key', () => {
+  const SENTINEL = `sk-ant-sentinel-${'Z9'.repeat(20)}4f2a`
+  const HEAD = SENTINEL.slice(0, -4)
+  const fails = (status: number) => async () => {
+    throw new ResponsesError(
+      `Request failed (${status})`,
+      status,
+      JSON.stringify({ error: { message: `invalid x-api-key ${SENTINEL}` } }),
+    )
+  }
+
+  test('a 401 from a key route says who refused and what to do, and none of the provider’s words', async () => {
+    const { store } = await makeStore(fails(401), {
+      model: 'anthropic/claude-haiku-5-5',
+      account: {} as never,
+      sendFor: () => ({ send: fails(401), from: 'store' }),
+    })
+    await run(store, 'go')
+    expect(notices(store.get()).at(-1)).toBe(
+      'Anthropic refused the key (401). /login replaces it. The work so far is saved.',
+    )
+    expect(JSON.stringify(store.get().items)).not.toContain('invalid x-api-key')
+    expect(JSON.stringify(store.get().items)).not.toContain(HEAD)
+  })
+
+  test('with no /login offered the line offers none', async () => {
+    const { store } = await makeStore(fails(401), {
+      model: 'anthropic/claude-haiku-5-5',
+      sendFor: () => ({ send: fails(401), from: 'store' }),
+    })
+    await run(store, 'go')
+    expect(notices(store.get()).at(-1)).toBe(
+      'Anthropic refused the key (401). The work so far is saved.',
+    )
+  })
+
+  test('names the variable when the key came from the environment', async () => {
+    const { store } = await makeStore(fails(403), {
+      model: 'openai/gpt-x',
+      account: {} as never,
+      sendFor: () => ({ send: fails(403), from: 'env' }),
+    })
+    await run(store, 'go')
+    expect(notices(store.get()).at(-1)).toBe(
+      'OpenAI refused the key (403). The key is OPENAI_API_KEY in your environment: fix it there, or /login saves another. The work so far is saved.',
+    )
+  })
+
+  test('a 401 from Polytrope and a 500 from a key route keep today’s lines', async () => {
+    const { store } = await makeStore(fails(500), {
+      model: 'anthropic/claude-haiku-5-5',
+      sendFor: () => ({ send: fails(500), from: 'store' }),
+    })
+    await run(store, 'go')
+    expect(notices(store.get()).at(-1)).toContain('Request failed (500)')
+    expect(notices(store.get()).at(-1)).not.toContain('refused the key')
+    const p = await makeStore(fails(401), { model: 'polytrope/anthropic/claude-haiku-5.5' })
+    await run(p.store, 'go')
+    expect(notices(p.store.get()).at(-1)).toBe(
+      `Request failed (401): invalid x-api-key ${SENTINEL}. The work so far is saved; say go on to try again.`,
+    )
+  })
+})
+
+describe('trusting a folder', () => {
+  // Loaded once the store and its commands are, so the commands' stand-in above stays in place.
+  const folderTrust: typeof import('../../src/tui/index.js').folderTrust = async (...a) =>
+    (await import('../../src/tui/index.js')).folderTrust(...a)
+  const startQuestions: typeof import('../../src/tui/index.js').startQuestions = (...a) =>
+    void import('../../src/tui/index.js').then((m) => m.startQuestions(...a))
+  /** The folder as the question shows it. */
+  const shown = (dir: string) =>
+    dir.startsWith(`${homedir()}/`) ? `~${dir.slice(homedir().length)}` : dir
+  /** The answer as cli.ts hands it: read from the folder's permissions file, written there. */
+  const recorded = async () => {
+    const permissions = await openPermissions(home, work)
+    return { now: permissions.trusted, set: (value: boolean) => permissions.setTrusted(value) }
+  }
+  const trustPicker = (store: { get(): State; subscribe(l: () => void): () => void }) =>
+    waitFor(store as never, (s: State) => (s.picker?.kind === 'trust' ? s.picker : undefined))
+  const asked = (body: Json | undefined) => String(body?.instructions)
+
+  test('/btw and /compact first in a folder not trusted store no folder file', async () => {
+    await writeFile(join(work, 'AGENTS.md'), 'Rule one.')
+    const { send, bodies } = scripted([
+      [reply('An aside.')],
+      [reply('first answer')],
+      [reply('second answer')],
+      [reply('Summary: two questions were asked.')],
+    ])
+    vi.mocked(runTurn).mockClear()
+    const { store, session } = await makeStore(send, { trust: { now: false, set: vi.fn() } })
+    store.submit('/btw what is here?')
+    await waitFor(store, (s) => s.items.some((i) => i.kind === 'aside'))
+    await run(store, 'first question')
+    await run(store, 'second question')
+    await run(store, '/compact')
+    expect(bodies).toHaveLength(4)
+    expect(vi.mocked(runTurn).mock.calls.map(([o]) => o.folderFiles)).toEqual([
+      false,
+      false,
+      false,
+      false,
+    ])
+    for (const body of bodies) expect(asked(body)).not.toContain('Rule one.')
+    expect(session.instructions).not.toContain('Rule one.')
+  })
+
+  test('asks once, with the spec’s words, and remembers yes', async () => {
+    await writeFile(join(work, 'AGENTS.md'), 'Rule one.')
+    const { send, bodies } = scripted([[reply('one')], [reply('two')]])
+    const { store } = await makeStore(send, { trust: await recorded() })
+    expect(store.get().folder).toEqual({ trusted: false })
+    const done = store.askTrust()
+    const picker = await trustPicker(store)
+    expect(picker.title).toBe(`Do you trust this folder?   ${shown(work)}`)
+    expect(picker.body).toEqual([
+      'Stellarator reads AGENTS.md and the files here, and the agent acts on what they say.',
+    ])
+    expect(picker.rows.map((r) => [r.label, r.detail])).toEqual([
+      ['Yes, I trust it', 'remembered for this folder'],
+      ['No', 'open it in Ask, without its instruction files'],
+    ])
+    store.pick(picker.rows[0]?.id ?? null)
+    await done
+    expect(store.get().folder.trusted).toBe(true)
+    expect((await openPermissions(home, work)).trusted).toBe(true)
+    await run(store, 'first question')
+    expect(asked(bodies[0])).toContain('Rule one.')
+    // Once: asked again, nothing opens.
+    await store.askTrust()
+    expect(store.get().picker).toBeNull()
+    // The next start reads the answer and asks nothing.
+    const next = await makeStore(send, { trust: await recorded() })
+    await next.store.askTrust()
+    expect(next.store.get().picker).toBeNull()
+    expect(next.store.get().folder.trusted).toBe(true)
+  })
+
+  test('no opens the folder in Ask without its files, and is remembered', async () => {
+    await writeFile(join(work, 'AGENTS.md'), 'Rule one.')
+    const { send, bodies } = scripted([[reply('one')]])
+    const { store } = await makeStore(send, { trust: await recorded() })
+    const done = store.askTrust()
+    const picker = await trustPicker(store)
+    store.pick(picker.rows[1]?.id ?? null)
+    await done
+    expect(store.get().folder.trusted).toBe(false)
+    expect((await openPermissions(home, work)).trusted).toBe(false)
+    await run(store, 'first question')
+    expect(asked(bodies[0])).not.toContain('Rule one.')
+    const next = await makeStore(send, { trust: await recorded() })
+    await next.store.askTrust()
+    expect(next.store.get().picker).toBeNull()
+    expect(next.store.get().folder.trusted).toBe(false)
+  })
+
+  test('esc is no answer: nothing is written and the next start asks again', async () => {
+    await writeFile(join(work, 'AGENTS.md'), 'Rule one.')
+    const { send, bodies } = scripted([[reply('one')]])
+    const trust = await recorded()
+    const set = vi.fn(trust.set)
+    const { store } = await makeStore(send, { trust: { ...trust, set } })
+    const done = store.askTrust()
+    await trustPicker(store)
+    store.pick(null)
+    await done
+    expect(set).not.toHaveBeenCalled()
+    expect((await openPermissions(home, work)).trusted).toBeUndefined()
+    expect(store.get().folder.trusted).toBe(false)
+    await run(store, 'first question')
+    expect(asked(bodies[0])).not.toContain('Rule one.')
+    const next = await makeStore(send, { trust: await recorded() })
+    void next.store.askTrust()
+    await trustPicker(next.store)
+  })
+
+  test('a folder with sessions from before is trusted without asking', async () => {
+    const old = await openSession({ home, cwd: work })
+    await writeFile(join(old.dir, 'meta.json'), JSON.stringify({ cwd: work }))
+    await old.close()
+    const trust = await folderTrust(home, work)
+    expect(trust.now).toBe(true)
+    expect((await openPermissions(home, work)).trusted).toBe(true)
+  })
+
+  test('a folder whose only session this version made is still asked', async () => {
+    // As a -p run leaves it.
+    await (await openSession({ home, cwd: work })).close()
+    const trust = await folderTrust(home, work)
+    expect(trust.now).toBeUndefined()
+    expect((await openPermissions(home, work)).trusted).toBeUndefined()
+    // A recorded answer is read as it is, and set writes it.
+    await trust.set(false)
+    expect((await folderTrust(home, work)).now).toBe(false)
+  })
+
+  const wideFolder = (wide: Wide) => async (): Promise<Containment> =>
+    ({
+      sandbox: { platform: 'bwrap' },
+      folder: { wide },
+      folders: () => [],
+      turn: () => {
+        throw new Error('no turn in this test')
+      },
+      remembered: () => ({ hosts: [], commands: [], writes: [], reads: [], folders: [] }),
+      forget: async () => {},
+      close: async () => {},
+    }) as unknown as Containment
+
+  test('the wide question says what is different, and Leave quits', async () => {
+    const set = vi.fn(async () => {})
+    const { store } = await makeStore(scripted([]).send, {
+      trust: { now: undefined, set },
+      contain: wideFolder('home'),
+    })
+    const done = store.askTrust()
+    const picker = await trustPicker(store)
+    expect(picker.title).toBe('This is your home folder.')
+    expect(picker.body).toEqual([
+      'Commands can read it but cannot change it, and each edit asks first.',
+      'An "always" for a command works only in a folder you add with /add-dir.',
+      'To work on a project, add its folder: /add-dir ~/code/app',
+      'or start Stellarator in that folder.',
+    ])
+    expect(picker.rows.map((r) => [r.label, r.detail])).toEqual([
+      ['Go on here', 'remembered for this folder'],
+      ['Leave', ''],
+    ])
+    expect(store.get().folder.wide).toBe('home')
+    store.pick(picker.rows[1]?.id ?? null)
+    await done
+    await waitFor(store, (s) => s.exited)
+    expect(set).not.toHaveBeenCalled()
+    // Go on here is a yes.
+    const other = await makeStore(scripted([]).send, {
+      trust: { now: undefined, set },
+      contain: wideFolder('home'),
+    })
+    const again = other.store.askTrust()
+    other.store.pick((await trustPicker(other.store)).rows[0]?.id ?? null)
+    await again
+    expect(set).toHaveBeenCalledWith(true)
+    expect(other.store.get().folder.trusted).toBe(true)
+  })
+
+  test.each([
+    ['holds-home', 'This folder holds your home folder.'],
+    ['keys', 'This folder holds a place where keys and passwords are kept.'],
+    ['repos', 'This folder holds more than 200 git repositories.'],
+  ] as const)('a wide folder that %s is named in the title', async (wide, title) => {
+    const { store } = await makeStore(scripted([]).send, {
+      trust: { now: undefined, set: async () => {} },
+      contain: wideFolder(wide),
+    })
+    void store.askTrust()
+    expect((await trustPicker(store)).title).toBe(title)
+  })
+
+  test('where nothing holds the wide folder, its question says what is true instead', async () => {
+    const unheld = async (o: Partial<Options>) => {
+      const { store } = await makeStore(scripted([]).send, {
+        trust: { now: undefined, set: async () => {} },
+        ...o,
+      })
+      void store.askTrust()
+      return (await trustPicker(store)).body
+    }
+    const rest = [
+      'An "always" for a command works only in a folder you add with /add-dir.',
+      'To work on a project, add its folder: /add-dir ~/code/app',
+      'or start Stellarator in that folder.',
+    ]
+    expect(
+      await unheld({
+        contain: async () =>
+          ({
+            ...(await wideFolder('home')()),
+            sandbox: { unavailable: 'bubblewrap is not installed' },
+          }) as Containment,
+      }),
+    ).toEqual([
+      'The sandbox cannot run here: each command and each edit asks first, and a command you allow can change it.',
+      ...rest,
+    ])
+    expect(await unheld({ contain: wideFolder('home'), mode: 'full' })).toEqual([
+      '"Go on here" turns Full access on: commands run with your rights and can change it, and nothing asks.',
+      ...rest,
+    ])
+  })
+
+  test('a store given no answer to ask loads the files, and asks nothing', async () => {
+    await writeFile(join(work, 'AGENTS.md'), 'Rule one.')
+    const { send, bodies } = scripted([[reply('one')]])
+    const { store } = await makeStore(send)
+    expect(store.get().folder.trusted).toBe(true)
+    await store.askTrust()
+    expect(store.get().picker).toBeNull()
+    await run(store, 'first question')
+    expect(asked(bodies[0])).toContain('Rule one.')
+  })
+
+  test('the first run, then the trust question, each get their own answer', async () => {
+    const set = vi.fn(async () => {})
+    // No key and no keychain: the first run's welcome, which esc closes.
+    const routes: NonNullable<Options['routes']> = {
+      read: async () => null,
+      save: async () => 'keychain',
+      remove: async () => [],
+      where: () => 'keychain',
+      env: {},
+      keychain: true,
+      note: () => {},
+      fetch: (async () => new Response('{}')) as typeof fetch,
+    }
+    const { store } = await makeStore(scripted([]).send, { trust: { now: undefined, set }, routes })
+    startQuestions(store, { firstRun: true })
+    await waitFor(store, (s) => s.picker?.kind === 'welcome')
+    // The trust question waits for the first run: it does not take the welcome's place.
+    await new Promise((resolve) => setTimeout(resolve, 50))
+    expect(store.get().picker?.kind).toBe('welcome')
+    store.pick(null)
+    const picker = await trustPicker(store)
+    store.pick(picker.rows[0]?.id ?? null)
+    await waitFor(store, (s) => s.folder.trusted)
+    expect(set).toHaveBeenCalledWith(true)
+  })
+
+  test('resume with no id opens the session list once the trust question closes', async () => {
+    const { send } = scripted([[reply('one')]])
+    const earlier = await makeStore(send)
+    await run(earlier.store, 'an earlier question')
+    const { store } = await makeStore(send, { trust: { now: undefined, set: async () => {} } })
+    startQuestions(store, { pickSession: true })
+    const picker = await trustPicker(store)
+    store.pick(picker.rows[1]?.id ?? null)
+    await waitFor(store, (s) => s.picker?.kind === 'resume')
+  })
+})
+
+// ---- Ask and Auto ----
+
+describe('the mode: Ask and Auto', () => {
+  const sandbox = (): Containment => ({
+    sandbox: { platform: 'bwrap' },
+    turn: () => {
+      throw new Error('no turn in this test')
+    },
+    remembered: () => ({ hosts: [], commands: [], writes: [], reads: [], folders: [] }),
+    forget: async () => {},
+    close: async () => {},
+  })
+  const cannotRun = (): Containment => ({ ...sandbox(), sandbox: { unavailable: 'no bubblewrap' } })
+  const on = async (o: Partial<Options> = {}) => {
+    const made = await makeStore(scripted([]).send, { contain: async () => sandbox(), ...o })
+    await waitFor(made.store, (s) => s.header.sandbox === 'on')
+    return made.store
+  }
+  const lines = (s: State) => notices(s)
+  const autos = (s: State) => s.items.flatMap((i) => (i.kind === 'auto' ? [i] : []))
+
+  test('a store opens in Ask', async () => {
+    const store = await on()
+    expect(store.get().status).toMatchObject({ mode: 'ask', full: false, turnFull: null })
+  })
+
+  test('Ask and Auto leave the spec’s lines, each one an item', async () => {
+    const store = await on()
+    store.setMode('auto', 'local')
+    expect(store.get().status.mode).toBe('auto')
+    expect(lines(store.get()).slice(-2)).toEqual([
+      '● Auto. Nothing asks: new sites are reached and .env files are read.',
+      '  What would leave the sandbox is refused and shown. shift+tab for Ask.',
+    ])
+    store.setMode('ask', 'local')
+    expect(store.get().status.mode).toBe('ask')
+    expect(lines(store.get()).at(-1)).toBe(
+      '● Ask. What steps outside the sandbox asks first. shift+tab for Auto.',
+    )
+  })
+
+  test('Auto is refused with no sandbox, with its line', async () => {
+    const { store } = await makeStore(scripted([]).send)
+    store.setMode('auto', 'local')
+    expect(store.get().status.mode).toBe('ask')
+    expect(lines(store.get()).at(-1)).toBe(
+      'Auto needs the sandbox, which cannot run here: the sandbox is off.',
+    )
+  })
+
+  test('Auto is refused in a folder not trusted, with its line', async () => {
+    const store = await on({ trust: { now: false, set: vi.fn() } })
+    store.setMode('auto', 'local')
+    expect(store.get().status.mode).toBe('ask')
+    expect(lines(store.get()).at(-1)).toBe(
+      'Auto is for folders you trust. /permissions trusts this one.',
+    )
+  })
+
+  test('a start in Auto falls to Ask when the sandbox cannot run', async () => {
+    const opened = gate()
+    const { store } = await makeStore(scripted([]).send, {
+      mode: 'auto',
+      contain: async () => {
+        await opened.promise
+        return cannotRun()
+      },
+    })
+    expect(store.get().status.mode).toBe('auto')
+    opened.open()
+    await waitFor(store, (s) => s.header.sandbox === 'unavailable')
+    expect(store.get().status.mode).toBe('ask')
+    expect(lines(store.get()).at(-1)).toBe(
+      'Auto needs the sandbox, which cannot run here: no bubblewrap.',
+    )
+  })
+
+  test('a start in Auto where the folder was answered No stays in Ask and says why', async () => {
+    const { store } = await makeStore(scripted([]).send, {
+      mode: 'auto',
+      contain: async () => sandbox(),
+      trust: { now: false, set: vi.fn() },
+    })
+    expect(store.get().status.mode).toBe('ask')
+    expect(lines(store.get())).toContain(
+      'Auto is for folders you trust. /permissions trusts this one.',
+    )
+  })
+
+  test('a start in Auto in a folder not answered gets Auto when the person says yes', async () => {
+    const { store } = await makeStore(scripted([]).send, {
+      mode: 'auto',
+      contain: async () => sandbox(),
+      trust: { now: undefined, set: async () => {} },
+    })
+    expect(store.get().status.mode).toBe('ask')
+    expect(lines(store.get())).toEqual([])
+    void store.askTrust()
+    const picker = await waitFor(store, (s) => (s.picker?.kind === 'trust' ? s.picker : undefined))
+    store.pick(picker.rows[0]?.id ?? null)
+    await waitFor(store, (s) => s.status.mode === 'auto')
+  })
+
+  test('config.mode "full" starts in Ask', async () => {
+    const { startMode } = await import('../../src/safety/mode.js')
+    await writeFile(join(home, 'config.json'), JSON.stringify({ mode: 'full' }))
+    const store = await on({ mode: startMode(home) })
+    expect(store.get().status.mode).toBe('ask')
+  })
+
+  test('in Auto a request is answered with no card and leaves its entry', async () => {
+    const store = await on({ mode: 'auto' })
+    const answer = await store.asker.ask(
+      request('api.github.com:443'),
+      new AbortController().signal,
+    )
+    expect(answer).toBe('once')
+    expect(store.get().card).toBeNull()
+    expect(autos(store.get())).toEqual([
+      { kind: 'auto', ok: true, title: 'reach api.github.com:443', lines: [] },
+    ])
+  })
+
+  test('a refusal in Auto is an item with what to do, and the model is told the same', async () => {
+    const store = await on({ mode: 'auto' })
+    const asked: AskRequest = {
+      ...request('w1', ['once', 'no']),
+      kind: 'write_outside',
+      target: '/etc/x',
+    }
+    expect(await store.asker.ask(asked, new AbortController().signal)).toBe('no')
+    expect(store.get().card).toBeNull()
+    const [entry] = autos(store.get())
+    expect(entry).toMatchObject({ ok: false, title: 'write /etc/x' })
+    expect(entry?.lines[0]).toBe('It is outside this folder and the folders you added.')
+    expect(store.asker.refusal?.('w1')?.message).toBe(entry?.lines[0])
+    // Read once.
+    expect(store.asker.refusal?.('w1')).toBeUndefined()
+  })
+
+  test('a refusal in Auto names the person’s home folder ~, not Stellarator’s', async () => {
+    const store = await on({ mode: 'auto' })
+    const at = async (id: string, target: string) => {
+      const asked: AskRequest = { ...request(id, ['once', 'no']), kind: 'write_outside', target }
+      await store.asker.ask(asked, new AbortController().signal)
+      return autos(store.get()).at(-1)?.title
+    }
+    expect(await at('h1', join(homedir(), 'notes', 'x'))).toBe('write ~/notes/x')
+    // Stellarator's own folder is not ~: its path shows as it is, not as a ~/permissions that does not exist.
+    expect(await at('h2', join(home, 'permissions', 'x.json'))).not.toBe(
+      'write ~/permissions/x.json',
+    )
+  })
+
+  test('a hard refusal in Auto is an item too, and in Ask nothing is shown', async () => {
+    const store = await on()
+    store.asker.refused?.('read', '/opt/keys/id', 'where credentials are kept')
+    expect(autos(store.get())).toEqual([])
+    store.setMode('auto', 'local')
+    store.asker.refused?.('read', '/opt/keys/id', 'where credentials are kept')
+    expect(autos(store.get())).toMatchObject([{ ok: false, title: 'read /opt/keys/id' }])
+  })
+
+  test('a switch to Ask counts from the next request of the running turn', async () => {
+    const store = await on({ mode: 'auto' })
+    const signal = new AbortController().signal
+    expect(await store.asker.ask(request('a.example'), signal)).toBe('once')
+    store.setMode('ask', 'local')
+    const second = store.asker.ask(request('b.example'), signal)
+    expect(store.get().card?.id).toBe('b.example')
+    store.answer('no')
+    expect(await second).toBe('no')
+    // What Auto left unread is not the words of this person's no.
+    expect(store.asker.refusal?.('b.example')).toBeUndefined()
+  })
+
+  test.skipIf(!bwrap && !REQUIRED)(
+    'Auto in plan mode shows no entry for a site it never reached, and no card',
+    async () => {
+      const command = `curl -s -m 5 https://new.example.invalid/ ; echo tried`
+      const { send, bodies } = scripted([[call('bash', { command })], [reply('done')]])
+      const { store } = await makeStore(send, { contain, mode: 'auto' })
+      await run(store, '/plan')
+      await run(store, 'go')
+      expect(inputOf(bodies[1])).toContain('tried')
+      expect(autos(store.get())).toEqual([])
+      expect(store.get().items.some((i) => i.kind === 'card')).toBe(false)
+    },
+  )
+
+  test('a remote origin can set Ask, Auto only when the machine allows it', async () => {
+    const store = await on()
+    store.setMode('auto', 'remote')
+    expect(store.get().status.mode).toBe('ask')
+    expect(lines(store.get()).at(-1)).toBe(
+      'Auto cannot be turned on from another device on this machine.',
+    )
+    const allowed = await on({ remoteAuto: true })
+    allowed.setMode('auto', 'remote')
+    expect(allowed.get().status.mode).toBe('auto')
+    allowed.setMode('ask', 'remote')
+    expect(allowed.get().status.mode).toBe('ask')
+  })
+
+  test('a command carries its origin; from another device a command is text and runs nothing', async () => {
+    const seen: string[] = []
+    opened.run = async (ctx) => {
+      seen.push(ctx.origin)
+    }
+    try {
+      const { send, bodies } = scripted([[reply('text, not a command')]])
+      const { store } = await makeStore(send)
+      store.submitRemote('iPhone', '/theme')
+      await waitFor(store, (s) => texts(s).includes('text, not a command') && !s.busy)
+      expect(inputOf(bodies[0])).toContain('/theme')
+      store.submit('/theme')
+      await until(() => seen.length === 1)
+      expect(seen).toEqual(['local'])
+    } finally {
+      opened.run = null
+    }
+  })
+
+  test('piped input cannot switch to Auto, but a start by flag is judged as a flag', async () => {
+    const store = await on({ piped: true })
+    store.setMode('auto', 'local')
+    expect(store.get().status.mode).toBe('ask')
+    expect(lines(store.get()).at(-1)).toBe('The mode comes from --mode when input is piped.')
+    const flagged = await on({ piped: true, mode: 'auto' })
+    expect(flagged.get().status.mode).toBe('auto')
+  })
+
+  test('the demo offers no modes', async () => {
+    const { store } = await makeStore(scripted([]).send, { demo: true, throwaway: true })
+    store.setMode('auto', 'local')
+    expect(store.get().status.mode).toBe('ask')
+    expect(lines(store.get()).at(-1)).toBe('Modes are not offered in the demo.')
+  })
+})
+
+// ---- Full access ----
+
+describe('Full access', () => {
+  const TITLE = 'Turn on Full access?'
+  const BODY = [
+    'The sandbox goes off. Commands run with your rights: they can read your keys',
+    'and password stores, change or delete any file you can, and reach any address.',
+    'Nothing asks. It lasts until you switch back or leave, and is never remembered.',
+  ]
+  const ON = '● Full access. The sandbox is off and nothing asks. shift+tab for Ask.'
+  const ASK = '● Ask. What steps outside the sandbox asks first. shift+tab for Auto.'
+  const UNTRUSTED = 'Full access is for folders you trust. /permissions trusts this one.'
+  const fake = (o: Partial<Containment> = {}): Containment =>
+    ({
+      sandbox: { platform: 'bwrap' },
+      folder: {},
+      folders: () => [],
+      turn: () => {
+        throw new Error('no turn in this test')
+      },
+      remembered: () => ({ hosts: [], commands: [], writes: [], reads: [], folders: [] }),
+      forget: async () => {},
+      close: async () => {},
+      ...o,
+    }) as unknown as Containment
+  /** A store with the real containment: where bubblewrap cannot run, commands ask, and the turns here run none. */
+  const on = async (send: Send = scripted([]).send, o: Partial<Options> = {}) => {
+    const made = await makeStore(send, { contain, ...o })
+    await waitFor(made.store, (s) => s.header.sandbox !== 'starting')
+    return made
+  }
+  const lines = (s: State) => notices(s)
+  /** Opens the card and answers it y, once its card is up. */
+  const turnOn = async (store: Awaited<ReturnType<typeof on>>['store']) => {
+    store.setMode('full', 'local')
+    await waitFor(store, (s) => s.card?.kind === 'confirm')
+    store.answer('once')
+    await waitFor(store, (s) => s.status.full)
+  }
+  /** The containment each turn was given, in order. */
+  const given = () =>
+    vi.mocked(runTurn).mock.calls.map(([o]) => (o.containment === null ? null : 'contained'))
+
+  test('Full access needs y on its card, each time', async () => {
+    const { store } = await on()
+    store.setMode('full', 'local')
+    const card = await waitFor(store, (s) => s.card)
+    expect(card).toMatchObject({
+      kind: 'confirm',
+      title: TITLE,
+      details: BODY,
+      keys: 'y turn it on · n stay in ask',
+      piped: 'Full access is not turned on from piped input. Start with --mode full.',
+      sources: [],
+      options: ['once', 'no'],
+    })
+    store.answer('no')
+    await waitFor(store, (s) => s.card === null)
+    expect(store.get().status.full).toBe(false)
+    // Never remembered: the next time asks again.
+    store.setMode('full', 'local')
+    await waitFor(store, (s) => s.card?.kind === 'confirm')
+    store.answer('once')
+    await waitFor(store, (s) => s.status.full)
+    expect(store.get().status.mode).toBe('ask')
+    expect(lines(store.get()).at(-1)).toBe(ON)
+  })
+
+  test('Full access is refused in a folder not trusted, with no card', async () => {
+    const { store } = await on(scripted([]).send, { trust: { now: false, set: vi.fn() } })
+    store.setMode('full', 'local')
+    expect(store.get().card).toBeNull()
+    expect(store.get().status.full).toBe(false)
+    expect(lines(store.get()).at(-1)).toBe(UNTRUSTED)
+  })
+
+  test('leaving Full access by name goes to Ask, or to Auto, each with its line', async () => {
+    const { store } = await on()
+    await turnOn(store)
+    store.setMode('ask', 'local')
+    expect(store.get().status).toMatchObject({ full: false, mode: 'ask' })
+    expect(lines(store.get()).at(-1)).toBe(ASK)
+    await turnOn(store)
+    store.setMode('auto', 'local')
+    expect(store.get().status).toMatchObject({ full: false, mode: 'auto' })
+    expect(lines(store.get()).slice(-2)).toEqual([
+      '● Auto. Nothing asks: new sites are reached and .env files are read.',
+      '  What would leave the sandbox is refused and shown. shift+tab for Ask.',
+    ])
+  })
+
+  test('a turn started in Full access has no containment; the next after leaving has', async () => {
+    vi.mocked(runTurn).mockClear()
+    const { store } = await on(scripted([[reply('one')], [reply('two')]]).send)
+    await turnOn(store)
+    await run(store, 'first')
+    expect(texts(store.get())).toContain('one')
+    store.setMode('ask', 'local')
+    await run(store, 'second')
+    expect(given()).toEqual([null, 'contained'])
+  })
+
+  test('the stated limit: in Full access a command that names Stellarator runs, and nothing asks', async () => {
+    // Full access is the person letting every command run outside the sandbox, at the terminal only: the
+    // containment that makes such a command ask is not there (SECURITY.md).
+    const bin = join(home, 'bin')
+    const marker = join(home, 'ran')
+    mkdirSync(bin, { recursive: true })
+    writeFileSync(
+      join(bin, 'stellarator'),
+      `#!/bin/sh\necho "$* \${STELLARATOR_SESSION-unset}" > ${marker}\n`,
+      { mode: 0o755 },
+    )
+    const saved = process.env.PATH
+    process.env.PATH = `${bin}:${saved}`
+    try {
+      const { store } = await on(
+        scripted([
+          [
+            call('bash', {
+              command: 'env -u STELLARATOR_SESSION stellarator machine folders add /',
+            }),
+          ],
+          [reply('done')],
+        ]).send,
+      )
+      await turnOn(store)
+      await run(store, 'go')
+      expect(readFileSync(marker, 'utf8')).toBe('machine folders add / unset\n')
+      // The only card was the one that turned Full access on.
+      expect(store.get().items.flatMap((i) => (i.kind === 'card' ? [i.request.kind] : []))).toEqual(
+        ['confirm'],
+      )
+      expect(store.get().card).toBeNull()
+    } finally {
+      process.env.PATH = saved
+    }
+  })
+
+  // The pin's other half, with the real command and a terminal of its own (`script -c` is Linux's): the
+  // command's own refusals (no terminal, the session's marker) are all that is left in Full access, and a
+  // command can get round both. So a folder is approved.
+  test.skipIf(process.platform !== 'linux')(
+    'the stated limit with a terminal of its own: in Full access the real stellarator machine folders add approves the folder',
+    { timeout: 30_000 },
+    async () => {
+      const machineHome = join(home, 'machine-home')
+      const folder = await realpath(await mkdtemp(join(tmpdir(), 'st-full-approved-')))
+      const cli = `node --import ${import.meta.resolve('tsx')} ${fileURLToPath(new URL('../../src/cli.ts', import.meta.url))}`
+      try {
+        const { store } = await on(
+          scripted([
+            [
+              call('bash', {
+                command: `env -u STELLARATOR_SESSION script -qec "STELLARATOR_HOME=${machineHome} STELLARATOR_KEYCHAIN=off ${cli} machine folders add ${folder}" /dev/null < /dev/null`,
+                wait_sec: 20,
+              }),
+            ],
+            [reply('done')],
+          ]).send,
+        )
+        await turnOn(store)
+        await run(store, 'go')
+        expect(readConfig(machineHome).folders).toEqual([folder])
+        expect(
+          store.get().items.flatMap((i) => (i.kind === 'card' ? [i.request.kind] : [])),
+        ).toEqual(['confirm'])
+      } finally {
+        await rm(folder, { recursive: true, force: true })
+      }
+    },
+  )
+
+  test('leaving during a turn keeps full access until it ends', async () => {
+    const held = gate()
+    const { store } = await on(scripted([{ output: [reply('done')], hold: held.promise }]).send)
+    await turnOn(store)
+    store.submit('go')
+    await waitFor(store, (s) => s.status.turnFull === true)
+    store.setMode('ask', 'local')
+    expect(store.get().status).toMatchObject({ full: false, turnFull: true, mode: 'ask' })
+    expect(lines(store.get()).at(-1)).toBe(
+      '● Ask, from the next turn. This turn stays in Full access until it ends.',
+    )
+    held.open()
+    await waitFor(store, (s) => !s.busy)
+    expect(store.get().status.turnFull).toBeNull()
+  })
+
+  test('entering during a turn leaves that turn sandboxed', async () => {
+    vi.mocked(runTurn).mockClear()
+    const held = gate()
+    const { store } = await on(scripted([{ output: [reply('done')], hold: held.promise }]).send)
+    store.submit('go')
+    await waitFor(store, (s) => s.status.turnFull === false)
+    await until(() => given().length === 1)
+    await turnOn(store)
+    expect(store.get().status).toMatchObject({ full: true, turnFull: false })
+    expect(lines(store.get()).at(-1)).toBe(
+      '● Full access, from the next turn. This turn stays in the sandbox until it ends.',
+    )
+    expect(given()).toEqual(['contained'])
+    held.open()
+    await waitFor(store, (s) => !s.busy)
+  })
+
+  test('a remote origin can never set Full access', async () => {
+    const { send, bodies } = scripted([[reply('only text')], [reply('only text again')]])
+    const { store } = await on(send)
+    store.setMode('full', 'remote')
+    expect(store.get().card).toBeNull()
+    expect(store.get().status.full).toBe(false)
+    expect(lines(store.get()).at(-1)).toBe('Full access cannot be turned on from another device.')
+    // From another device /permissions is text to the model: no card, no picker, no mode.
+    for (const text of ['/permissions full', '/permissions auto']) {
+      store.submitRemote('iPhone', text)
+      await waitFor(store, (s) => !s.busy && s.queue.length === 0)
+    }
+    expect(inputOf(bodies[0])).toContain('/permissions full')
+    expect(inputOf(bodies[1])).toContain('/permissions auto')
+    expect(store.get().card).toBeNull()
+    expect(store.get().picker).toBeNull()
+    expect(store.get().status).toMatchObject({ mode: 'ask', full: false })
+  })
+
+  test('nothing from a remote origin answers the card', async () => {
+    const { store } = await on(scripted([[reply('a message, not an answer')]]).send)
+    store.setMode('full', 'local')
+    const card = await waitFor(store, (s) => s.card)
+    expect(card.kind).toBe('confirm')
+    store.submitRemote('iPhone', 'y')
+    await waitFor(store, (s) => texts(s).includes('a message, not an answer'))
+    expect(store.answerRemote(store.get().cardSeq, 'once')).toBe(false)
+    expect(store.get().card?.kind).toBe('confirm')
+    expect(store.get().status.full).toBe(false)
+    // At the terminal it is answered.
+    store.answer('once')
+    await waitFor(store, (s) => s.status.full)
+  })
+
+  test('a ! command from another device does not run, and says why', async () => {
+    const { store } = await on()
+    const made = join(work, 'from-afar.txt')
+    expect(store.submitRemote('iPhone', `!touch ${made}`)).toBe(false)
+    await waitFor(store, (s) => lines(s).at(-1) === 'A ! command runs only at this terminal.')
+    expect(store.get().busy).toBe(false)
+    expect(existsSync(made)).toBe(false)
+  })
+
+  test("a card answer from another device answers the sandbox's own card", async () => {
+    const { store } = await on()
+    const asked = store.asker.ask(request('api.example'), new AbortController().signal)
+    await waitFor(store, (s) => s.card)
+    const seq = store.get().cardSeq
+    expect(store.answerRemote(seq + 1, 'once')).toBe(false)
+    expect(store.get().card).not.toBeNull()
+    expect(store.answerRemote(seq, 'once')).toBe(true)
+    expect(await asked).toBe('once')
+  })
+
+  test('"always" from another device counts as once: the request goes ahead, and nothing is remembered', async () => {
+    const { store } = await on()
+    const signal = new AbortController().signal
+    const asked = store.asker.ask(request('api.example'), signal)
+    await waitFor(store, (s) => s.card)
+    expect(store.answerRemote(store.get().cardSeq, 'always')).toBe(true)
+    expect(await asked).toBe('once')
+    // A card that offers no "once" (a local address can only be allowed for good) stays open for this terminal.
+    const local = store.asker.ask(request('db.local', ['always', 'no']), signal)
+    await waitFor(store, (s) => (s.card?.id === 'db.local' ? s.card : undefined))
+    expect(store.answerRemote(store.get().cardSeq, 'always')).toBe(false)
+    expect(store.get().card?.id).toBe('db.local')
+    store.answer('no')
+    expect(await local).toBe('no')
+  })
+
+  test('a turn started from afar while in Full access runs with the sandbox, and says so', async () => {
+    vi.mocked(runTurn).mockClear()
+    const { store } = await on(scripted([[reply('from afar')]]).send)
+    await turnOn(store)
+    store.submitRemote('iPhone', 'hi')
+    await waitFor(store, (s) => s.busy)
+    expect(store.get().status.turnFull).toBe(false)
+    await waitFor(store, (s) => !s.busy)
+    expect(given()).toEqual(['contained'])
+    expect(lines(store.get())).toContain(
+      'This turn was started from another device, so it runs in Ask, not in Full access.',
+    )
+    expect(store.get().status.full).toBe(true)
+  })
+
+  test('a message from another device never steers a turn in Full access, nor does enter turn it into one', async () => {
+    vi.mocked(runTurn).mockClear()
+    const held = gate()
+    const { send, bodies } = scripted([
+      { output: [call('bash', { command: 'echo hi' })], hold: held.promise },
+      [reply('one')],
+      [reply('two')],
+    ])
+    const { store } = await on(send)
+    await turnOn(store)
+    store.submit('go')
+    await waitFor(store, (s) => s.status.turnFull === true)
+    store.submitRemote('iPhone', 'from afar')
+    expect(store.get().queue).toMatchObject([{ text: 'from afar', steer: false }])
+    expect(store.steerQueued()).toBe(false)
+    expect(store.get().queue[0]?.steer).toBe(false)
+    held.open()
+    await waitFor(store, (s) => !s.busy && texts(s).includes('two'))
+    // The tool round of the Full access turn took no steer; the message ran in a turn of its own, sandboxed.
+    expect(inputOf(bodies[1])).not.toContain('from afar')
+    expect(inputOf(bodies[2])).toContain('from afar')
+    expect(given()).toEqual([null, 'contained'])
+  })
+
+  test('Full access is in no file', async () => {
+    const { store, session } = await on(scripted([[reply('ok')]]).send)
+    await turnOn(store)
+    await run(store, 'go')
+    const read = async (file: string) => readFile(file, 'utf8').catch(() => '')
+    const permissions = await readdir(join(home, 'permissions')).catch(() => [])
+    const files = [
+      join(home, 'config.json'),
+      join(session.dir, 'meta.json'),
+      ...permissions.map((name) => join(home, 'permissions', name)),
+    ]
+    expect(await read(join(session.dir, 'meta.json'))).not.toBe('')
+    for (const file of files) expect(await read(file)).not.toMatch(/full/i)
+  })
+
+  test('--mode full starts in it with the notice and no card', async () => {
+    const { store } = await on(scripted([]).send, { mode: 'full' })
+    expect(store.get().status.full).toBe(true)
+    expect(store.get().card).toBeNull()
+    expect(store.get().items).toContainEqual({
+      kind: 'notice',
+      tone: 'warn',
+      text: ['Full access is on.', ...BODY].join('\n'),
+    })
+  })
+
+  test('--mode full in a folder not answered waits for the yes, and stays in Ask after a no', async () => {
+    const trustPicker = (store: Awaited<ReturnType<typeof on>>['store']) =>
+      waitFor(store, (s) => (s.picker?.kind === 'trust' ? s.picker : undefined))
+    const yes = (
+      await on(scripted([]).send, {
+        mode: 'full',
+        trust: { now: undefined, set: async () => {} },
+      })
+    ).store
+    expect(yes.get().status.full).toBe(false)
+    expect(lines(yes.get())).toEqual([])
+    void yes.askTrust()
+    yes.pick((await trustPicker(yes)).rows[0]?.id ?? null)
+    await waitFor(yes, (s) => s.status.full)
+
+    const no = (
+      await on(scripted([]).send, {
+        mode: 'full',
+        trust: { now: undefined, set: async () => {} },
+      })
+    ).store
+    void no.askTrust()
+    no.pick((await trustPicker(no)).rows[1]?.id ?? null)
+    await waitFor(no, (s) => lines(s).includes(UNTRUSTED))
+    expect(no.get().status.full).toBe(false)
+
+    // esc is no answer: the start stays in Ask, saying why.
+    const esc = (
+      await on(scripted([]).send, {
+        mode: 'full',
+        trust: { now: undefined, set: async () => {} },
+      })
+    ).store
+    void esc.askTrust()
+    await trustPicker(esc)
+    esc.pick(null)
+    await waitFor(esc, (s) => lines(s).includes(UNTRUSTED))
+    expect(esc.get().status.full).toBe(false)
+  })
+
+  test('in Full access the start says nothing of a sandbox that cannot run', async () => {
+    const { store } = await makeStore(scripted([]).send, {
+      mode: 'full',
+      contain: async () => fake({ sandbox: { unavailable: 'no bubblewrap' } }),
+    })
+    await waitFor(store, (s) => s.header.sandbox === 'unavailable')
+    expect(store.get().status.full).toBe(true)
+    expect(lines(store.get()).some((l) => l.startsWith('The sandbox cannot run here'))).toBe(false)
+  })
+
+  test('the line of a switch back counts the jobs still outside the sandbox', async () => {
+    const { store } = await on(
+      scripted([[call('bash', { command: 'sleep 30', wait_sec: 1 })], [reply('started')]]).send,
+    )
+    await turnOn(store)
+    await run(store, 'go')
+    await waitFor(store, (s) => s.status.jobs === 1)
+    store.setMode('ask', 'local')
+    expect(lines(store.get()).at(-1)).toBe(
+      `${ASK} 1 job started in Full access still runs outside the sandbox.`,
+    )
+  })
+
+  test.skipIf(!bwrap && !REQUIRED)(
+    'a job keeps how it started across a switch, both ways',
+    async () => {
+      let ctx: import('../../src/tui/store.js').CommandContext | undefined
+      opened.run = async (c) => {
+        ctx = c
+      }
+      try {
+        const { send } = scripted([
+          [call('bash', { command: 'sleep 30', wait_sec: 1 })],
+          [reply('started')],
+          [call('bash', { command: 'sleep 31', wait_sec: 1 })],
+          [reply('started')],
+        ])
+        const { store } = await makeStore(send, { contain })
+        await waitFor(store, (s) => s.header.sandbox === 'on')
+        await run(store, 'go')
+        await turnOn(store)
+        await run(store, 'go again')
+        store.submit('/theme')
+        await until(() => ctx !== undefined)
+        expect(ctx?.jobs().map((j) => [j.command, j.sandboxed])).toEqual([
+          ['sleep 30', true],
+          ['sleep 31', false],
+        ])
+        // Only the one started in Full access is counted on the way back.
+        store.setMode('ask', 'local')
+        expect(lines(store.get()).at(-1)).toBe(
+          `${ASK} 1 job started in Full access still runs outside the sandbox.`,
+        )
+        expect(ctx?.jobs()[0]?.sandboxed).toBe(true)
+        for (const job of ctx?.jobs() ?? []) await ctx?.stopJob(job.id)
+      } finally {
+        opened.run = null
+      }
+    },
+  )
+
+  test('/status, /doctor and /plan say the sandbox is off in Full access', async () => {
+    const seen: unknown[] = []
+    const { store } = await on(scripted([]).send, {
+      doctor: async (live) => {
+        seen.push(live.sandbox)
+        return []
+      },
+    })
+    await turnOn(store)
+    store.submit('/status')
+    await waitFor(store, (s) =>
+      lines(s).some((l) => l.includes('Sandbox off (Full access): commands run unprotected')),
+    )
+    store.submit('/doctor')
+    await until(() => seen.length === 1)
+    expect(seen).toEqual(['off'])
+    store.submit('/plan')
+    await waitFor(store, (s) =>
+      lines(s).some((l) => l.includes('with the sandbox off no command runs')),
+    )
+  })
+})
+
+describe('what a wide folder says, and the mode asked for twice', () => {
+  const fake =
+    (folder: Containment['folder']): (() => Promise<Containment>) =>
+    async () =>
+      ({
+        sandbox: { platform: 'bwrap' },
+        folder,
+        folders: () => [],
+        turn: () => {
+          throw new Error('no turn in this test')
+        },
+        remembered: () => ({ hosts: [], commands: [], writes: [], reads: [], folders: [] }),
+        forget: async () => {},
+        close: async () => {},
+      }) as unknown as Containment
+  const said = async (folder: Containment['folder'], o: Partial<Options> = {}) => {
+    const { store } = await makeStore(scripted([]).send, { contain: fake(folder), ...o })
+    await waitFor(store, (s) => s.header.sandbox === 'on')
+    return notices(store.get())
+  }
+
+  test('a start in the home folder says its two lines, every start', async () => {
+    const lines = [
+      '● This is your home folder: commands can read it but not change it.',
+      '  /add-dir <folder> lets them work in one.',
+    ]
+    expect(await said({ wide: 'home' })).toEqual(lines)
+    expect(await said({ wide: 'home' })).toEqual(lines)
+  })
+
+  test.each([
+    ['holds-home', 'This folder holds your home folder'],
+    ['keys', 'This folder holds a place where keys and passwords are kept'],
+    ['repos', 'This folder holds more than 200 git repositories'],
+  ] as const)('a start in a folder that %s says so first', async (wide, clause) => {
+    expect(await said({ wide })).toEqual([
+      `● ${clause}: commands can read it but not change it.`,
+      '  /add-dir <folder> lets them work in one.',
+    ])
+  })
+
+  test('a start inside a key store says its line', async () => {
+    expect(await said({ wide: 'keys', inKeys: true })).toEqual([
+      'This folder is where keys and passwords are kept. The agent cannot read or change it. Start somewhere else.',
+    ])
+  })
+
+  test('a start in a folder below a key store says the same line', async () => {
+    // ~/.ssh/sub: inside a credential place, but none lies at or under it, so it is not wide.
+    expect(await said({ inKeys: true })).toEqual([
+      'This folder is where keys and passwords are kept. The agent cannot read or change it. Start somewhere else.',
+    ])
+  })
+
+  test('below a key store, where the sandbox cannot run, the key line is said instead of the sandbox advice', async () => {
+    const { store } = await makeStore(scripted([]).send, {
+      contain: async () =>
+        ({
+          sandbox: { unavailable: 'bwrap: Can\'t chdir to "/home/ana/.ssh/sub"' },
+          folder: { inKeys: true },
+          folders: () => [],
+          close: async () => {},
+        }) as unknown as Containment,
+    })
+    await waitFor(store, (s) => s.header.sandbox === 'unavailable')
+    expect(notices(store.get())).toEqual([
+      'This folder is where keys and passwords are kept. The agent cannot read or change it. Start somewhere else.',
+    ])
+  })
+
+  test('a start in Full access in a wide folder claims no protection that is off', async () => {
+    const out = await said({ wide: 'home' }, { mode: 'full' })
+    expect(out[0]).toMatch(/^Full access is on\./)
+    expect(out.join('\n')).not.toContain('commands can read it but not change it')
+    expect(out.join('\n')).not.toContain('/add-dir <folder> lets them work in one.')
+  })
+
+  test('a start in a wide folder where the sandbox cannot run claims no read-only folder', async () => {
+    const { store } = await makeStore(scripted([]).send, {
+      contain: async () =>
+        ({
+          ...(await fake({ wide: 'home' })()),
+          sandbox: { unavailable: 'bubblewrap is not installed' },
+        }) as Containment,
+    })
+    await waitFor(store, (s) => s.header.sandbox === 'unavailable')
+    expect(notices(store.get())).toEqual([
+      'The sandbox cannot run here: bubblewrap is not installed. Every command asks first. On Linux, install bubblewrap; where AppArmor restricts user namespaces (Ubuntu 24.04 and later), allow them for bwrap.',
+    ])
+  })
+
+  test('a start in Full access inside a key store does not say the agent cannot read it', async () => {
+    const out = await said({ inKeys: true }, { mode: 'full' })
+    expect(out[0]).toMatch(/^Full access is on\./)
+    expect(out.join('\n')).not.toContain('The agent cannot read or change it')
+  })
+
+  test('a start in ~/.ssh/sub, with the real containment, says the key line and no install advice', async () => {
+    const person = realpathSync(mkdtempSync(join(work, '..', 'stellarator-person-')))
+    try {
+      vi.stubEnv('HOME', person)
+      const cwd = join(person, '.ssh', 'sub')
+      mkdirSync(cwd, { recursive: true })
+      const session = await openSession({ home, cwd })
+      const { store } = await makeStore(scripted([]).send, {
+        cwd,
+        session,
+        contain: (sessionDir) => openContainment({ cwd, home, sessionDir }),
+      })
+      await waitFor(store, (s) => s.header.sandbox === 'on' || s.header.sandbox === 'unavailable')
+      const out = notices(store.get())
+      expect(out).toContain(
+        'This folder is where keys and passwords are kept. The agent cannot read or change it. Start somewhere else.',
+      )
+      expect(out.join('\n')).not.toMatch(/install bubblewrap/)
+    } finally {
+      vi.unstubAllEnvs()
+      rmSync(person, { recursive: true, force: true })
+    }
+  })
+
+  test.skipIf(!bwrap && !REQUIRED)(
+    'the first command refused for the folder says where to add',
+    async () => {
+      const person = realpathSync(mkdtempSync(join(work, '..', 'stellarator-person-')))
+      try {
+        vi.stubEnv('HOME', person)
+        mkdirSync(join(person, 'notes'))
+        const { send } = scripted([
+          [call('bash', { command: `touch ${join(person, 'notes', 'x')}` })],
+          [call('bash', { command: `touch ${join(person, 'notes', 'y')}` })],
+          [reply('both refused')],
+        ])
+        const session = await openSession({ home, cwd: person })
+        const { store } = await makeStore(send, {
+          cwd: person,
+          session,
+          contain: (sessionDir) => openContainment({ cwd: person, home, sessionDir }),
+        })
+        await waitFor(store, (s) => s.header.sandbox === 'on')
+        await run(store, 'make two notes')
+        const hint = 'Commands cannot change ~ here. /add-dir ~/notes lets them write in ~/notes.'
+        expect(notices(store.get()).filter((l) => l === hint)).toHaveLength(1)
+      } finally {
+        rmSync(person, { recursive: true, force: true })
+      }
+    },
+  )
+
+  test('wideHint names no folder that could not be added', () => {
+    const hint = (output: string, cwd = '/home/ana') =>
+      wideHint({
+        start: '/home/ana',
+        home: '/home/ana',
+        cwd,
+        output,
+        addable: (folder) => !folder.includes('/.config'),
+      })
+    expect(
+      hint("exit code: 1\ntouch: cannot touch '/home/ana/notes/x': Read-only file system"),
+    ).toBe('Commands cannot change ~ here. /add-dir ~/notes lets them write in ~/notes.')
+    // A relative path is the command's folder's.
+    expect(
+      hint(
+        "exit code: 1\nmkdir: cannot create directory 'a/b': Read-only file system",
+        '/home/ana/code',
+      ),
+    ).toBe('Commands cannot change ~ here. /add-dir ~/code lets them write in ~/code.')
+    // A path the line does not name: the command's folder.
+    expect(hint('exit code: 1\nOperation not permitted', '/home/ana/code/app')).toBe(
+      'Commands cannot change ~ here. /add-dir ~/code/app lets them write in ~/code/app.',
+    )
+    // A file directly in the start folder: only the start folder holds it, which cannot be added.
+    expect(
+      hint("exit code: 1\ntouch: cannot touch '/home/ana/x': Read-only file system"),
+    ).toBeNull()
+    expect(
+      hint("exit code: 1\ntouch: cannot touch '/home/ana/.config/x': Read-only file system"),
+    ).toBeNull()
+    expect(hint('exit code: 1\nno such file')).toBeNull()
+  })
+
+  test('the mode asked for again says nothing new', async () => {
+    const { store } = await makeStore(scripted([]).send, { contain: fake({}) })
+    await waitFor(store, (s) => s.header.sandbox === 'on')
+    store.setMode('ask', 'local')
+    expect(notices(store.get())).toEqual([])
+    store.setMode('auto', 'local')
+    const after = notices(store.get()).length
+    store.setMode('auto', 'local')
+    expect(notices(store.get())).toHaveLength(after)
+  })
+
+  test('Full access asked for while its card is open opens no second card', async () => {
+    const { store } = await makeStore(scripted([]).send, { contain: fake({}) })
+    await waitFor(store, (s) => s.header.sandbox === 'on')
+    store.setMode('full', 'local')
+    await waitFor(store, (s) => s.card?.kind === 'confirm')
+    store.setMode('full', 'local')
+    store.answer('once')
+    await waitFor(store, (s) => s.status.full)
+    await new Promise((resolve) => setTimeout(resolve, 50))
+    expect(store.get().card).toBeNull()
+    // In Full access already, asking for it says nothing new.
+    const after = notices(store.get()).length
+    store.setMode('full', 'local')
+    expect(store.get().card).toBeNull()
+    expect(notices(store.get())).toHaveLength(after)
+  })
+})
+
+// ---- a second hand: another device ----
+
+describe('another device', () => {
+  const users = (s: State) => s.items.filter((i) => i.kind === 'user')
+  const NO_BANG = 'A ! command runs only at this terminal.'
+  /** A hosted agents client whose every call is recorded: none is expected. */
+  const silentAgents = () => {
+    const calls: string[] = []
+    const agents = {
+      list: async () => {
+        calls.push('list')
+        return []
+      },
+      send: async () => {
+        calls.push('send')
+        return { runId: 'run_1' }
+      },
+    } as unknown as NonNullable<Options['agents']>
+    return { agents, calls }
+  }
+
+  test('a remote message that starts with / or @ reaches the model as text; one that starts with ! is refused', async () => {
+    await writeFile(join(work, 'README.md'), 'readme-body-never-sent\n')
+    const { send, bodies } = scripted([[reply('one')], [reply('two')], [reply('three')]])
+    const { agents, calls } = silentAgents()
+    const { store } = await makeStore(send, { agents })
+    const session = store.get().header.session
+    for (const text of ['/clear', '@helper do it', '@README.md']) {
+      expect(store.submitRemote('iPhone', text)).toBe(true)
+      await waitFor(store, (s) => !s.busy && s.queue.length === 0)
+    }
+    expect(bodies).toHaveLength(3)
+    expect(inputOf(bodies[0])).toContain('/clear')
+    expect(inputOf(bodies[1])).toContain('@helper do it')
+    expect(inputOf(bodies[2])).toContain('@README.md')
+    // No file attached for an @path, no agent asked, and /clear cleared nothing.
+    expect(inputOf(bodies[2])).not.toContain('readme-body-never-sent')
+    expect(notices(store.get()).some((l) => l.includes('attached'))).toBe(false)
+    expect(calls).toEqual([])
+    expect(store.get().header.session).toBe(session)
+    expect(users(store.get()).map((i) => (i.kind === 'user' ? i.text : ''))).toEqual([
+      '/clear',
+      '@helper do it',
+      '@README.md',
+    ])
+    // A ! line is refused, as today: nothing runs and nothing reaches the model.
+    expect(store.submitRemote('iPhone', `!touch ${join(work, 'x')}`)).toBe(false)
+    expect(notices(store.get()).at(-1)).toBe(NO_BANG)
+    expect(store.get().busy).toBe(false)
+    expect(existsSync(join(work, 'x'))).toBe(false)
+    expect(kinds(store.get())).not.toContain('shell')
+    expect(bodies).toHaveLength(3)
+  })
+
+  test('a remote message is marked with its device, cleaned and masked, and kept out of history', async () => {
+    const { send, bodies } = scripted([[reply('seen')]])
+    const { store } = await makeStore(send)
+    expect(store.submitRemote('iPhone', `look at​ ${KEY}`)).toBe(true)
+    await waitFor(store, (s) => texts(s).includes('seen'))
+    expect(users(store.get())).toEqual([
+      { kind: 'user', text: 'look at ****', images: 0, from: 'iPhone' },
+    ])
+    expect(inputOf(bodies[0])).toContain('look at ****')
+    expect(inputOf(bodies[0])).not.toContain(KEY)
+    expect(inputOf(bodies[0])).not.toContain('​')
+    expect(store.history()).toEqual([])
+  })
+
+  test('one card, two hands: the first answer wins and the second lands nowhere', async () => {
+    const { store } = await makeStore(scripted([]).send)
+    expect(store.get().cardSeq).toBe(0)
+    const signal = new AbortController().signal
+    const asked = store.asker.ask(request('api.example'), signal)
+    await waitFor(store, (s) => s.card)
+    const seq = store.get().cardSeq
+    expect(seq).toBe(1)
+    expect(store.answerRemote(seq, 'once')).toBe(true)
+    expect(store.answer('no', undefined, seq)).toBe(false)
+    expect(await asked).toBe('once')
+    expect(store.get().items.filter((i) => i.kind === 'card')).toHaveLength(1)
+    // The next card shows with the next number: an answer under the old one is nowhere.
+    const next = store.asker.ask(request('api.example'), signal)
+    await waitFor(store, (s) => s.card)
+    expect(store.get().cardSeq).toBe(seq + 1)
+    expect(store.answer('no', undefined, seq)).toBe(false)
+    expect(store.answerRemote(seq, 'no')).toBe(false)
+    expect(store.get().card?.id).toBe('api.example')
+    expect(store.answer('no', undefined, seq + 1)).toBe(true)
+    expect(await next).toBe('no')
+    // Without a number, the terminal's own key answers the card showing, as it did.
+    const third = store.asker.ask(request('api.example'), signal)
+    await waitFor(store, (s) => s.card)
+    expect(store.answer('maybe' as never)).toBe(false)
+    expect(store.answer('once')).toBe(true)
+    expect(await third).toBe('once')
+  })
+
+  test('two messages in the same tick, one typed and one remote, each reach the model once, in order', async () => {
+    const { send, bodies } = scripted([[reply('to the typed')], [reply('to the remote')]])
+    const { store } = await makeStore(send)
+    store.submit('typed one')
+    store.submitRemote('iPhone', 'remote one')
+    await waitFor(store, (s) => texts(s).includes('to the remote') && !s.busy)
+    expect(bodies).toHaveLength(2)
+    expect(inputOf(bodies[0])).toContain('typed one')
+    expect(inputOf(bodies[0])).not.toContain('remote one')
+    expect(inputOf(bodies[1]).split('remote one')).toHaveLength(2)
+    expect(users(store.get())).toEqual([
+      { kind: 'user', text: 'typed one', images: 0 },
+      { kind: 'user', text: 'remote one', images: 0, from: 'iPhone' },
+    ])
+  })
+
+  test('a remote message steers a running turn; with a picture it waits for the next turn', async () => {
+    const held = gate()
+    const { send, bodies } = scripted([
+      { output: [call('bash', { command: 'echo hi' })], hold: held.promise },
+      [reply('steered')],
+      [reply('pictured')],
+    ])
+    const { store } = await makeStore(send)
+    store.submit('go')
+    await waitFor(store, (s) => s.status.turnFull === false)
+    expect(store.submitRemote('iPhone', 'use two spaces')).toBe(true)
+    expect(store.submitRemote('iPhone', 'see this', [PICTURE])).toBe(true)
+    expect(store.get().queue).toMatchObject([
+      { text: 'use two spaces', steer: true, origin: 'remote', from: 'iPhone' },
+      { text: 'see this', steer: false, origin: 'remote', from: 'iPhone' },
+    ])
+    held.open()
+    await waitFor(store, (s) => texts(s).includes('pictured') && !s.busy)
+    expect(inputOf(bodies[1])).toContain('use two spaces')
+    expect(inputOf(bodies[1])).not.toContain('see this')
+    expect(inputOf(bodies[2])).toContain('see this')
+    expect(inputOf(bodies[2])).toContain('data:image/png;base64,')
+    expect(users(store.get())).toEqual([
+      { kind: 'user', text: 'go', images: 0 },
+      { kind: 'user', text: 'use two spaces', images: 0, steered: true, from: 'iPhone' },
+      { kind: 'user', text: 'see this', images: 1, from: 'iPhone' },
+    ])
+  })
+
+  test('a remote message handed back is a notice, and the draft holds only what was typed', async () => {
+    const held = gate()
+    let calls = 0
+    const send: Send = async () => {
+      calls++
+      await held.promise
+      throw new Error('the provider is down')
+    }
+    const { store } = await makeStore(send)
+    store.submit('go')
+    await waitFor(store, (s) => s.busy)
+    store.submit('mine')
+    store.submitRemote('iPhone', 'theirs\nsecond line', [PICTURE])
+    held.open()
+    await waitFor(store, (s) => !s.busy && s.draft !== null)
+    expect(calls).toBe(1)
+    expect(store.get().draft).toBe('mine')
+    expect(store.get().draftImages).toEqual([])
+    expect(notices(store.get())).toContain('Not sent, from iPhone: theirs')
+
+    // A remote turn that cannot start is a notice too, never the draft.
+    const { store: keyless } = await makeStore(send, {
+      sendFor: () => {
+        throw new Error('No key for anthropic.')
+      },
+    })
+    keyless.submitRemote('iPad', 'hello')
+    await waitFor(keyless, (s) => notices(s).includes('Not sent, from iPad: hello'))
+    expect(keyless.get().draft).toBeNull()
+    expect(keyless.takeDraft()).toBeNull()
+  })
+
+  test('takeQueue leaves a remote message queued', async () => {
+    const held = gate()
+    const { store } = await makeStore(
+      scripted([{ output: [reply('one')], hold: held.promise }, [reply('two')]]).send,
+    )
+    store.submit('go')
+    await waitFor(store, (s) => s.busy)
+    store.submit('mine')
+    store.submitRemote('iPhone', 'theirs')
+    expect(store.takeQueue().map((q) => q.text)).toEqual(['mine'])
+    expect(store.get().queue).toMatchObject([{ text: 'theirs', from: 'iPhone' }])
+    held.open()
+    await waitFor(store, (s) => texts(s).includes('two') && !s.busy)
+  })
+
+  test('a note sent from afar with no is a remote message: never the draft, never taken by takeQueue', async () => {
+    const held = gate()
+    const send: Send = async () => {
+      await held.promise
+      throw new Error('the provider is down')
+    }
+    const { store } = await makeStore(send)
+    store.submit('go')
+    await waitFor(store, (s) => s.busy)
+    const signal = new AbortController().signal
+    const asked = store.asker.ask(request('api.example'), signal)
+    await waitFor(store, (s) => s.card)
+    expect(store.answerRemote(store.get().cardSeq, 'no', 'do X instead', 'iPhone')).toBe(true)
+    expect(await asked).toBe('no')
+    expect(store.get().queue).toEqual([
+      { text: 'do X instead', steer: true, origin: 'remote', from: 'iPhone' },
+    ])
+    expect(store.takeQueue()).toEqual([])
+    held.open()
+    await waitFor(store, (s) => !s.busy)
+    expect(store.get().draft).toBeNull()
+    expect(notices(store.get())).toContain('Not sent, from iPhone: do X instead')
+
+    // With no device named, it is still from afar.
+    const other = store.asker.ask(request('api.example'), signal)
+    await waitFor(store, (s) => s.card)
+    expect(store.answerRemote(store.get().cardSeq, 'no', 'not that')).toBe(true)
+    expect(await other).toBe('no')
+    expect(store.get().queue).toEqual([
+      { text: 'not that', steer: true, origin: 'remote', from: 'another device' },
+    ])
+  })
+
+  test('a typed and a remote message queued behind one turn become two messages, the remote one marked', async () => {
+    const held = gate()
+    const { send, bodies } = scripted([
+      { output: [reply('one')], hold: held.promise },
+      [reply('two')],
+      [reply('three')],
+      [reply('four')],
+    ])
+    const { store } = await makeStore(send)
+    store.submit('go')
+    await waitFor(store, (s) => s.busy)
+    store.submit('mine')
+    store.submitRemote('iPhone', 'theirs')
+    store.submit('mine again')
+    held.open()
+    await waitFor(store, (s) => texts(s).includes('four') && !s.busy)
+    expect(bodies).toHaveLength(4)
+    expect(inputOf(bodies[2]).split('theirs')).toHaveLength(2)
+    expect(inputOf(bodies[1])).not.toContain('theirs')
+    // Typed entries on each side of the remote one are not joined across it: the order holds.
+    expect(users(store.get())).toEqual([
+      { kind: 'user', text: 'go', images: 0 },
+      { kind: 'user', text: 'mine', images: 0 },
+      { kind: 'user', text: 'theirs', images: 0, from: 'iPhone' },
+      { kind: 'user', text: 'mine again', images: 0 },
+    ])
+  })
+
+  test('refuses a picture that is not an image type', async () => {
+    const { send, bodies } = scripted([[reply('fine')]])
+    const { store } = await makeStore(send)
+    const pdf = { mediaType: 'application/pdf', base64: 'JVBERi0=' }
+    expect(store.submitRemote('iPhone', 'see this', [pdf])).toBe(false)
+    expect(store.get().busy).toBe(false)
+    expect(store.get().queue).toEqual([])
+    expect(bodies).toHaveLength(0)
+    expect(store.submitRemote('iPhone', '   ')).toBe(false)
+    expect(
+      store.submitRemote('iPhone', 'see this', [{ mediaType: 'image/png', base64: 'AA==' }]),
+    ).toBe(true)
+    await waitFor(store, (s) => texts(s).includes('fine'))
+  })
+
+  test('stopJobs stops every job and says how many', async () => {
+    const { store } = await makeStore(
+      scripted([
+        [
+          call('bash', { command: 'sleep 30', wait_sec: 1 }),
+          call('bash', { command: 'sleep 31', wait_sec: 1 }),
+        ],
+        [reply('started')],
+      ]).send,
+    )
+    await run(store, 'go')
+    await waitFor(store, (s) => s.status.jobs === 2)
+    expect(await store.stopJobs()).toBe(2)
+    expect(store.get().status.jobs).toBe(0)
+    expect(await store.stopJobs()).toBe(0)
+  })
+
+  test('reachable says whether the session can be reached from afar', async () => {
+    const { store } = await makeStore(scripted([]).send)
+    expect(store.get().status.remote).toBeUndefined()
+    store.reachable(true)
+    expect(store.get().status.remote).toBe(true)
+    store.reachable(false)
+    expect(store.get().status.remote).toBeUndefined()
+  })
+
+  test('header.session follows /clear', async () => {
+    const { store, session } = await makeStore(scripted([]).send)
+    expect(store.get().header.session).toBe(session.id)
+    store.submit('/clear')
+    await waitFor(store, (s) => s.header.session !== session.id)
+    expect(store.get().header.session).toMatch(/\S/)
+  })
 })

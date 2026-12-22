@@ -28,10 +28,16 @@ export interface KeyContext {
   cardSince: number
   /** The card is a hosted agent's: no note (tab), and esc stops following, deciding nothing. */
   hosted?: boolean
+  /** The card is the store's own yes or no: no note (tab). */
+  confirm?: boolean
   /** The note being written on the card (tab), or null when the card's own keys act. */
   note: string | null
   /** The list open over the input. */
   open: 'palette' | 'files' | 'picker' | 'keys' | 'history' | null
+  /** The picker open takes one typed field in place of rows. */
+  field?: boolean
+  /** The picker's handler is running: every key but ctrl+c is dropped. */
+  pickerBusy?: boolean
   now: number
   /** When esc and ctrl+c were last pressed; 0 for never. */
   lastEscape: number
@@ -62,6 +68,8 @@ export type Action =
   /** Closes the list open over the input. */
   | { type: 'close' }
   | { type: 'rewind' }
+  /** shift+tab: between Ask and Auto. */
+  | { type: 'mode' }
   /** A command run over the input, which stays as it is: alt+p, /model. */
   | { type: 'command'; name: string }
   /** The first ctrl+c with nothing to stop or clear: say how to leave. */
@@ -158,6 +166,8 @@ export function keysOf(input: string, key: KeyPress): { input: string; key: KeyP
 }
 
 export function decide(input: string, key: KeyPress, c: KeyContext): Action {
+  // shift+tab: never while a card or a list is open; a plain tab keeps its own meaning.
+  if (key.tab && key.shift) return c.card || c.open ? NONE : { type: 'mode' }
   // While a card shows, every key goes to it: nothing typed can land in the input by mistake.
   if (c.card) {
     if (key.escape && c.hosted) return { type: 'interrupt', kill: false }
@@ -188,7 +198,7 @@ export function decide(input: string, key: KeyPress, c: KeyContext): Action {
     }
     // Someone typing as the card appears has not read it: their next letters must not answer it.
     if (c.now - c.cardSince < CARD_WAIT_MS) return NONE
-    if (key.tab && c.card.includes('no') && !c.hosted) return { type: 'note' }
+    if (key.tab && c.card.includes('no') && !c.hosted && !c.confirm) return { type: 'note' }
     const answer = key.ctrl || key.meta ? undefined : ANSWERS[input.toLowerCase()]
     return answer && c.card.includes(answer) ? { type: 'answer', answer } : NONE
   }
@@ -199,6 +209,8 @@ export function decide(input: string, key: KeyPress, c: KeyContext): Action {
     if (c.text) return c.now - c.lastInterrupt <= CTRL_C_TWICE_MS ? NONE : { type: 'clear' }
     return c.now - c.lastCtrlC <= CTRL_C_TWICE_MS ? { type: 'quit' } : { type: 'quitHint' }
   }
+  // The rest of a paste that came unbracketed must reach neither the field nor the chat input.
+  if (c.open === 'picker' && c.pickerBusy) return NONE
   if (key.escape) {
     if (c.open) return { type: 'close' }
     // A second esc while the turn stops may be the start of esc esc: it must not kill commands.
@@ -215,10 +227,11 @@ export function decide(input: string, key: KeyPress, c: KeyContext): Action {
   if (c.open === 'picker') {
     if (key.upArrow) return { type: 'move', by: -1 }
     if (key.downArrow) return { type: 'move', by: 1 }
-    if (key.return || key.tab) return { type: 'pick' }
+    if (key.return || (key.tab && !c.field)) return { type: 'pick' }
     if (key.backspace || key.delete) return { type: 'unfilter' }
-    if (key.ctrl || key.meta) return NONE
-    const text = typed(input).replace(/\n/g, '')
+    if (key.ctrl || key.meta || key.tab) return NONE
+    // A field takes one line: a paste is cut at its first break.
+    const text = c.field ? (typed(input).split('\n')[0] ?? '') : typed(input).replace(/\n/g, '')
     return text ? { type: 'filter', text } : NONE
   }
   // ctrl+r again goes on to the next older match, as in a shell.

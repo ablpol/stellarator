@@ -14,6 +14,7 @@ import { join } from 'node:path'
 import { afterEach, beforeEach, expect, test } from 'vitest'
 import type { Guard } from '../../src/safety/containment.js'
 import { hands } from '../../src/safety/hands.js'
+import { writableOf } from '../../src/safety/programs.js'
 import { openSession } from '../../src/session/session.js'
 import { shellTools } from '../../src/tools/shell.js'
 
@@ -67,6 +68,7 @@ const guardOf = (o: {
 }): Guard =>
   ({
     sandboxed: true,
+    writable: () => writableOf(project),
     async command(c: { cwd: string; busy?: boolean }) {
       o.seen?.push(c.cwd)
       o.busy?.push(c.busy === true)
@@ -336,6 +338,48 @@ test('a result says when none of the person’s files is held and why; a folder 
     expect(await run(kept, 'kept')).toContain(
       `[The person's uncommitted files could not be listed again (the git repository at ${join(kept, '.git')} has changed since it was trusted): those held before stay held for this command, and no others.]`,
     )
+  } finally {
+    for (const tools of made) await tools.close()
+  }
+})
+
+test("a repository refused in the person's place is asked again; the person's no is not", async () => {
+  const home = join(root, 'home')
+  const made: ReturnType<typeof shellTools>[] = []
+  /** Two commands in one session of the project, the trust answers taken in turn. */
+  const twice = async (state: string, ...answers: string[]) => {
+    const asked: string[] = []
+    const guard = {
+      ...guardOf({ how: 'outside' }),
+      async trustRepo(path: string) {
+        asked.push(path)
+        return answers.shift() ?? 'no'
+      },
+    } as unknown as Guard
+    const stateDir = join(root, state, 'shell')
+    const tools = shellTools({
+      cwd: project,
+      stateDir,
+      guard,
+      hands: hands({ project, stateDir, home }),
+    })
+    made.push(tools)
+    const fn = tools.tools.find((t) => t.function.name === 'bash')?.function
+    if (!fn) throw new Error('no bash')
+    for (let i = 0; i < 2; i++) {
+      await fn.execute?.(fn.inputSchema.parse({ command: 'true', outside_sandbox: true }), {
+        callId: 'c',
+        signal: new AbortController().signal,
+      })
+    }
+    return asked
+  }
+  try {
+    // The project is first looked at with no repo; one is made since.
+    await twice('first')
+    execFileSync('git', ['init', '-q'], { cwd: project })
+    expect(await twice('auto', 'refused', 'refused')).toHaveLength(2)
+    expect(await twice('person', 'no', 'once')).toHaveLength(1)
   } finally {
     for (const tools of made) await tools.close()
   }

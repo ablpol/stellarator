@@ -18,7 +18,7 @@ import { dirname, join } from 'node:path'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import { ToolError } from '../../src/engine/tool.js'
 import type { AskAnswer, Asker, AskRequest } from '../../src/safety/ask.js'
-import { headlessAsker } from '../../src/safety/ask.js'
+import { type AutoEntry, autoAsker, headlessAsker } from '../../src/safety/ask.js'
 import { escapeCommand } from '../../src/safety/policy.js'
 
 // Policy level: the proxy and the sandbox are stand-ins, so the proxy's `allow` is called directly and no
@@ -31,9 +31,19 @@ const fake = vi.hoisted(() => ({
   unavailable: undefined as string | undefined,
   closed: 0,
   hiddenCalls: 0,
+  checkedCalls: 0,
+  addableCalls: 0,
   proxies: 0,
   proxiesClosed: 0,
   lastSpec: undefined as undefined | Record<string, unknown>,
+  /** The stored folders the sandbox's own check leaves out of the next command. */
+  skipped: [] as string[],
+  /** The Windows drives, in place of the machine's (none off WSL). */
+  drives: [] as string[],
+}))
+vi.mock('../../src/safety/wsl.js', async (importOriginal) => ({
+  ...(await importOriginal<typeof import('../../src/safety/wsl.js')>()),
+  wslDrives: () => fake.drives,
 }))
 vi.mock('../../src/safety/proxy.js', () => ({
   startProxy: async (o: {
@@ -60,6 +70,14 @@ vi.mock('../../src/safety/sandbox.js', async (importOriginal) => {
       fake.hiddenCalls++
       return actual.hiddenPaths(...args)
     },
+    checkedFolders: (...args: Parameters<typeof actual.checkedFolders>) => {
+      fake.checkedCalls++
+      return actual.checkedFolders(...args)
+    },
+    addable: (...args: Parameters<typeof actual.addable>) => {
+      fake.addableCalls++
+      return actual.addable(...args)
+    },
     openSandbox: async () =>
       fake.unavailable !== undefined
         ? { unavailable: fake.unavailable }
@@ -67,7 +85,7 @@ vi.mock('../../src/safety/sandbox.js', async (importOriginal) => {
             platform: 'bwrap',
             spec: (c: Record<string, unknown>) => {
               fake.lastSpec = c
-              return { file: 'true', args: [], env: {}, fds: [] }
+              return { file: 'true', args: [], env: {}, fds: [], skipped: fake.skipped }
             },
             close: async () => {
               fake.closed++
@@ -102,6 +120,8 @@ beforeEach(() => {
   mkdirSync(sessionDir, { recursive: true })
   process.env.HOME = home
   fake.unavailable = undefined
+  fake.skipped = []
+  fake.drives = []
   fake.allow = undefined
   fake.proxies = 0
   fake.proxiesClosed = 0
@@ -165,10 +185,6 @@ describe('openContainment', () => {
     await c.close()
     open = []
     expect(fake.proxiesClosed).toBe(fake.proxies)
-    // A project that is the home folder never starts one.
-    fake.proxies = fake.proxiesClosed = 0
-    await contain(home)
-    expect(fake.proxies).toBe(0)
   })
 
   it.runIf(process.platform === 'linux')(
@@ -222,6 +238,58 @@ describe('command', () => {
       guard.command({ ...run, command: 'make build; curl x', cwd: project }, live()),
     ).rejects.toThrow(ToolError)
     expect(asker.asked).toHaveLength(2)
+  })
+
+  it('a command that names Stellarator asks every time outside the sandbox, even under a remembered prefix', async () => {
+    // 'make' and 'stellarator' remembered for the project (as an older file could hold them), each a program
+    // outside what commands can write, so the remembered prefix would apply.
+    mkdirSync(dirname(permissionsFile()), { recursive: true })
+    writeFileSync(
+      permissionsFile(),
+      JSON.stringify({
+        project,
+        hosts: [],
+        commands: ['make', 'stellarator'],
+        writes: [],
+        reads: [],
+        folders: [],
+      }),
+    )
+    const saved = process.env.PATH
+    const bin = join(root, 'bin')
+    mkdirSync(bin)
+    writeFileSync(join(bin, 'stellarator'), '#!/bin/sh\n', { mode: 0o755 })
+    process.env.PATH = `${bin}:${saved}`
+    try {
+      const asker = scripted('once', 'once', 'once')
+      const guard = (await contain()).turn({ asker, signal: live() })
+      // The control: the remembered 'make' still runs outside without asking.
+      expect(await guard.command({ command: 'make b', cwd: project, outside: true }, live())).toBe(
+        'outside',
+      )
+      expect(asker.asked).toEqual([])
+      const machine = {
+        command: 'stellarator machine set remember on',
+        cwd: project,
+        outside: true,
+      }
+      expect(await guard.command(machine, live())).toBe('outside')
+      expect(await guard.command(machine, live())).toBe('outside')
+      expect(
+        await guard.command(
+          { command: 'make x; stellarator machine folders add /', cwd: project, outside: true },
+          live(),
+        ),
+      ).toBe('outside')
+      expect(asker.asked.map((r) => r.options)).toEqual([
+        ['once', 'no'],
+        ['once', 'no'],
+        ['once', 'no'],
+      ])
+      expect(asker.asked.map((r) => r.kind)).toEqual(['unsandboxed', 'unsandboxed', 'unsandboxed'])
+    } finally {
+      process.env.PATH = saved
+    }
   })
 
   it('in a git tree asks every time and offers no always', async () => {
@@ -598,6 +666,7 @@ describe('the network', () => {
       commands: [],
       writes: [],
       reads: [],
+      folders: [],
     })
     await c.forget('hosts', 'example.com:443')
     expect(c.remembered().hosts).toEqual([])
@@ -859,6 +928,82 @@ describe('read', () => {
   })
 })
 
+describe('read: a .env outside the project', () => {
+  const outsideEnv = () => {
+    const file = join(root, '.env')
+    writeFileSync(file, 'A=1')
+    return file
+  }
+
+  it('asks, and counts as outside content after a yes', async () => {
+    const file = outsideEnv()
+    const asker = scripted('once')
+    const guard = (await contain()).turn({ asker, signal: live() })
+    expect(await guard.read(file, live())).toMatchObject({ path: file, outside: true })
+    expect(asker.asked[0]).toMatchObject({ kind: 'read_secret', secret: 'outside', target: file })
+    expect(JSON.parse(readFileSync(join(sessionDir, 'sources.json'), 'utf8'))).toContain(
+      `file: ${file}`,
+    )
+  })
+
+  it('is refused when the answer is no, and records no source', async () => {
+    const file = outsideEnv()
+    const asker = scripted('no')
+    const guard = (await contain()).turn({ asker, signal: live() })
+    await expect(guard.read(file, live())).rejects.toThrow(ToolError)
+    expect(asker.asked[0]).toMatchObject({ kind: 'read_secret', secret: 'outside' })
+    expect(existsSync(join(sessionDir, 'sources.json'))).toBe(false)
+  })
+
+  it('is refused headless, and reads with --allow read_secret', async () => {
+    const file = outsideEnv()
+    const no = (await contain()).turn({ asker: headlessAsker(new Set()), signal: live() })
+    await expect(no.read(file, live())).rejects.toThrow(ToolError)
+    const yes = (await contain()).turn({
+      asker: headlessAsker(new Set(['read_secret'])),
+      signal: live(),
+    })
+    expect(await yes.read(file, live())).toMatchObject({ path: file, outside: true })
+  })
+
+  it('remembers an always as for one inside', async () => {
+    const file = outsideEnv()
+    const asker = scripted('always')
+    const guard = (await contain()).turn({ asker, signal: live() })
+    await guard.read(file, live())
+    await guard.read(file, live())
+    expect(asker.asked).toHaveLength(1)
+  })
+
+  it('marks the folder and the outside cases apart', async () => {
+    const outside = outsideEnv()
+    writeFileSync(join(project, '.env'), 'A=1')
+    const asker = scripted('once', 'once')
+    const guard = (await contain()).turn({ asker, signal: live() })
+    await guard.read(join(project, '.env'), live())
+    await guard.read(outside, live())
+    expect(asker.asked.map((r) => r.secret)).toEqual(['folder', 'outside'])
+  })
+
+  it('a file outside that is no secret still reads with no card', async () => {
+    const file = join(root, 'notes.txt')
+    writeFileSync(file, 'x')
+    const asker = scripted()
+    const guard = (await contain()).turn({ asker, signal: live() })
+    expect(await guard.read(file, live())).toMatchObject({ outside: true })
+    expect(asker.asked).toEqual([])
+  })
+
+  it('a key store is refused before any asker is asked', async () => {
+    const asker = scripted('once')
+    const guard = (await contain()).turn({ asker, signal: live() })
+    await expect(guard.read(join(home, '.ssh', 'id_ed25519'), live())).rejects.toThrow(
+      /where credentials are kept/,
+    )
+    expect(asker.asked).toEqual([])
+  })
+})
+
 describe('read: the sessions folder, credentials by identity, letter case', () => {
   it("refuses the sessions folder but this session's own job logs, which record no source", async () => {
     const other = join(stHome, 'sessions', 'other')
@@ -986,6 +1131,34 @@ describe('read: the sessions folder, credentials by identity, letter case', () =
     guard.callStarted()
     await guard.read(join(project, 'pkg.js'), live())
     expect(asker.asked.map((r) => [r.kind, r.options])).toEqual([['read_secret', ['once', 'no']]])
+    expect(asker.asked[0]?.secret).toBe('linked')
+  }, 60_000)
+
+  it("walks no Windows profile's browser folder for hard links, and refuses a hard link of its keys", async () => {
+    const drive = join(root, 'drive')
+    const me = join(drive, 'Users', 'me')
+    const many = (dir: string) => {
+      mkdirSync(dir, { recursive: true })
+      for (let i = 0; i <= 50_000; i++) writeFileSync(join(dir, String(i)), '')
+    }
+    many(join(me, 'AppData', 'Local', 'Google', 'Chrome', 'User Data'))
+    many(join(me, '.mozilla', 'firefox', 'p'))
+    mkdirSync(join(me, 'AppData', 'Roaming', 'Microsoft', 'Credentials'), { recursive: true })
+    writeFileSync(join(me, 'AppData', 'Roaming', 'Microsoft', 'Credentials', 'blob'), 'CANARY')
+    linkSync(
+      join(me, 'AppData', 'Roaming', 'Microsoft', 'Credentials', 'blob'),
+      join(project, 'blob'),
+    )
+    writeFileSync(join(root, 'store'), 'x')
+    linkSync(join(root, 'store'), join(project, 'pkg.js'))
+    fake.drives = [drive]
+    const asker = scripted('once')
+    const guard = (await contain()).turn({ asker, signal: live() })
+    await guard.read(join(project, 'pkg.js'), live())
+    await expect(guard.read(join(project, 'blob'), live())).rejects.toThrow(
+      /where credentials are kept/,
+    )
+    expect(asker.asked).toEqual([])
   }, 60_000)
 
   it('looks for the hidden places once per bash call, edit included', async () => {
@@ -1303,12 +1476,16 @@ describe('write', () => {
 })
 
 describe('a project that is the home folder, or holds it', () => {
-  it('is not contained: the sandbox is unavailable, saying why', async () => {
-    const reason =
-      'the project is your home folder (or holds it); start Stellarator in a project folder'
-    expect((await contain(home)).sandbox).toEqual({ unavailable: reason })
-    expect((await contain(root)).sandbox).toEqual({ unavailable: reason })
-    expect((await contain(project)).sandbox).toEqual({ platform: 'bwrap' })
+  it('is wide: the sandbox runs, and the folder says why', async () => {
+    const atHome = await contain(home)
+    expect(atHome.sandbox).toEqual({ platform: 'bwrap' })
+    expect(atHome.folder).toEqual({ wide: 'home' })
+    expect((await contain(root)).folder).toEqual({ wide: 'holds-home' })
+    expect((await contain(project)).folder).toEqual({})
+    // A start in or inside a place where keys are kept says so.
+    expect((await contain(join(home, '.ssh'))).folder).toEqual({ wide: 'keys', inKeys: true })
+    mkdirSync(join(home, '.ssh', 'sub'))
+    expect((await contain(join(home, '.ssh', 'sub'))).folder).toEqual({ inKeys: true })
   })
 })
 
@@ -1409,5 +1586,580 @@ describe('the review of group 5', () => {
     expect(await guard.command({ command: 'make b', cwd: project, outside: true }, live())).toBe(
       'outside',
     )
+  })
+})
+
+describe('Auto: the guard with autoAsker', () => {
+  const run = { command: 'make deploy', outside: true }
+  const allow = (host: string, port = 443, local: string[] = []) =>
+    (fake.allow as (h: string, p: number, l: string[]) => Promise<boolean>)(host, port, local)
+  const autoOf = () => {
+    const shown: AutoEntry[] = []
+    return { asker: autoAsker({ home, show: (e) => shown.push(e) }), shown }
+  }
+  const caught = (p: Promise<unknown>) =>
+    p.then(() => undefined).catch((e: unknown) => e as ToolError)
+  const NOTHING_COVERS =
+    'It would run outside the sandbox, and nothing you allowed always covers it.'
+
+  it('in Auto an outside command nothing covers is refused, with its hint', async () => {
+    const { asker, shown } = autoOf()
+    const guard = (await contain()).turn({ asker, signal: live() })
+    const error = await caught(guard.command({ ...run, cwd: project }, live()))
+    expect(error).toBeInstanceOf(ToolError)
+    expect(error?.summary).toBe(NOTHING_COVERS)
+    expect(error?.message).not.toContain('The person did not allow')
+    expect(error?.message).toContain('Do the work inside the sandbox')
+    expect(shown).toEqual([
+      {
+        ok: false,
+        title: 'make deploy',
+        lines: [
+          NOTHING_COVERS,
+          'shift+tab for Ask and it will ask · or run a command yourself with !',
+        ],
+      },
+    ])
+  })
+
+  it('in Auto a command an always covers runs outside and is never asked', async () => {
+    const c = await contain()
+    await c
+      .turn({ asker: scripted('always'), signal: live() })
+      .command({ ...run, cwd: project, prefix: 'make' }, live())
+    const { asker, shown } = autoOf()
+    const guard = c.turn({ asker, signal: live() })
+    expect(await guard.command({ ...run, command: 'make build', cwd: project }, live())).toBe(
+      'outside',
+    )
+    expect(shown).toEqual([])
+  })
+
+  it('in Auto a covered command after outside content is refused and says so', async () => {
+    const c = await contain()
+    await c
+      .turn({ asker: scripted('always'), signal: live() })
+      .command({ ...run, cwd: project, prefix: 'make' }, live())
+    const { asker, shown } = autoOf()
+    const guard = c.turn({ asker, signal: live() })
+    writeFileSync(join(root, 'notes.txt'), 'x')
+    await guard.read(join(root, 'notes.txt'), live())
+    const error = await caught(
+      guard.command({ ...run, command: 'make build', cwd: project }, live()),
+    )
+    const line = 'A permission you gave does not apply now: this session has read outside content.'
+    expect(error?.summary).toBe(line)
+    expect(shown.map((e) => e.lines[0])).toEqual([line])
+  })
+
+  it('in Auto a command a remembered prefix starts but does not cover says to try it without options', async () => {
+    const c = await contain()
+    await c
+      .turn({ asker: scripted('always'), signal: live() })
+      .command({ ...run, cwd: project, prefix: 'make' }, live())
+    const { asker, shown } = autoOf()
+    const guard = c.turn({ asker, signal: live() })
+    const error = await caught(
+      guard.command({ ...run, command: 'make build --force', cwd: project }, live()),
+    )
+    expect(error?.message).toContain(
+      'A permission you gave covers `make` followed by plain words only: try it without options.',
+    )
+    expect(shown[0]?.lines[0]).toBe(
+      'A permission you gave does not apply now: a permission you gave covers "make" followed by plain words only.',
+    )
+    // A command no remembered prefix starts has nothing lapsed.
+    await caught(guard.command({ ...run, command: 'cargo build', cwd: project }, live()))
+    expect(shown[1]?.lines[0]).toBe(NOTHING_COVERS)
+  })
+
+  it('in Auto a write outside is refused; one allowed always before is written', async () => {
+    const outside = join(root, 'out')
+    mkdirSync(outside)
+    const c = await contain()
+    expect(
+      await c
+        .turn({ asker: scripted('always'), signal: live() })
+        .write(join(outside, 'kept.txt'), live()),
+    ).toBe(join(outside, 'kept.txt'))
+    const { asker, shown } = autoOf()
+    const guard = c.turn({ asker, signal: live() })
+    expect(await guard.write(join(outside, 'kept.txt'), live())).toBe(join(outside, 'kept.txt'))
+    const error = await caught(guard.write(join(home, '.gitconfig'), live()))
+    expect(error?.summary).toBe('It is outside this folder and the folders you added.')
+    expect(shown).toEqual([
+      {
+        ok: false,
+        title: 'write ~/.gitconfig',
+        lines: [
+          'It is outside this folder and the folders you added.',
+          'shift+tab for Ask and it will ask',
+        ],
+      },
+    ])
+  })
+
+  it('in Auto a .env of the folder is read and shown by its name there; one outside is refused', async () => {
+    mkdirSync(join(project, 'app'))
+    writeFileSync(join(project, 'app', '.env'), 'K=1')
+    mkdirSync(join(home, 'other'))
+    writeFileSync(join(home, 'other', '.env'), 'K=2')
+    const { asker, shown } = autoOf()
+    const guard = (await contain()).turn({ asker, signal: live() })
+    expect(await guard.read(join(project, 'app', '.env'), live())).toMatchObject({ outside: false })
+    const error = await caught(guard.read(join(home, 'other', '.env'), live()))
+    expect(error?.summary).toBe(
+      'It may hold secrets, and is outside this folder and the folders you added.',
+    )
+    expect(shown.map((e) => [e.ok, e.title])).toEqual([
+      [true, 'read app/.env'],
+      [false, 'read ~/other/.env'],
+    ])
+  })
+
+  it('in Auto a public site is reached; a local one is refused and does not stop the next public one', async () => {
+    const { asker, shown } = autoOf()
+    const guard = (await contain()).turn({ asker, signal: live() })
+    guard.callStarted()
+    expect(await allow('db.internal', 5432, ['10.0.0.2'])).toBe(false)
+    expect(await allow('api.github.com')).toBe(true)
+    expect(guard.notes()).toEqual([
+      '[the sandbox refused a connection to db.internal:5432 (10.0.0.2), an address on this machine or its local network: It is an address on this machine or its network. Work without it; in Ask the person is asked.]',
+    ])
+    expect(shown.map((e) => [e.ok, e.title])).toEqual([
+      [false, 'reach db.internal:5432 (10.0.0.2)'],
+      [true, 'reach api.github.com:443'],
+    ])
+  })
+
+  it("in Auto a git repository that appeared is refused, said in the notes, and not the person's no", async () => {
+    const { asker, shown } = autoOf()
+    const guard = (await contain()).turn({ asker, signal: live() })
+    guard.callStarted()
+    expect(await guard.trustRepo(join(project, 'sub', '.git'), live())).toBe('refused')
+    expect(shown[0]?.title).toBe(`trust the git repository at ${join(project, 'sub', '.git')}`)
+    expect(guard.notes()).toEqual([
+      `[the git repository at ${join(project, 'sub', '.git')} was not trusted: It was not here when Stellarator first looked. git does not run on it; in Ask the person is asked to trust it.]`,
+    ])
+    // A person's no is still a no.
+    const card = (await contain()).turn({ asker: scripted('no'), signal: live() })
+    expect(await card.trustRepo(join(project, 'sub', '.git'), live())).toBe('no')
+  })
+
+  it('the hard refusals are unchanged, and shown', async () => {
+    mkdirSync(join(project, '.git'))
+    const targets = {
+      key: join(home, '.ssh', 'id_ed25519'),
+      git: join(project, '.git', 'config'),
+      own: join(stHome, 'AGENTS.md'),
+    }
+    const errors = async (asker: Asker) => {
+      const guard = (await contain()).turn({ asker, signal: live() })
+      return [
+        await caught(guard.read(targets.key, live())),
+        await caught(guard.write(targets.git, live())),
+        await caught(guard.write(targets.own, live())),
+      ].map((e) => e?.message)
+    }
+    const { asker, shown } = autoOf()
+    expect(await errors(asker)).toEqual(await errors(scripted('once', 'once', 'once')))
+    expect(shown).toEqual([
+      {
+        ok: false,
+        title: 'read ~/.ssh/id_ed25519',
+        lines: ['Keys and passwords are kept there. No mode but Full access reads it.'],
+      },
+      {
+        ok: false,
+        title: `write ${targets.git}`,
+        lines: ['It is a git folder. No mode but Full access changes it.'],
+      },
+      {
+        ok: false,
+        title: 'write ~/.stellarator/AGENTS.md',
+        lines: ["It is Stellarator's own folder. No mode but Full access changes it."],
+      },
+    ])
+  })
+
+  it('Auto in plan mode reaches no new site and writes nothing', async () => {
+    const { asker, shown } = autoOf()
+    const guard = (await contain()).turn({ asker, signal: live(), readOnly: true })
+    guard.callStarted()
+    expect(await allow('api.github.com')).toBe(false)
+    await expect(guard.write(join(project, 'a.txt'), live())).rejects.toThrow(
+      'Plan mode is read-only',
+    )
+    expect(existsSync(join(project, 'a.txt'))).toBe(false)
+    expect(shown).toEqual([])
+  })
+})
+
+describe('wide folders and added folders', () => {
+  /** A folder a person could add, with a file in it. */
+  const folderAt = (...parts: string[]) => {
+    const dir = join(...parts)
+    mkdirSync(dir, { recursive: true })
+    writeFileSync(join(dir, 'a.ts'), 'x')
+    return dir
+  }
+  const caught = (p: Promise<unknown>) => p.then(() => undefined).catch((e: unknown) => e as Error)
+
+  it('in a wide folder a read outside the added folders is outside content with no card', async () => {
+    writeFileSync(join(home, 'notes.txt'), 'x')
+    const asker = scripted()
+    const c = await contain(home)
+    expect(c.folder).toEqual({ wide: 'home' })
+    const guard = c.turn({ asker, signal: live() })
+    expect((await guard.read(join(home, 'notes.txt'), live())).outside).toBe(true)
+    expect(asker.asked).toEqual([])
+  })
+
+  it('in a wide folder an edit asks, and its always does not apply once the file was read', async () => {
+    const file = join(home, 'notes.txt')
+    writeFileSync(file, 'x')
+    const asker = scripted('always', 'once')
+    const guard = (await contain(home)).turn({ asker, signal: live() })
+    expect(await guard.write(file, live())).toBe(file)
+    expect(asker.asked[0]).toMatchObject({
+      kind: 'write_outside',
+      options: ['once', 'always', 'no'],
+    })
+    await guard.read(file, live())
+    expect(await guard.write(file, live())).toBe(file)
+    expect(asker.asked).toHaveLength(2)
+  })
+
+  it('in a wide folder no command card offers always until a folder is added', async () => {
+    const app = folderAt(home, 'code', 'app')
+    const asker = scripted('once', 'once')
+    const c = await contain(home)
+    const guard = c.turn({ asker, signal: live() })
+    await guard.command({ command: 'make', cwd: home, outside: true }, live())
+    expect(asker.asked[0]?.options).toEqual(['once', 'no'])
+    expect(await c.addFolder(app, { remember: true })).toBe(app)
+    await guard.command({ command: 'make', cwd: app, outside: true }, live())
+    expect(asker.asked[1]?.options).toEqual(['once', 'always', 'no'])
+  })
+
+  it('in a wide folder the read tool refuses the target of a credential link', async () => {
+    // The sandbox never hides a link's target under /var or a temporary folder: the dotfiles are in the real home,
+    // and the start folder that holds them is wide for that.
+    const dotfiles = mkdtempSync(join(savedHome ?? homedir(), 'stellarator-dotfiles-'))
+    try {
+      mkdirSync(join(dotfiles, 'aws'))
+      writeFileSync(join(dotfiles, 'aws', 'credentials'), 'CANARY')
+      mkdirSync(join(home, '.aws'))
+      symlinkSync(join(dotfiles, 'aws', 'credentials'), join(home, '.aws', 'credentials'))
+      const asker = scripted('once')
+      const c = await contain(dotfiles)
+      expect(c.folder).toEqual({ wide: 'keys' })
+      const error = await caught(
+        c.turn({ asker, signal: live() }).read(join(dotfiles, 'aws', 'credentials'), live()),
+      )
+      expect(error).toBeInstanceOf(ToolError)
+      expect(error?.message).toContain('where credentials are kept')
+      expect(asker.asked).toEqual([])
+    } finally {
+      rmSync(dotfiles, { recursive: true, force: true })
+    }
+  })
+
+  it('a path in an added folder is inside: read, write and a .env there', async () => {
+    const app = folderAt(home, 'code', 'app')
+    writeFileSync(join(app, '.env'), 'A=1')
+    const c = await contain(home)
+    await c.addFolder(app, { remember: true })
+    expect(c.folders()).toEqual([app])
+    const asker = scripted('once')
+    const guard = c.turn({ asker, signal: live() })
+    expect((await guard.read(join(app, 'a.ts'), live())).outside).toBe(false)
+    expect(await guard.write(join(app, 'src', 'b.ts'), live())).toBe(join(app, 'src', 'b.ts'))
+    expect((await guard.read(join(app, '.env'), live())).outside).toBe(false)
+    expect(asker.asked).toHaveLength(1)
+    expect(asker.asked[0]).toMatchObject({
+      kind: 'read_secret',
+      secret: 'folder',
+      inFolder: '.env',
+    })
+  })
+
+  it('a path in the start folder does not check the added folders', async () => {
+    // The check walks each added folder's git places: only a path the start folder does not hold needs it.
+    const app = folderAt(root, 'app')
+    writeFileSync(join(project, 'a.ts'), 'x')
+    const c = await contain()
+    await c.addFolder(app, { remember: true })
+    const guard = c.turn({ asker: scripted('once'), signal: live() })
+    fake.checkedCalls = 0
+    expect((await guard.read(join(project, 'a.ts'), live())).outside).toBe(false)
+    expect(await guard.write(join(project, 'b.ts'), live())).toBe(join(project, 'b.ts'))
+    expect(await guard.command({ command: 'ls', cwd: project, outside: true }, live())).toBe(
+      'outside',
+    )
+    expect(fake.checkedCalls).toBe(0)
+    expect((await guard.read(join(app, 'a.ts'), live())).outside).toBe(false)
+    expect(fake.checkedCalls).toBe(1)
+    expect(guard.writable()).toEqual([project, app])
+    expect(fake.checkedCalls).toBe(2)
+  })
+
+  it('a write outside that is remembered does not judge a folder to add', async () => {
+    const asker = scripted('always')
+    const guard = (await contain()).turn({ asker, signal: live() })
+    const path = join(root, 'out', 'x.ts')
+    expect(await guard.write(path, live())).toBe(path)
+    fake.addableCalls = 0
+    expect(await guard.write(path, live())).toBe(path)
+    expect(asker.asked).toHaveLength(1)
+    expect(fake.addableCalls).toBe(0)
+  })
+
+  it('a write in a wide folder names the folder to add', async () => {
+    const asker = scripted()
+    const guard = (await contain(home)).turn({ asker, signal: live() })
+    await expect(guard.write(join(home, 'newproj', 'src', 'a.ts'), live())).rejects.toThrow(
+      ToolError,
+    )
+    expect(asker.asked[0]).toMatchObject({ kind: 'write_outside', addDir: join(home, 'newproj') })
+    // From a folder that is not wide: the path's own folder, escaped as the card shows it. An outside .env too.
+    const odd = join(root, 'o‮d')
+    mkdirSync(odd)
+    writeFileSync(join(odd, '.env'), 'A=1')
+    const other = (await contain()).turn({ asker, signal: live() })
+    await expect(other.write(join(odd, 'x.ts'), live())).rejects.toThrow(ToolError)
+    await expect(other.read(join(odd, '.env'), live())).rejects.toThrow(ToolError)
+    expect(asker.asked[1]).toMatchObject({ kind: 'write_outside', addDir: escapeCommand(odd) })
+    expect(asker.asked[2]).toMatchObject({
+      kind: 'read_secret',
+      secret: 'outside',
+      addDir: escapeCommand(odd),
+    })
+  })
+
+  it('a write to a file directly in the home folder names none', async () => {
+    const asker = scripted()
+    const guard = (await contain(home)).turn({ asker, signal: live() })
+    await expect(guard.write(join(home, '.gitconfig'), live())).rejects.toThrow(ToolError)
+    expect(asker.asked).toHaveLength(1)
+    expect(asker.asked[0]?.kind).toBe('write_outside')
+    expect(asker.asked[0]?.addDir).toBeUndefined()
+  })
+
+  it('a write where no folder may be added names none', async () => {
+    const asker = scripted()
+    const atHome = (await contain(home)).turn({ asker, signal: live() })
+    for (const path of [
+      join(home, '.config', 'systemd', 'user', 'x.service'),
+      join(home, 'Library', 'LaunchAgents', 'x.plist'),
+    ]) {
+      await expect(atHome.write(path, live())).rejects.toThrow(ToolError)
+    }
+    const other = (await contain()).turn({ asker, signal: live() })
+    await expect(
+      other.write(join(dirname(realpathSync(process.execPath)), 'x'), live()),
+    ).rejects.toThrow(ToolError)
+    expect(asker.asked.map((r) => r.kind)).toEqual([
+      'write_outside',
+      'write_outside',
+      'write_outside',
+    ])
+    for (const r of asker.asked) expect(r.addDir, r.target).toBeUndefined()
+  })
+
+  it('addFolder refuses with the person’s line and lists nothing', async () => {
+    const { AddRefused } = await import('../../src/safety/containment.js')
+    writeFileSync(join(root, 'file.txt'), 'x')
+    mkdirSync(join(project, 'src'))
+    const c = await contain()
+    for (const [path, message] of [
+      [join(root, 'file.txt'), `${join(root, 'file.txt')} is not a folder.`],
+      [home, '~ cannot be added: it is your home folder.'],
+      [join(home, '.ssh'), '~/.ssh cannot be added: keys and passwords are kept inside it.'],
+      [join(project, 'src'), `${join(project, 'src')} is already inside this folder.`],
+      [join(home, 'notes'), '~/notes is not there.'],
+    ] as const) {
+      const error = await caught(c.addFolder(path, { remember: true }))
+      expect(error, path).toBeInstanceOf(AddRefused)
+      expect(error?.message, path).toBe(message)
+      expect((error as InstanceType<typeof AddRefused>).missing, path).toBe(
+        path === join(home, 'notes'),
+      )
+    }
+    expect(c.folders()).toEqual([])
+    expect(c.remembered().folders).toEqual([])
+    expect(existsSync(join(home, 'notes'))).toBe(false)
+    // Made when asked to, and listed.
+    expect(await c.addFolder(join(home, 'notes'), { remember: true, make: true })).toBe(
+      join(home, 'notes'),
+    )
+    expect(c.folders()).toEqual([join(home, 'notes')])
+  })
+
+  it('addFolder makes nothing where the folder would land in a refused place', async () => {
+    symlinkSync(join(home, '.ssh'), join(home, 'lnk'))
+    const c = await contain()
+    const error = await caught(
+      c.addFolder(join(home, 'lnk', 'new'), { remember: true, make: true }),
+    )
+    expect(error?.constructor.name).toBe('AddRefused')
+    expect(existsSync(join(home, '.ssh', 'new'))).toBe(false)
+    expect(c.folders()).toEqual([])
+  })
+
+  it("takes a folder on a Windows drive at the drive's own spelling: a profile typed in another case holds keys", async () => {
+    // A stand-in drive: this filesystem minds case, so the other spelling is not there, which is how a drive's
+    // folder typed in another case reaches every check (its real path keeps the case it was typed in).
+    const drive = join(root, 'drive')
+    mkdirSync(join(drive, 'Users', 'me', 'Code'), { recursive: true })
+    fake.drives = [drive]
+    const { addable, wideOf } = await import('../../src/safety/sandbox.js')
+    const typed = join(drive, 'users', 'ME')
+    const c = await contain()
+    expect((await caught(c.addFolder(typed, { remember: true, make: true })))?.message).toBe(
+      `${join(drive, 'Users', 'me')} cannot be added: keys and passwords are kept inside it.`,
+    )
+    expect(addable(typed, { start: project, home, stellaratorHome: stHome, folders: [] })).toMatch(
+      /keys and passwords are kept inside it/,
+    )
+    expect(wideOf(typed, home, stHome)).toBe('keys')
+    expect(readdirSync(drive)).toEqual(['Users'])
+    // Another folder there is added, and stored, as the drive spells it.
+    expect(await c.addFolder(join(drive, 'USERS', 'me', 'code'), { remember: true })).toBe(
+      join(drive, 'Users', 'me', 'Code'),
+    )
+    expect(c.remembered().folders).toEqual([join(drive, 'Users', 'me', 'Code')])
+  })
+
+  it('a name on a drive spelled in another case than a link is judged where the link leads, and nothing is made', async () => {
+    // A folder that minds case (a drive's opt-in, and this filesystem): `link` is not there, `Link` is, and it
+    // leads into a profile's keys.
+    const drive = join(root, 'drive')
+    mkdirSync(join(drive, 'Users', 'me', '.ssh'), { recursive: true })
+    mkdirSync(join(drive, 'other'))
+    symlinkSync(join(drive, 'Users', 'me', '.ssh'), join(drive, 'other', 'Link'))
+    fake.drives = [drive]
+    const c = await contain()
+    const error = await caught(c.addFolder(join(drive, 'other', 'link', 'new'), { make: true }))
+    expect(error?.constructor.name).toBe('AddRefused')
+    expect(existsSync(join(drive, 'Users', 'me', '.ssh', 'new'))).toBe(false)
+    expect(c.folders()).toEqual([])
+  })
+
+  it('a hand-written "/" in the file makes nothing inside', async () => {
+    mkdirSync(dirname(permissionsFile()), { recursive: true })
+    writeFileSync(
+      permissionsFile(),
+      JSON.stringify({ project, hosts: [], commands: [], writes: [], reads: [], folders: ['/'] }),
+    )
+    const c = await contain()
+    expect(c.remembered().folders).toEqual(['/'])
+    expect(c.folders()).toEqual([])
+    const asker = scripted()
+    await expect(c.turn({ asker, signal: live() }).write(join(home, 'x'), live())).rejects.toThrow(
+      ToolError,
+    )
+    expect(asker.asked[0]?.kind).toBe('write_outside')
+  })
+
+  it('a folder added for a run is not written to the file', async () => {
+    const b = folderAt(home, 'code', 'b')
+    const d = folderAt(home, 'code', 'd')
+    const c = await openContainment({ cwd: project, home: stHome, sessionDir, folders: [b] })
+    open.push(c)
+    expect(c.folders()).toEqual([b])
+    await c.addFolder(d, { remember: false })
+    expect(c.folders()).toEqual([b, d])
+    expect(c.remembered().folders).toEqual([])
+    expect(existsSync(permissionsFile())).toBe(false)
+    const asker = scripted()
+    const guard = c.turn({ asker, signal: live() })
+    expect((await guard.read(join(b, 'a.ts'), live())).outside).toBe(false)
+    expect(await guard.write(join(d, 'c.ts'), live())).toBe(join(d, 'c.ts'))
+    expect(asker.asked).toEqual([])
+    expect(guard.writable()).toEqual(expect.arrayContaining([project, b, d]))
+  })
+
+  describe('a program in an added folder', () => {
+    const saved = process.env.PATH
+    afterEach(() => {
+      process.env.PATH = saved
+    })
+    const tools = () => {
+      const dir = folderAt(home, 'tools')
+      mkdirSync(join(dir, 'bin'))
+      writeFileSync(join(dir, 'bin', 'mytool'), '#!/bin/sh\n', { mode: 0o755 })
+      process.env.PATH = `${join(dir, 'bin')}:${saved}`
+      return dir
+    }
+    const planted = 'its program is in a folder commands can write, or not found'
+
+    it('a program in an added folder is never the one an always runs outside', async () => {
+      const dir = tools()
+      const c = await contain()
+      await c.addFolder(dir, { remember: true })
+      const asker = scripted('always', 'no')
+      const guard = c.turn({ asker, signal: live() })
+      await guard.command(
+        { command: 'mytool a', cwd: project, outside: true, prefix: 'mytool' },
+        live(),
+      )
+      await expect(
+        guard.command({ command: 'mytool b', cwd: project, outside: true }, live()),
+      ).rejects.toThrow(ToolError)
+      expect(asker.asked).toHaveLength(2)
+      expect(asker.asked[1]?.title).toContain(planted)
+    })
+
+    it('forgetting a folder does not make what is in it trusted in this session', async () => {
+      const dir = tools()
+      const c = await contain()
+      await c.addFolder(dir, { remember: true })
+      const asker = scripted('always', 'no', 'no')
+      const guard = c.turn({ asker, signal: live() })
+      await guard.command(
+        { command: 'mytool a', cwd: project, outside: true, prefix: 'mytool' },
+        live(),
+      )
+      await expect(
+        guard.command({ command: 'mytool b', cwd: project, outside: true }, live()),
+      ).rejects.toThrow(ToolError)
+      await c.forget('folders', dir)
+      expect(c.folders()).toEqual([])
+      expect(guard.writable()).toContain(dir)
+      await expect(
+        guard.command({ command: 'mytool c', cwd: project, outside: true }, live()),
+      ).rejects.toThrow(ToolError)
+      expect(asker.asked).toHaveLength(3)
+      expect(asker.asked[2]?.title).toContain(planted)
+    })
+  })
+
+  it('the first sandboxed command of a turn in a wide folder carries the note', async () => {
+    const spec = { cwd: home, writableFile: join(root, 'w'), argv: ['true'], env: {} }
+    const c = await contain(home)
+    const run = async (guard: ReturnType<Containment['turn']>) => {
+      guard.callStarted()
+      expect(await guard.command({ command: 'ls', cwd: home, outside: false }, live())).toBe(
+        'sandbox',
+      )
+      guard.spec(spec)
+      return guard.notes()
+    }
+    const first = c.turn({ asker: scripted(), signal: live() })
+    expect(await run(first)).toEqual([
+      `[Commands cannot change ${home} in this session: it is read-only to them. They write in the temporary folders and in the folders the person added: none yet.]`,
+    ])
+    expect(await run(first)).toEqual([])
+    const app = folderAt(home, 'code', 'app')
+    await c.addFolder(app, { remember: true })
+    fake.skipped = [join(home, 'gone')]
+    expect(await run(c.turn({ asker: scripted(), signal: live() }))).toEqual([
+      `[Commands cannot change ${home} in this session: it is read-only to them. They write in the temporary folders and in the folders the person added: ${app}.]`,
+      `[${join(home, 'gone')} is no longer a folder commands may be given, so they cannot write there.]`,
+    ])
+    // A folder that is not wide has no such note.
+    fake.skipped = []
+    expect(await run((await contain()).turn({ asker: scripted(), signal: live() }))).toEqual([])
   })
 })

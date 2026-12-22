@@ -3,8 +3,9 @@ import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { PassThrough } from 'node:stream'
 import { afterEach, describe, expect, it, vi } from 'vitest'
-import { activeLine, forgetToken, polytropeCommand, signedIn } from '../../src/polytrope/commands'
+import { forgetToken, polytropeCommand, signedIn, whoIs } from '../../src/polytrope/commands'
 import { credentialStore } from '../../src/polytrope/credentials'
+import { ROUTES } from '../../src/providers/routes'
 
 const S = 'http://127.0.0.1:9'
 const TOKEN = 'plt_SECRET-device-token'
@@ -173,21 +174,16 @@ describe('polytropeCommand', () => {
     expect(await store.load(S)).toBeNull()
   })
 
-  it('activeLine names the sign-in, what the model uses, and the variable that sets the server', async () => {
+  it('whoIs: null when nobody is signed in, else the account, or a sign-in without it when the server does not answer', async () => {
     const { env, store } = setup()
-    const at = `at ${S}, which STELLARATOR_POLYTROPE_URL sets`
-    expect(await activeLine({ ...env, ANTHROPIC_API_KEY: 'k' }, 'anthropic/claude-haiku-5-5')).toBe(
-      `Not signed in to Polytrope (${at}). anthropic/claude-haiku-5-5 uses ANTHROPIC_API_KEY from the environment.`,
-    )
+    expect(await whoIs(env)).toBeNull()
     await store.save(S, cred)
-    expect(await activeLine(env, 'polytrope/m')).toBe(
-      `Signed in to Polytrope on ada-laptop (${at}). polytrope/m runs on this sign-in.`,
-    )
-    expect(await activeLine(env, 'openai-chat/m')).toBe(
-      `Signed in to Polytrope on ada-laptop (${at}). openai-chat/m needs OPENAI_API_KEY, which is not set.`,
-    )
-    const { env: plain } = setup(DEFAULT)
-    expect(await activeLine(plain, 'demo/script')).toBe('Not signed in to Polytrope.')
+    stub(() => json(200, { email: 'ada@example.com', balanceLeftUsd: 4.5 }))
+    expect(await whoIs(env)).toEqual({ email: 'ada@example.com', leftUsd: 4.5 })
+    stub(() => err(500, 'server_error', 'down'))
+    expect(await whoIs(env)).toEqual({ email: null, leftUsd: null })
+    stub(() => json(200, { balanceLeftUsd: 1 }))
+    expect(await whoIs(env)).toEqual({ email: null, leftUsd: 1 })
   })
 
   it('login at the default server does not name it, and escapes what the server sends', async () => {
@@ -1397,5 +1393,416 @@ describe('signedIn', () => {
     })
     await store.save(S, cred)
     expect(await signedIn(env)).toEqual({ server: S, credential: cred })
+  })
+})
+
+const SENTINEL = `sk-ant-sentinel-${'Z9'.repeat(20)}4f2a`
+const HEAD = SENTINEL.slice(0, -4)
+const GUARD_LINE = 'A command run by an agent cannot use the Polytrope account.\n'
+
+type Answerer = (url: string, init: RequestInit) => Response
+const listOf = (...ids: string[]) =>
+  json(200, { data: ids.map((id) => ({ id, type: 'model', display_name: id })), has_more: false })
+
+/** `setup()` with the key typed on stdin, and a fetch that never reaches the network. */
+const keysSetup = (o: { stdin?: string; answer?: Answerer; tty?: boolean } = {}) => {
+  const s = setup()
+  const seen: { url: string; init: RequestInit }[] = []
+  const stdin = Object.assign(new PassThrough(), {
+    isTTY: o.tty,
+    setRawMode: vi.fn(),
+  })
+  if (o.stdin !== undefined) stdin.end(o.stdin)
+  const io = Object.assign(s.io, {
+    stdin,
+    errTTY: o.tty,
+    fetch: (async (url: string, init: RequestInit) => {
+      seen.push({ url: String(url), init })
+      return (o.answer ?? (() => listOf('claude-haiku-5-5', 'claude-x')))(String(url), init)
+    }) as unknown as typeof fetch,
+  })
+  const config = () => JSON.parse(readFileSync(join(s.env.STELLARATOR_HOME, 'config.json'), 'utf8'))
+  return { ...s, io, seen, stdin, config }
+}
+const noKey = (s: { io: { stdout: string; stderr: string } }) => {
+  expect(s.io.stdout).not.toContain(HEAD)
+  expect(s.io.stderr).not.toContain(HEAD)
+}
+
+describe('stellarator login key', () => {
+  it('login key anthropic reads stdin', async () => {
+    const s = keysSetup({ stdin: `${SENTINEL}\n` })
+    expect(await polytropeCommand(['login', 'key', 'anthropic'], s.io)).toBe(0)
+    expect(s.io.stdout).toContain('✓ Anthropic accepted the key.')
+    expect(s.seen).toHaveLength(1)
+    expect(new URL(s.seen[0]?.url ?? '').host).toBe('api.anthropic.com')
+    expect(await s.store.readRoute('anthropic')).toBe(SENTINEL)
+    expect(s.config()).toEqual({ model: 'anthropic/claude-haiku-5-5', routes: { anthropic: {} } })
+    noKey(s)
+  })
+
+  it('takes everything up to the first line break, of any kind', async () => {
+    for (const end of ['\r\nignored', '\rignored', '\nignored', '']) {
+      const s = keysSetup({ stdin: `${SENTINEL}${end}` })
+      expect(await polytropeCommand(['login', 'key', 'anthropic'], s.io)).toBe(0)
+      expect(await s.store.readRoute('anthropic')).toBe(SENTINEL)
+    }
+  })
+
+  it('at a terminal reads one line with echo off, and prints no part of it', async () => {
+    const s = keysSetup({ tty: true })
+    s.stdin.write(`${SENTINEL.slice(0, 20)}Q\x7f`)
+    s.stdin.end(`${SENTINEL.slice(20)}\r`)
+    expect(await polytropeCommand(['login', 'key', 'anthropic'], s.io)).toBe(0)
+    expect(s.stdin.setRawMode).toHaveBeenNthCalledWith(1, true)
+    expect(s.stdin.setRawMode).toHaveBeenLastCalledWith(false)
+    expect(await s.store.readRoute('anthropic')).toBe(SENTINEL)
+    expect(s.io.stderr).not.toContain(SENTINEL.slice(5, 15))
+    noKey(s)
+  })
+
+  it('a key given as a word is refused without being printed', async () => {
+    for (const argv of [
+      ['login', 'key', 'anthropic', SENTINEL],
+      ['login', 'key', SENTINEL],
+      ['login', 'key', 'openai-chat', 'http://127.0.0.1:9/v1', SENTINEL],
+      ['login', 'key', 'openai', SENTINEL, 'x'],
+    ]) {
+      const s = keysSetup({ stdin: `${SENTINEL}\n` })
+      expect(await polytropeCommand(argv, s.io)).toBe(1)
+      expect(s.io.stderr).toMatch(/^Usage: stellarator login\b/)
+      noKey(s)
+      expect(s.seen).toHaveLength(0)
+      expect(await s.store.readRoute('anthropic')).toBeNull()
+    }
+  })
+
+  it('login key openai-chat refuses an address addressProblem refuses', async () => {
+    for (const address of ['http://10.0.0.5/v1', 'https://u:p@h/v1?key=x', 'nonsense']) {
+      const s = keysSetup({ stdin: `${SENTINEL}\n` })
+      expect(await polytropeCommand(['login', 'key', 'openai-chat', address], s.io)).toBe(1)
+      expect(s.io.stderr).toMatch(/^▲ That is not an address a key can be sent to: /)
+      expect(s.io.stderr).not.toContain('u:p')
+      expect(s.seen).toHaveLength(0)
+      expect(await s.store.readRoute('openai-chat')).toBeNull()
+    }
+    const s = keysSetup({ stdin: `${SENTINEL}\n` })
+    expect(await polytropeCommand(['login', 'key', 'openai-chat'], s.io)).toBe(1)
+    expect(s.io.stderr).toMatch(/^Usage: stellarator login\b/)
+  })
+
+  it('openai-chat keeps its address with the key, and the first listed model is the default', async () => {
+    const s = keysSetup({
+      stdin: `${SENTINEL}\n`,
+      answer: () => json(200, { data: [{ id: 'local-model' }] }),
+    })
+    expect(
+      await polytropeCommand(['login', 'key', 'openai-chat', 'http://127.0.0.1:9/v1'], s.io),
+    ).toBe(0)
+    expect(s.seen[0]?.url).toBe('http://127.0.0.1:9/v1/models')
+    expect(s.io.stdout).toContain('The key for 127.0.0.1:9 could not be checked.')
+    expect(s.config()).toEqual({
+      model: 'openai-chat/local-model',
+      routes: { 'openai-chat': { baseUrl: 'http://127.0.0.1:9/v1' } },
+    })
+  })
+
+  it('a provider that echoes the key in its 401 is not quoted', async () => {
+    const s = keysSetup({
+      stdin: `${SENTINEL}\n`,
+      answer: () => err(401, 'x', `Incorrect API key provided: ${SENTINEL}`),
+    })
+    expect(
+      await polytropeCommand(['login', 'key', 'openai-chat', 'http://127.0.0.1:9/v1'], s.io),
+    ).toBe(1)
+    expect(s.io.stdout).toBe('▲ 127.0.0.1:9 refused this key (401).\n')
+    noKey(s)
+    expect(await s.store.readRoute('openai-chat')).toBeNull()
+  })
+
+  it('a provider that echoes the key in a 429 is masked', async () => {
+    const s = keysSetup({
+      stdin: `${SENTINEL}\n`,
+      answer: () => err(429, 'x', `Rate limit for ${SENTINEL}`),
+    })
+    expect(
+      await polytropeCommand(['login', 'key', 'openai-chat', 'http://127.0.0.1:9/v1'], s.io),
+    ).toBe(0)
+    expect(s.io.stdout).toContain('The key for 127.0.0.1:9 could not be checked.')
+    noKey(s)
+  })
+
+  it('a key that is too short is not tried', async () => {
+    const s = keysSetup({ stdin: 'short\n' })
+    expect(await polytropeCommand(['login', 'key', 'anthropic'], s.io)).toBe(1)
+    expect(s.io.stdout).toBe('▲ That is too short to be a key.\n')
+    expect(s.seen).toHaveLength(0)
+  })
+
+  it('a key that cannot be reached is not saved, exit 1', async () => {
+    const s = keysSetup({
+      stdin: `${SENTINEL}\n`,
+      answer: () => err(500, 'x', `down ${SENTINEL}`),
+    })
+    expect(await polytropeCommand(['login', 'key', 'anthropic'], s.io)).toBe(1)
+    expect(s.io.stdout).toMatch(
+      /^▲ Anthropic could not be reached \(.*\), so the key was not checked or saved\.\n$/,
+    )
+    noKey(s)
+    expect(await s.store.readRoute('anthropic')).toBeNull()
+  })
+
+  it('a config that cannot be written takes the key back out', async () => {
+    const s = keysSetup({ stdin: `${SENTINEL}\n` })
+    mkdirSync(s.env.STELLARATOR_HOME, { recursive: true })
+    writeFileSync(join(s.env.STELLARATOR_HOME, 'config.json'), '{ broken')
+    expect(await polytropeCommand(['login', 'key', 'anthropic'], s.io)).toBe(1)
+    expect(s.io.stdout).toMatch(/^▲ The key was not saved: .*could not be read/)
+    expect(await s.store.readRoute('anthropic')).toBeNull()
+    expect(readFileSync(join(s.env.STELLARATOR_HOME, 'config.json'), 'utf8')).toBe('{ broken')
+    noKey(s)
+  })
+
+  it('under an agent’s command every key subcommand is refused, before anything is read', async () => {
+    for (const argv of [
+      ['login', 'key', 'anthropic'],
+      ['login', 'key', 'anthropic', SENTINEL],
+      ['login', 'polytrope'],
+      ['logout', 'anthropic'],
+      ['logout', '--all'],
+      ['models', 'openai'],
+      ['models', 'anything', 'else'],
+    ]) {
+      const s = keysSetup({ stdin: `${SENTINEL}\n` })
+      s.io.env = { ...s.env, STELLARATOR_SESSION: '1' }
+      expect(await polytropeCommand(argv, s.io)).toBe(1)
+      expect(s.io.stderr).toBe(GUARD_LINE)
+      expect(s.io.stdout).toBe('')
+      expect(s.seen).toHaveLength(0)
+      expect(await s.store.readRoute('anthropic')).toBeNull()
+    }
+  })
+})
+
+describe('stellarator login at a terminal', () => {
+  /** Answers each prompt, in order, once its text has been printed. */
+  const answering = (s: ReturnType<typeof keysSetup>, replies: [string, string][]) => {
+    const printed = s.io.err
+    s.io.err = (text: string) => {
+      printed(text)
+      const next = replies[0]
+      if (next && s.io.stderr.endsWith(next[0])) {
+        replies.shift()
+        s.stdin.write(next[1])
+      }
+    }
+  }
+
+  it('with no route and no terminal is Polytrope’s, as before', async () => {
+    const s = keysSetup({ stdin: '2\n' })
+    const calls = stub(() => json(400, { error: { code: 'access_denied', message: 'No.' } }))
+    expect(await polytropeCommand(['login'], s.io)).toBe(1)
+    expect(calls[0]?.url).toBe(`${S}/v1/device/code`)
+    expect(s.io.stderr).not.toContain('How do you want')
+  })
+
+  it('lists the two ways, then takes a key through the provider and the key', async () => {
+    const s = keysSetup({ tty: true })
+    answering(s, [
+      ['Number: ', '2\n'],
+      ['Number: ', '1\n'],
+      ['nothing is shown): ', `${SENTINEL}\r`],
+    ])
+    s.stdin.write('')
+    expect(await polytropeCommand(['login'], s.io)).toBe(0)
+    expect(s.io.stderr).toContain('1. Polytrope account')
+    expect(s.io.stderr).toContain('2. An API key')
+    expect(s.io.stderr).toContain('1. Anthropic')
+    expect(await s.store.readRoute('anthropic')).toBe(SENTINEL)
+    noKey(s)
+  })
+
+  it('asks for the address of Another address, and refuses one that is no address for a key', async () => {
+    const s = keysSetup({ tty: true })
+    const index = String(
+      ROUTES.filter((r) => r.kind === 'key').findIndex((r) => r.id === 'openai-chat') + 1,
+    )
+    answering(s, [
+      ['Number: ', '2\n'],
+      ['Number: ', `${index}\n`],
+      ['Address: ', 'http://10.0.0.5/v1\n'],
+    ])
+    expect(await polytropeCommand(['login'], s.io)).toBe(1)
+    expect(s.io.stderr).toContain('▲ That is not an address a key can be sent to: ')
+    expect(s.seen).toHaveLength(0)
+  })
+
+  it('an empty address is refused before the key is asked for', async () => {
+    const s = keysSetup({ tty: true })
+    const index = String(
+      ROUTES.filter((r) => r.kind === 'key').findIndex((r) => r.id === 'openai-chat') + 1,
+    )
+    answering(s, [
+      ['Number: ', '2\n'],
+      ['Number: ', `${index}\n`],
+      ['Address: ', '\n'],
+    ])
+    expect(await polytropeCommand(['login'], s.io)).toBe(1)
+    expect(s.io.stderr).toContain(
+      '▲ That is not an address a key can be sent to: it is not an address.',
+    )
+    expect(s.io.stderr).not.toContain('Paste the key')
+    expect(s.seen).toHaveLength(0)
+  })
+
+  it('a number that is not on the list is refused', async () => {
+    const s = keysSetup({ tty: true })
+    answering(s, [['Number: ', '9\n']])
+    expect(await polytropeCommand(['login'], s.io)).toBe(1)
+    expect(s.io.stderr).toContain('That is not one of the numbers.')
+  })
+})
+
+describe('stellarator logout by route', () => {
+  const keyed = async (s: ReturnType<typeof keysSetup>, ids: string[]) => {
+    for (const id of ids) await s.store.saveRoute(id, SENTINEL)
+    mkdirSync(s.env.STELLARATOR_HOME, { recursive: true })
+    writeFileSync(
+      join(s.env.STELLARATOR_HOME, 'config.json'),
+      JSON.stringify({ model: 'x/y', routes: Object.fromEntries(ids.map((id) => [id, {}])) }),
+    )
+  }
+
+  it('logout <route> removes one key; logout names what is still set up', async () => {
+    const s = keysSetup()
+    await keyed(s, ['anthropic', 'openai'])
+    expect(await polytropeCommand(['logout', 'anthropic'], s.io)).toBe(0)
+    expect(s.io.stderr).toBe('Removed the Anthropic key.\n')
+    expect(await s.store.readRoute('anthropic')).toBeNull()
+    expect(await s.store.readRoute('openai')).toBe(SENTINEL)
+    expect(s.config()).toEqual({ model: 'x/y', routes: { openai: {} } })
+
+    s.io.stderr = ''
+    s.io.env = { ...s.env, OPENROUTER_API_KEY: 'sk-or-v1-0123456789abcdef' }
+    expect(await polytropeCommand(['logout'], s.io)).toBe(0)
+    expect(s.io.stderr).toBe('Not signed in.\nStill set up: OpenAI key, OpenRouter key.\n')
+    noKey(s)
+  })
+
+  it('logout alone says nothing more when nothing else is set up', async () => {
+    const s = keysSetup()
+    expect(await polytropeCommand(['logout'], s.io)).toBe(0)
+    expect(s.io.stderr).toBe('Not signed in.\n')
+  })
+
+  it('logout --all removes every route’s key and the sign-in', async () => {
+    const s = keysSetup()
+    await keyed(s, ['anthropic', 'openai'])
+    await s.store.save(S, cred)
+    const calls = stub(() => new Response(null, { status: 204 }))
+    expect(await polytropeCommand(['logout', '--all'], s.io)).toBe(0)
+    expect(s.io.stderr).toBe(
+      'Removed the Anthropic key.\nRemoved the OpenAI key.\nSigned out of Polytrope.\n',
+    )
+    expect(await s.store.readRoute('anthropic')).toBeNull()
+    expect(await s.store.readRoute('openai')).toBeNull()
+    expect(await s.store.load(S)).toBeNull()
+    expect(calls).toHaveLength(1)
+    expect(s.config().routes).toEqual({})
+  })
+
+  it('a word that is not a route is a usage error that does not print it', async () => {
+    const s = keysSetup()
+    await keyed(s, ['anthropic'])
+    for (const word of [SENTINEL, 'polytrope-x', '--everything']) {
+      s.io.stderr = ''
+      expect(await polytropeCommand(['logout', word], s.io)).toBe(1)
+      expect(s.io.stderr).toMatch(/^Usage: stellarator logout\b[^\n]*\n$/)
+      noKey(s)
+    }
+    expect(await s.store.readRoute('anthropic')).toBe(SENTINEL)
+  })
+
+  it('logout polytrope is today’s logout', async () => {
+    const s = keysSetup()
+    await s.store.save(S, cred)
+    stub(() => new Response(null, { status: 204 }))
+    expect(await polytropeCommand(['logout', 'polytrope'], s.io)).toBe(0)
+    expect(s.io.stderr).toBe('Signed out of Polytrope.\n')
+  })
+})
+
+describe('stellarator models by route', () => {
+  it('lists a route’s models, one per line, with the stored key sent to its own address only', async () => {
+    const s = keysSetup()
+    await s.store.saveRoute('anthropic', SENTINEL)
+    expect(await polytropeCommand(['models', 'anthropic'], s.io)).toBe(0)
+    expect(s.io.stdout).toBe('claude-haiku-5-5\nclaude-x\n')
+    expect(s.seen).toHaveLength(1)
+    expect(new URL(s.seen[0]?.url ?? '').host).toBe('api.anthropic.com')
+    noKey(s)
+  })
+
+  it('a key in the environment wins over a stored one', async () => {
+    const s = keysSetup({
+      answer: (url) => json(200, { data: [{ id: url.includes('openai') ? 'gpt-x' : '?' }] }),
+    })
+    await s.store.saveRoute('openai', SENTINEL)
+    s.io.env = { ...s.env, OPENAI_API_KEY: 'sk-env-0123456789abcdef' }
+    expect(await polytropeCommand(['models', 'openai'], s.io)).toBe(0)
+    const headers = (s.seen[0]?.init.headers ?? {}) as Record<string, string>
+    expect(headers.authorization).toBe('Bearer sk-env-0123456789abcdef')
+  })
+
+  it('a route that lists none prints its suggested model and says so', async () => {
+    const s = keysSetup({ answer: () => json(200, {}) })
+    await s.store.saveRoute('openrouter', SENTINEL)
+    expect(await polytropeCommand(['models', 'openrouter'], s.io)).toBe(0)
+    expect(s.io.stdout).toBe('anthropic/claude-haiku-5.5\n')
+    expect(s.io.stderr).toBe('OpenRouter gave no list of models.\n')
+  })
+
+  it('a refusal is Stellarator’s own line, never the provider’s words', async () => {
+    const s = keysSetup({ answer: () => err(401, 'x', `bad key ${SENTINEL}`) })
+    await s.store.saveRoute('anthropic', SENTINEL)
+    expect(await polytropeCommand(['models', 'anthropic'], s.io)).toBe(1)
+    expect(s.io.stderr).toBe('▲ Anthropic refused this key (401).\n')
+    expect(s.io.stdout).toBe('')
+    noKey(s)
+  })
+
+  it('a stored key is never sent to an address a variable names', async () => {
+    const s = keysSetup()
+    await s.store.saveRoute('anthropic', SENTINEL)
+    s.io.env = { ...s.env, ANTHROPIC_BASE_URL: 'http://127.0.0.1:9' }
+    expect(await polytropeCommand(['models', 'anthropic'], s.io)).toBe(1)
+    expect(s.seen).toHaveLength(0)
+    noKey(s)
+  })
+
+  it('a short key in the environment does not mangle the model ids', async () => {
+    const s = keysSetup({ answer: () => json(200, { data: [{ id: 'gpt-x' }, { id: 'xx' }] }) })
+    s.io.env = { ...s.env, OPENAI_API_KEY: 'x' }
+    expect(await polytropeCommand(['models', 'openai'], s.io)).toBe(0)
+    expect(s.io.stdout).toBe('gpt-x\nxx\n')
+  })
+
+  it('with no key says how to add one', async () => {
+    const s = keysSetup()
+    expect(await polytropeCommand(['models', 'openai'], s.io)).toBe(1)
+    expect(s.io.stderr).toBe('No OpenAI key. Run stellarator login key openai.\n')
+    expect(s.seen).toHaveLength(0)
+  })
+
+  it('models polytrope is today’s, and any other word is a usage error', async () => {
+    const s = keysSetup()
+    await s.store.save(S, cred)
+    const calls = stub(() => json(200, { models: [] }))
+    expect(await polytropeCommand(['models', 'polytrope'], s.io)).toBe(0)
+    expect(calls[0]?.url).toBe(`${S}/v1/gateway/models`)
+    s.io.stderr = ''
+    expect(await polytropeCommand(['models', SENTINEL], s.io)).toBe(1)
+    expect(s.io.stderr).toMatch(/^Usage: stellarator models\b[^\n]*\n$/)
+    noKey(s)
   })
 })

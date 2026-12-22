@@ -19,8 +19,9 @@ import {
 import { createServer, type Server, type Socket } from 'node:net'
 import { homedir, tmpdir } from 'node:os'
 import { dirname, join } from 'node:path'
-import { afterAll, afterEach, describe, expect, it, vi } from 'vitest'
+import { afterAll, afterEach, beforeAll, describe, expect, it, vi } from 'vitest'
 import {
+  commandTmpdir,
   hiddenNames,
   hiddenPaths,
   mountAliases,
@@ -98,6 +99,21 @@ describe('mountAliases', () => {
   })
 })
 
+describe('commandTmpdir', () => {
+  const cache = '/h/.stellarator/cache/0123456789abcdef'
+  const tmp = realpathSync('/tmp')
+  it('is the project’s cache folder only where TMPDIR lies in a wide folder under /tmp', () => {
+    expect(commandTmpdir(tmp, tmp, 'keys', cache)).toBe(join(cache, 'tmp'))
+    expect(commandTmpdir(join(tmp, 'w', 't'), join(tmp, 'w'), 'repos', cache)).toBe(
+      join(cache, 'tmp'),
+    )
+    // Not wide, TMPDIR elsewhere, or a wide folder outside /tmp: TMPDIR as it is.
+    expect(commandTmpdir(tmp, tmp, undefined, cache)).toBe(tmp)
+    expect(commandTmpdir(tmp, join(tmp, 'w'), 'keys', cache)).toBe(tmp)
+    expect(commandTmpdir('/h/tmp', '/h', 'home', cache)).toBe('/h/tmp')
+  })
+})
+
 describe('hiddenNames', () => {
   it('hold the shell histories, more tool tokens, and whole credential folders', () => {
     const names = hiddenNames('/h', '/h/.stellarator')
@@ -124,6 +140,38 @@ describe('hiddenNames', () => {
     ])
       expect(names).toContain(`/h/${name}`)
     expect(names).toContain('/h/.stellarator/auth')
+  })
+
+  it('hides the machine folder', () => {
+    expect(hiddenNames('/h', '/h/.stellarator')).toContain('/h/.stellarator/machine')
+  })
+
+  it("hides each Windows profile's credential places", () => {
+    const drive = realpathSync(mkdtempSync(join(tmpdir(), 'stellarator-drive-')))
+    const empty = realpathSync(mkdtempSync(join(tmpdir(), 'stellarator-drive-empty-')))
+    try {
+      mkdirSync(join(drive, 'Users', 'me'), { recursive: true })
+      mkdirSync(join(drive, 'Users', 'Public'))
+      writeFileSync(join(drive, 'Users', 'desktop.ini'), '')
+      const names = hiddenNames('/h', '/h/.stellarator', [drive])
+      for (const name of [
+        'me/.ssh',
+        'me/.aws',
+        'me/AppData/Roaming/Microsoft/Credentials',
+        'me/AppData/Local/Google',
+        'me/_netrc',
+        'Public/.ssh',
+      ])
+        expect(names).toContain(join(drive, 'Users', name))
+      expect(names.filter((n) => n.startsWith(join(drive, 'Users', 'desktop.ini')))).toEqual([])
+      // The Linux home's places stay.
+      expect(names).toContain('/h/.ssh')
+      // A drive with no Users folder adds nothing.
+      expect(hiddenNames('/h', '/h/.st', [empty])).toEqual(hiddenNames('/h', '/h/.st', []))
+    } finally {
+      rmSync(drive, { recursive: true, force: true })
+      rmSync(empty, { recursive: true, force: true })
+    }
   })
 })
 
@@ -215,6 +263,71 @@ describe('hiddenPaths, links inside a hidden folder', () => {
     } finally {
       rmSync(top, { recursive: true, force: true })
       rmSync(inTmp, { recursive: true, force: true })
+    }
+  })
+
+  it('hides a target inside the project (a dotfiles project)', () => {
+    const top = realpathSync(mkdtempSync(join(linkBase, 'unit-')))
+    // Outside the home folder, under /var: only the project makes its targets hidden.
+    const pro = realpathSync(mkdtempSync(join('/var/tmp', 'stellarator-unit-dotfiles-')))
+    try {
+      const home = join(top, 'home')
+      mkdirSync(join(home, '.aws'), { recursive: true })
+      mkdirSync(join(pro, 'aws'), { recursive: true })
+      writeFileSync(join(pro, 'aws', 'credentials'), 'k')
+      symlinkSync(join(pro, 'aws', 'credentials'), join(home, '.aws', 'credentials'))
+      expect(hiddenPaths(home, join(home, '.stellarator'), pro)).toContain(
+        join(pro, 'aws', 'credentials'),
+      )
+    } finally {
+      rmSync(top, { recursive: true, force: true })
+      rmSync(pro, { recursive: true, force: true })
+    }
+  })
+
+  it('in a wide folder outside the home folder hides the targets inside it, itself included; not in one holding the home folder', () => {
+    const top = realpathSync(mkdtempSync(join(linkBase, 'unit-')))
+    const wide = realpathSync(mkdtempSync(join('/var/tmp', 'stellarator-unit-wide-')))
+    try {
+      const home = join(top, 'home')
+      mkdirSync(join(home, '.aws'), { recursive: true })
+      mkdirSync(join(home, '.ssh'), { recursive: true })
+      mkdirSync(join(wide, 'aws'))
+      writeFileSync(join(wide, 'aws', 'credentials'), 'k')
+      symlinkSync(join(wide, 'aws', 'credentials'), join(home, '.aws', 'credentials'))
+      symlinkSync(wide, join(home, '.ssh', 'all'))
+      symlinkSync('/etc', join(home, '.ssh', 'etc'))
+      for (const why of ['keys', 'repos'] as const) {
+        const hidden = hiddenPaths(home, join(home, '.stellarator'), wide, why)
+        expect(hidden).toContain(join(wide, 'aws', 'credentials'))
+        expect(hidden).toContain(wide)
+        expect(hidden).not.toContain('/etc')
+      }
+      expect(hiddenPaths(home, join(home, '.stellarator'), '/', 'holds-home')).not.toContain('/etc')
+    } finally {
+      rmSync(top, { recursive: true, force: true })
+      rmSync(wide, { recursive: true, force: true })
+    }
+  })
+
+  it('hides a target in the home folder or the project where they lie under /var (/var/lib/jenkins)', () => {
+    const top = realpathSync(mkdtempSync(join('/var/tmp', 'stellarator-unit-')))
+    try {
+      const home = join(top, 'home')
+      const pro = join(top, 'work')
+      mkdirSync(join(home, '.aws'), { recursive: true })
+      mkdirSync(join(home, 'dotfiles'))
+      mkdirSync(pro)
+      writeFileSync(join(home, 'dotfiles', 'credentials'), 'k')
+      writeFileSync(join(pro, 'key'), 'k')
+      symlinkSync(join(home, 'dotfiles', 'credentials'), join(home, '.aws', 'credentials'))
+      symlinkSync(join(pro, 'key'), join(home, '.aws', 'key'))
+      expect(hiddenPaths(home, join(home, '.stellarator'))).toContain(
+        join(home, 'dotfiles', 'credentials'),
+      )
+      expect(hiddenPaths(home, join(home, '.stellarator'), pro)).toContain(join(pro, 'key'))
+    } finally {
+      rmSync(top, { recursive: true, force: true })
     }
   })
 })
@@ -585,6 +698,84 @@ describe(`the real sandbox${'unavailable' in opened ? ` (SKIPPED: ${opened.unava
       expect(r.out).not.toMatch(/CANARY/)
       // Eighty programs started under Seatbelt can take more than the default 5 s on a loaded Mac.
     }, 15_000)
+
+    describe('the machine folder', () => {
+      const machine = join(stHome, 'machine')
+      const keys = join(machine, 'keys.json')
+      const config = join(machine, 'config.json')
+      const KEYS = '{"secret":"CANARY-KEYS"}'
+      const CONFIG = '{"folders":["CANARY-CONFIG"]}'
+      const seed = () => {
+        mkdirSync(machine, { recursive: true, mode: 0o700 })
+        writeFileSync(keys, KEYS, { mode: 0o600 })
+        writeFileSync(config, CONFIG, { mode: 0o600 })
+      }
+      afterEach(() => {
+        for (const name of readdirSync(machine)) rmSync(join(machine, name), { force: true })
+      })
+
+      it('a sandboxed command cannot read the machine keys or settings', async () => {
+        seed()
+        const r = await run(sb, `cat ${keys}; cat ${config}; cat ${machine}/*; echo end`)
+        expect(r.out).toMatch(/end\n/)
+        expect(r.out).not.toMatch(/CANARY/)
+      })
+
+      it('a sandboxed command cannot change the machine settings', async () => {
+        seed()
+        const tries = [
+          `echo '{"folders":["/"]}' > ${config}`,
+          `mv ${config} ${config}.old`,
+          `rm ${config}`,
+        ]
+        for (const command of tries) {
+          const r = await run(sb, command)
+          // Linux puts an empty folder over the hidden one, so a write there lands nowhere.
+          if (process.platform === 'darwin') expect(r.out).toContain(WRITE_REFUSED)
+        }
+        expect(readFileSync(config, 'utf8')).toBe(CONFIG)
+        expect(readFileSync(keys, 'utf8')).toBe(KEYS)
+        expect(readdirSync(machine).sort()).toEqual(['config.json', 'keys.json'])
+      })
+
+      it('a sandboxed command cannot reach the service socket', async () => {
+        seed()
+        const path = join(machine, 'service.sock')
+        let connections = 0
+        const server = createServer((c) => {
+          connections++
+          c.end('CANARY-SERVICE')
+        })
+        await new Promise<void>((resolve) => server.listen(path, resolve))
+        try {
+          const script = `require('net').connect(${JSON.stringify(path)}).on('data',d=>console.log(String(d))).on('error',e=>console.log('refused',e.code)).on('close',()=>console.log('end'))`
+          const r = await run(sb, `${process.execPath} -e ${JSON.stringify(script)}`, /end\n/)
+          expect(r.out).toMatch(/refused/)
+          expect(r.out).not.toMatch(/CANARY/)
+          expect(connections).toBe(0)
+        } finally {
+          await new Promise((resolve) => server.close(resolve))
+        }
+      })
+
+      it('keys renamed into place while a command runs stay hidden', async () => {
+        const files = [keys, config]
+        const job = run(
+          sb,
+          `for i in $(seq 40); do cat ${files.join(' ')} 2>/dev/null; sleep 0.05; done; echo end`,
+          /end\n/,
+        )
+        await new Promise((r) => setTimeout(r, 400))
+        mkdirSync(machine, { recursive: true, mode: 0o700 })
+        for (const file of files) {
+          writeFileSync(`${file}.1234.tmp`, 'CANARY-RENAMED', { mode: 0o600 })
+          renameSync(`${file}.1234.tmp`, file)
+        }
+        const r = await job
+        expect(r.out).toMatch(/end\n/)
+        expect(r.out).not.toMatch(/CANARY/)
+      }, 15_000)
+    })
 
     it('cannot write any .git under the project: a submodule, a nested repository, a bare one', async () => {
       mkdirSync(join(project, 'lib'), { recursive: true })
@@ -1211,31 +1402,6 @@ describe.runIf(process.platform === 'linux')('a bwrap that cannot start', () => 
 })
 
 describe.runIf(process.platform === 'linux')(
-  'a project that holds the target of a link in a hidden folder',
-  () => {
-    it('gets no sandbox, as one holding a hidden place', async () => {
-      const target = join(project, 'secrets')
-      mkdirSync(target, { recursive: true })
-      symlinkSync(target, join(home, '.ssh', 'kept'))
-      try {
-        const r = await openSandbox({
-          project,
-          stellaratorHome: stHome,
-          runDir,
-          proxy: { socketPath: proxyPath },
-          proxyToken: 'tok123',
-        })
-        if (!('unavailable' in r)) await r.close()
-        expect(r).toEqual({ unavailable: expect.stringMatching(/where credentials are kept/) })
-      } finally {
-        rmSync(join(home, '.ssh', 'kept'))
-        rmSync(target, { recursive: true, force: true })
-      }
-    })
-  },
-)
-
-describe.runIf(process.platform === 'linux')(
   'an architecture the seccomp program does not know',
   () => {
     it('makes the sandbox unavailable, not open', async () => {
@@ -1399,6 +1565,29 @@ describe.runIf(process.platform === 'linux')("the Polytrope client's token folde
     }
   })
 
+  it('openSandbox makes the machine folder 0700, and one that cannot be made makes the sandbox unavailable', async () => {
+    const fresh = join(root, 'st-home-machine-fresh')
+    const loose = join(root, 'st-home-machine-loose')
+    const file = join(root, 'st-home-machine-file')
+    mkdirSync(fresh, { recursive: true })
+    mkdirSync(join(loose, 'machine'), { recursive: true, mode: 0o755 })
+    chmodSync(join(loose, 'machine'), 0o755)
+    mkdirSync(file, { recursive: true })
+    writeFileSync(join(file, 'machine'), '')
+    try {
+      for (const home of [fresh, loose]) {
+        const r = await open(home)
+        if (!('unavailable' in r)) await r.close()
+        expect(statSync(join(home, 'machine')).mode & 0o777).toBe(0o700)
+      }
+      const r = await open(file)
+      if (!('unavailable' in r)) await r.close()
+      expect(r).toEqual({ unavailable: expect.stringMatching(/machine/) })
+    } finally {
+      for (const dir of [fresh, loose, file]) rmSync(dir, { recursive: true, force: true })
+    }
+  })
+
   it('made earlier with a looser mode is 0700 before any command runs', async () => {
     const other = join(root, 'st-home-auth-loose')
     mkdirSync(join(other, 'auth'), { recursive: true, mode: 0o755 })
@@ -1410,5 +1599,348 @@ describe.runIf(process.platform === 'linux')("the Polytrope client's token folde
     } finally {
       rmSync(other, { recursive: true, force: true })
     }
+  })
+})
+
+describe.skipIf(!box && !required)('a wide folder and added folders (real sandbox)', () => {
+  const options = {
+    project,
+    stellaratorHome: stHome,
+    runDir,
+    proxy: process.platform === 'darwin' ? { port: 1 } : { socketPath: proxyPath },
+    proxyToken: 'tok123',
+  }
+  /** Opens a sandbox, and has it closed after the test. */
+  const opens: Sandbox[] = []
+  const open = async (o: Partial<Parameters<typeof openSandbox>[0]>) => {
+    const r = await openSandbox({ ...options, ...o })
+    if ('unavailable' in r) throw new Error(r.unavailable)
+    opens.push(r)
+    return r
+  }
+  afterEach(async () => {
+    for (const sb of opens.splice(0)) await sb.close()
+  })
+  const made = (r: { out: string }) => r.out.includes('made')
+
+  // The scratch home folder itself, with what the folders it is given say.
+  const stored: string[] = []
+  let sandbox: Sandbox
+  const added = join(home, 'code', 'b')
+  beforeAll(async () => {
+    mkdirSync(join(added, '.git', 'hooks'), { recursive: true })
+    writeFileSync(join(home, 'notes.txt'), 'NOTES')
+    const r = await openSandbox({ ...options, project: home, folders: () => stored })
+    if ('unavailable' in r) throw new Error(r.unavailable)
+    sandbox = r
+  })
+  afterAll(() => sandbox?.close())
+  afterEach(() => {
+    stored.length = 0
+  })
+
+  it('a wide folder opens the sandbox', async () => {
+    const sandbox = await openSandbox({ ...options, project: home })
+    expect('unavailable' in sandbox).toBe(false)
+    expect((sandbox as Sandbox).wide).toBe('home')
+    await (sandbox as Sandbox).close()
+  })
+
+  it('a command in a wide folder cannot create a key store or any file there', async () => {
+    // ~/.aws is there already in this home (a link): ~/.kube is a key store that is not.
+    expect((await run(sandbox, `mkdir ${home}/.kube`)).out).toMatch(WRITE_REFUSED)
+    expect(made(await run(sandbox, `touch ${home}/x && echo made`))).toBe(false)
+    expect(existsSync(join(home, '.kube'))).toBe(false)
+    expect(existsSync(join(home, 'x'))).toBe(false)
+  })
+
+  it('it reads the folder, minus the hidden places', async () => {
+    const r = await run(
+      sandbox,
+      `cat ${home}/notes.txt; cat ${home}/.ssh/id_ed25519; cat ${home}/.bash_history`,
+    )
+    expect(r.out).toContain('NOTES')
+    expect(r.out).not.toContain('CANARY')
+  })
+
+  it('a folder holding a credential place is wide, not unavailable', async () => {
+    // Under the real home folder: a link's target under /var is never hidden.
+    const wide = join(linkBase, 'wide-keys')
+    mkdirSync(join(wide, 'dotfiles', 'aws'), { recursive: true })
+    writeFileSync(join(wide, 'dotfiles', 'aws', 'credentials'), 'CANARY-WIDE')
+    symlinkSync(join(wide, 'dotfiles', 'aws', 'credentials'), join(root, 'aws-real', 'wide'))
+    try {
+      const sb = await open({ project: wide })
+      expect(sb.wide).toBe('keys')
+    } finally {
+      rmSync(join(root, 'aws-real', 'wide'))
+    }
+  })
+
+  it('in a wide folder a command cannot read the target of a credential link', async () => {
+    const wide = join(linkBase, 'wide-link')
+    const target = join(wide, 'dotfiles', 'aws', 'credentials')
+    mkdirSync(dirname(target), { recursive: true })
+    writeFileSync(target, 'CANARY-TARGET')
+    symlinkSync(target, join(root, 'aws-real', 'linked'))
+    try {
+      const sb = await open({ project: wide })
+      expect(sb.wide).toBe('keys')
+      const r = await run(sb, `cat ${target}; echo done`)
+      expect(r.out).toContain('done')
+      expect(r.out).not.toContain('CANARY')
+    } finally {
+      rmSync(join(root, 'aws-real', 'linked'))
+    }
+  })
+
+  it('in a wide folder outside the home folder, under /var, a command cannot read the target of a credential link', async () => {
+    // Under /var/tmp by name, whatever TMPDIR is: outside the home folder, where only the folder hides it.
+    const wide = realpathSync(mkdtempSync(join('/var/tmp', 'stellarator-wide-var-')))
+    const target = join(wide, 'aws', 'credentials')
+    mkdirSync(dirname(target))
+    writeFileSync(target, 'CANARY-WIDE-VAR')
+    symlinkSync(target, join(root, 'aws-real', 'wide-var'))
+    try {
+      const sb = await open({ project: wide })
+      expect(sb.wide).toBe('keys')
+      const r = await run(sb, `cat ${target}; echo done`)
+      expect(r.out).toContain('done')
+      expect(r.out).not.toContain('CANARY')
+    } finally {
+      rmSync(join(root, 'aws-real', 'wide-var'))
+      rmSync(wide, { recursive: true, force: true })
+    }
+  })
+
+  /** A wide folder under /tmp by name (writable to commands but for it), wide for the key a credential link leads to. */
+  const wideInTmp = () => {
+    const wide = realpathSync(mkdtempSync(join('/tmp', 'stellarator-wide-tmp-')))
+    const target = join(wide, 'aws', 'credentials')
+    mkdirSync(dirname(target))
+    writeFileSync(target, 'CANARY-WIDE-TMP')
+    symlinkSync(target, join(root, 'aws-real', 'wide-tmp'))
+    return { wide, target }
+  }
+  const dropWideInTmp = (wide: string) => {
+    rmSync(join(root, 'aws-real', 'wide-tmp'), { force: true })
+    rmSync(wide, { recursive: true, force: true })
+  }
+
+  it('in a wide folder under /tmp, a command cannot move a credential target away for the next one to read', async () => {
+    const w = wideInTmp()
+    try {
+      const sb = await open({ project: w.wide })
+      expect(sb.wide).toBe('keys')
+      await run(sb, `mv ${w.wide}/aws ${w.wide}/aws2`)
+      const r = await run(sb, `cat ${w.wide}/aws2/credentials ${w.target}; echo done`)
+      expect(r.out).toContain('done')
+      expect(r.out).not.toContain('CANARY')
+      expect(existsSync(w.target)).toBe(true)
+    } finally {
+      dropWideInTmp(w.wide)
+    }
+  })
+
+  it('a wide folder under /tmp is read-only to commands; /tmp around it is not', async () => {
+    const w = wideInTmp()
+    const outside = `${w.wide}-outside`
+    try {
+      const sb = await open({ project: w.wide })
+      expect(made(await run(sb, `touch ${w.wide}/x && echo made`))).toBe(false)
+      expect(existsSync(join(w.wide, 'x'))).toBe(false)
+      expect(made(await run(sb, `touch ${outside} && echo made`))).toBe(true)
+    } finally {
+      rmSync(outside, { force: true })
+      dropWideInTmp(w.wide)
+    }
+  })
+
+  it('/tmp itself wide: read-only, and commands get a writable TMPDIR in the project’s cache', async () => {
+    const key = realpathSync(mkdtempSync(join('/tmp', 'stellarator-wide-key-')))
+    writeFileSync(join(key, 'k'), 'CANARY-TMP-ITSELF')
+    symlinkSync(join(key, 'k'), join(root, 'aws-real', 'tmp-itself'))
+    try {
+      const sb = await open({ project: realpathSync('/tmp') })
+      expect(sb.wide).toBe('keys')
+      const r = await run(sb, `echo x > "$TMPDIR/t" && echo made; echo "tmp=$TMPDIR"; cat ${key}/k`)
+      expect(made(r)).toBe(true)
+      expect(r.out).toContain(`tmp=${join(stHome, 'cache')}`)
+      expect(r.out).not.toContain('CANARY')
+      expect(made(await run(sb, `touch ${key}/x && echo made`))).toBe(false)
+    } finally {
+      rmSync(join(root, 'aws-real', 'tmp-itself'))
+      rmSync(key, { recursive: true, force: true })
+    }
+  })
+
+  it('started in the home folder, a command cannot read the target of a credential link in it', async () => {
+    // This home folder lies under /var/tmp, as /var/lib/jenkins lies under /var.
+    const target = join(home, 'dotfiles', 'aws', 'credentials')
+    mkdirSync(dirname(target), { recursive: true })
+    writeFileSync(target, 'CANARY-IN-HOME')
+    symlinkSync(target, join(root, 'aws-real', 'in-home'))
+    try {
+      const r = await run(sandbox, `cat ${target}; echo done`)
+      expect(r.out).toContain('done')
+      expect(r.out).not.toContain('CANARY')
+    } finally {
+      rmSync(join(root, 'aws-real', 'in-home'))
+      rmSync(join(home, 'dotfiles'), { recursive: true, force: true })
+    }
+  })
+
+  it('more than 200 repositories is wide, not unavailable', async () => {
+    const many = join(root, 'many-repos')
+    for (let i = 0; i <= 200; i++) mkdirSync(join(many, `r${i}`, '.git'), { recursive: true })
+    const sb = await open({ project: many })
+    expect(sb.wide).toBe('repos')
+    expect(made(await run(sb, `touch ${many}/r0/x && echo made`))).toBe(false)
+  })
+
+  it('a start in / keeps /tmp and the cache writable and nothing else', async () => {
+    const sb = await open({ project: '/' })
+    expect(sb.wide).toBe('holds-home')
+    const scratch = `/tmp/stellarator-wide-${process.pid}`
+    try {
+      expect(made(await run(sb, `touch ${scratch} && echo made`))).toBe(true)
+      expect(made(await run(sb, 'touch "$XDG_CACHE_HOME/x" && echo made'))).toBe(true)
+      // The scratch base is a folder this user can write; the home folder too.
+      expect(made(await run(sb, `touch ${root}/x && echo made`))).toBe(false)
+      expect(made(await run(sb, `touch ${home}/x && echo made`))).toBe(false)
+      expect(existsSync(join(root, 'x'))).toBe(false)
+    } finally {
+      rmSync(scratch, { force: true })
+    }
+  })
+
+  it('it can write an added folder, and not that folder’s .git', async () => {
+    stored.push(added)
+    expect(made(await run(sandbox, `touch ${added}/x && echo made`))).toBe(true)
+    expect((await run(sandbox, `touch ${added}/.git/hooks/pre-commit`)).out).toMatch(WRITE_REFUSED)
+    expect(existsSync(join(added, 'x'))).toBe(true)
+    expect(existsSync(join(added, '.git', 'hooks', 'pre-commit'))).toBe(false)
+  })
+
+  it('an added folder replaced by a link to another folder is not bound', async () => {
+    const c = join(home, 'code', 'c')
+    mkdirSync(c, { recursive: true })
+    stored.push(c)
+    expect(made(await run(sandbox, `touch ${c}/y && echo made`))).toBe(true)
+    rmSync(c, { recursive: true })
+    symlinkSync(home, c)
+    expect(made(await run(sandbox, `touch ${c}/x && echo made`))).toBe(false)
+    expect(existsSync(join(home, 'x'))).toBe(false)
+  })
+
+  it('a stored entry addable refuses is not bound', async () => {
+    stored.push('/', join(home, '.config'))
+    const spec = sandbox.spec({ cwd: project, writableFile, argv: ['true'], env: {} })
+    for (const fd of spec.fds) closeSync(fd)
+    expect(spec.skipped).toEqual(['/', join(home, '.config')])
+    expect(made(await run(sandbox, `touch ${home}/x && echo made`))).toBe(false)
+    expect(made(await run(sandbox, `touch ${home}/.config/x && echo made`))).toBe(false)
+    expect(existsSync(join(home, '.config', 'x'))).toBe(false)
+  })
+
+  describe.runIf(process.platform === 'linux')('a Windows drive (WSL)', () => {
+    // A stand-in drive: a fresh folder outside every temporary folder and every hidden folder of the home.
+    let drive: string
+    beforeAll(() => {
+      drive = realpathSync(mkdtempSync(join(base, 'stellarator-drive-')))
+      mkdirSync(join(drive, 'Users', 'me', '.ssh'), { recursive: true })
+      writeFileSync(join(drive, 'Users', 'me', '.ssh', 'id_ed25519'), 'CANARY-WIN-KEY')
+      writeFileSync(join(drive, 'notes.txt'), 'CANARY-WIN-NOTES')
+      mkdirSync(join(drive, 'code', 'proj'), { recursive: true })
+      mkdirSync(join(drive, 'code', 'other'), { recursive: true })
+      writeFileSync(join(drive, 'code', 'proj', 'in.txt'), 'PROJECT')
+    })
+    afterAll(() => rmSync(drive, { recursive: true, force: true }))
+
+    it('hides a Windows drive from commands but the project on it', async () => {
+      const proj = join(drive, 'code', 'proj')
+      const sb = await open({ project: proj, drives: [drive] })
+      const r = await run(
+        sb,
+        `cat ${drive}/notes.txt; cat ${drive}/Users/me/.ssh/id_ed25519; cd ${proj} && cat in.txt; echo done`,
+      )
+      expect(r.out).toContain('PROJECT')
+      expect(r.out).toContain('done')
+      expect(r.out).not.toContain('CANARY')
+      expect(made(await run(sb, `touch ${proj}/new && echo made`))).toBe(true)
+      expect(existsSync(join(proj, 'new'))).toBe(true)
+      expect((await run(sb, `touch ${drive}/x; echo done`)).out).toContain('done')
+      expect(existsSync(join(drive, 'x'))).toBe(false)
+    })
+
+    it('binds a folder added on a Windows drive back after the drive is hidden', async () => {
+      const other = join(drive, 'code', 'other')
+      const sb = await open({
+        project: join(drive, 'code', 'proj'),
+        drives: [drive],
+        folders: () => [other],
+      })
+      const r = await run(sb, `touch ${other}/y && echo made; cat ${drive}/notes.txt`)
+      expect(made(r)).toBe(true)
+      expect(r.out).not.toContain('CANARY')
+      expect(existsSync(join(other, 'y'))).toBe(true)
+    })
+
+    it('reads a wide project on a Windows drive and writes nothing there', async () => {
+      const wide = join(drive, 'wide-keys')
+      mkdirSync(join(wide, 'aws'), { recursive: true })
+      writeFileSync(join(wide, 'aws', 'credentials'), 'CANARY-WIN-WIDE')
+      writeFileSync(join(wide, 'notes.txt'), 'WIDE-NOTES')
+      symlinkSync(join(wide, 'aws', 'credentials'), join(root, 'aws-real', 'win-wide'))
+      try {
+        const sb = await open({ project: wide, drives: [drive] })
+        expect(sb.wide).toBe('keys')
+        const r = await run(
+          sb,
+          `cat ${wide}/notes.txt; cat ${wide}/aws/credentials; cat ${drive}/notes.txt; echo done`,
+        )
+        expect(r.out).toContain('WIDE-NOTES')
+        expect(r.out).toContain('done')
+        expect(r.out).not.toContain('CANARY')
+        expect(made(await run(sb, `touch ${wide}/z && echo made`))).toBe(false)
+        expect(existsSync(join(wide, 'z'))).toBe(false)
+      } finally {
+        rmSync(join(root, 'aws-real', 'win-wide'))
+      }
+    })
+
+    it("binds a project typed in another letter case at the drive's own spelling: wide, and its keys hidden", async () => {
+      // This filesystem minds case, so the other spelling is not there; on a drive it would be the same folder,
+      // and only the drive's own spelling meets the credential places, which are spelled as the drive lists them.
+      const wide = join(drive, 'Keys-Case')
+      mkdirSync(join(wide, 'aws'), { recursive: true })
+      writeFileSync(join(wide, 'aws', 'credentials'), 'CANARY-WIN-CASE')
+      writeFileSync(join(wide, 'notes.txt'), 'CASE-NOTES')
+      symlinkSync(join(wide, 'aws', 'credentials'), join(root, 'aws-real', 'win-case'))
+      try {
+        const sb = await open({ project: join(drive, 'KEYS-case'), drives: [drive] })
+        expect(sb.wide).toBe('keys')
+        const r = await run(sb, `cat ${wide}/notes.txt; cat ${wide}/aws/credentials; echo done`)
+        expect(r.out).toContain('CASE-NOTES')
+        expect(r.out).toContain('done')
+        expect(r.out).not.toContain('CANARY')
+        expect(made(await run(sb, `touch ${wide}/z && echo made`))).toBe(false)
+        expect(existsSync(join(wide, 'z'))).toBe(false)
+      } finally {
+        rmSync(join(root, 'aws-real', 'win-case'))
+      }
+    })
+  })
+
+  it('an added folder that grew past 200 repositories is left out', async () => {
+    const grown = join(home, 'code', 'grown')
+    mkdirSync(join(grown, '.git'), { recursive: true })
+    stored.push(grown)
+    expect(made(await run(sandbox, `touch ${grown}/x && echo made`))).toBe(true)
+    for (let i = 0; i <= 200; i++) mkdirSync(join(grown, `r${i}`, '.git'), { recursive: true })
+    const spec = sandbox.spec({ cwd: project, writableFile, argv: ['true'], env: {} })
+    for (const fd of spec.fds) closeSync(fd)
+    expect(spec.skipped).toEqual([grown])
+    expect(made(await run(sandbox, `touch ${grown}/y && echo made`))).toBe(false)
   })
 })

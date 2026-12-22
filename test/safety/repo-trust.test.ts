@@ -17,7 +17,9 @@ import {
 import { homedir, tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { afterEach, beforeEach, describe, expect, it } from 'vitest'
-import { hands, repoOf, trustedGit } from '../../src/safety/hands.js'
+import type { AskAnswer, Asker, AskRequest } from '../../src/safety/ask.js'
+import { hands, repoFor, repoOf, trustedGit } from '../../src/safety/hands.js'
+import { openPermissions } from '../../src/session/permissions.js'
 import { openSession } from '../../src/session/session.js'
 
 // The repo the guard's git may run on is decided once per project, in <home>/permissions (out of commands'
@@ -571,5 +573,191 @@ describe('a .git below a folder Stellarator has run in', () => {
     for (const name of readdirSync(records)) writeFileSync(join(records, name), 'not json')
     git(sub(), 'init', '-q')
     expect((await guardIn(sub(), 'sub-1').person()).untrusted).toBe(join(sub(), '.git'))
+  })
+})
+
+describe('the trust records of wide folders and added folders', () => {
+  const savedHome = process.env.HOME
+  const restoreHome = () => {
+    if (savedHome === undefined) delete process.env.HOME
+    else process.env.HOME = savedHome
+  }
+  let uhome: string
+  let app: string
+  let sessionDir: string
+  beforeEach(() => {
+    // The person's home folder is wide: commands read it and write nothing in it.
+    uhome = join(root, 'uhome')
+    app = join(uhome, 'code', 'app')
+    mkdirSync(app, { recursive: true })
+    process.env.HOME = uhome
+    sessionDir = join(home, 'sessions', 's1')
+    mkdirSync(sessionDir, { recursive: true })
+  })
+  afterEach(() => {
+    restoreHome()
+  })
+  /** The `repo` key of every permissions file under Stellarator's home, by file. */
+  const recorded = () => {
+    const dir = join(home, 'permissions')
+    if (!existsSync(dir)) return []
+    return readdirSync(dir).filter((n) =>
+      Object.hasOwn(JSON.parse(readFileSync(join(dir, n), 'utf8')), 'repo'),
+    )
+  }
+  const withRepo = (dir: string) => {
+    mkdirSync(dir, { recursive: true })
+    git(dir, 'init', '-q')
+  }
+
+  it('a start in a wide folder writes no repo', async () => {
+    withRepo(uhome)
+    const stateDir = join(root, 'wide-1', 'shell')
+    const held = await hands({ project: uhome, stateDir, home }).person()
+    expect(held.off).toBe('not a git project')
+    expect(recorded()).toEqual([])
+    expect(existsSync(join(stateDir, 'repo.json'))).toBe(false)
+  })
+
+  it('trustedGit (/review, the @ finder) in a wide folder writes no repo either', async () => {
+    withRepo(uhome)
+    const stateDir = join(root, 'wide-2', 'shell')
+    await expect(trustedGit(uhome, stateDir, home)).resolves.toEqual({ off: 'not a git project' })
+    expect(recorded()).toEqual([])
+    expect(existsSync(join(stateDir, 'repo.json'))).toBe(false)
+  })
+
+  it('a project below a wide folder still gets a plain first look', async () => {
+    withRepo(uhome)
+    await trustedGit(uhome, join(root, 'wide-3', 'shell'), home)
+    withRepo(app)
+    const repo = await repoOf(app, join(root, 'app-1', 'shell'), home)
+    expect(repo).toMatchObject({ top: app })
+    expect(repo.untrusted).toBeUndefined()
+  })
+
+  it('a record written for a wide folder before this version keeps its meaning', async () => {
+    withRepo(uhome)
+    await (await openPermissions(home, uhome)).setRepo(null, { first: true })
+    withRepo(app)
+    const repo = await repoOf(app, join(root, 'app-2', 'shell'), home)
+    expect(repo.top).toBeNull()
+    expect(repo.untrusted).toBe(join(app, '.git'))
+  })
+
+  describe('an added folder', () => {
+    let other: string
+    beforeEach(() => {
+      other = join(root, 'other')
+      mkdirSync(join(other, 'src'), { recursive: true })
+    })
+    const opened: { close(): Promise<void> }[] = []
+    afterEach(async () => {
+      for (const c of opened.splice(0)) await c.close()
+    })
+    const contain = async () => {
+      const { openContainment } = await import('../../src/safety/containment.js')
+      const c = await openContainment({ cwd: project, home, sessionDir })
+      opened.push(c)
+      return c
+    }
+    const at = () => ({ start: project, folders: [other], sessionDir, home })
+
+    it('adding a folder records its first look before a command can write there', async () => {
+      const c = await contain()
+      expect((await openPermissions(home, other)).repo).toBeUndefined()
+      await c.addFolder(other, { remember: true })
+      expect((await openPermissions(home, other)).repo).toBeNull()
+      expect(c.folders()).toEqual([other])
+    })
+
+    it('a folder given for the run alone gets its first look before it is listed', async () => {
+      const { openContainment } = await import('../../src/safety/containment.js')
+      const c = await openContainment({ cwd: project, home, sessionDir, folders: [other] })
+      opened.push(c)
+      expect((await openPermissions(home, other)).repo).toBeNull()
+      plant(other)
+      const later = await repoOf(other, join(root, 'later2', 'shell'), home)
+      expect(later.top).toBeNull()
+    })
+
+    it('a .git made below an added folder afterwards is not trusted, in this session', async () => {
+      const c = await contain()
+      await c.addFolder(other, { remember: true })
+      plant(other)
+      // The look made when it was added is what this session keeps: no repository.
+      expect((await repoFor(join(other, 'src'), at())).top).toBeNull()
+    })
+
+    it('... nor in a session started there later', async () => {
+      const c = await contain()
+      await c.addFolder(other, { remember: true })
+      plant(other)
+      const repo = await repoOf(other, join(root, 'later', 'shell'), home)
+      expect(repo.top).toBeNull()
+      expect(repo.untrusted).toBe(join(other, '.git'))
+    })
+
+    it('the repository of an added folder is trusted from the moment it is added', async () => {
+      withRepo(other)
+      const c = await contain()
+      await c.addFolder(other, { remember: true })
+      const repo = await repoFor(join(other, 'src'), at())
+      expect(repo).toMatchObject({ top: other })
+      // Its writable set is the start folder's, not the added folder's own.
+      expect(repo.writable).toContain(project)
+      // A folder in neither the start folder nor an added one has no repository.
+      expect((await repoFor(root, at())).top).toBeNull()
+    })
+
+    /** A guard for a command run outside the sandbox in `cwd`, and the cards it asked. */
+    const guardAt = async (cwd: string, ...answers: AskAnswer[]) => {
+      const { openContainment } = await import('../../src/safety/containment.js')
+      const c = await openContainment({ cwd, home, sessionDir })
+      opened.push(c)
+      const asked: AskRequest[] = []
+      const asker: Asker = {
+        async ask(request) {
+          asked.push(request)
+          return answers.shift() ?? 'no'
+        },
+      }
+      const guard = c.turn({ asker, signal: new AbortController().signal })
+      const run = (command: string, at: string, prefix?: string) =>
+        guard.command({ command, cwd: at, outside: true, prefix }, new AbortController().signal)
+      return { c, asked, run }
+    }
+
+    it('the rule applies in an added folder’s repository after a start in the home folder', async (ctx) => {
+      withRepo(other)
+      const { c, asked, run } = await guardAt(uhome, 'always')
+      if (!('platform' in c.sandbox) && process.env.STELLARATOR_REQUIRE_SANDBOX !== '1') ctx.skip()
+      await c.addFolder(other, { remember: false })
+      expect(await run('git push', join(other, 'src'), 'git push')).toBe('outside')
+      expect(asked[0]?.options).toEqual(['once', 'always', 'no'])
+      expect(await run('git push origin', join(other, 'src'))).toBe('outside')
+      expect(asked).toHaveLength(1)
+    })
+
+    it('a .git that appeared in an added folder: once or no, with its line', async (ctx) => {
+      const { c, asked, run } = await guardAt(uhome, 'once')
+      if (!('platform' in c.sandbox) && process.env.STELLARATOR_REQUIRE_SANDBOX !== '1') ctx.skip()
+      await c.addFolder(other, { remember: false })
+      withRepo(other)
+      await run('git push', other, 'git push')
+      expect(asked[0]?.options).toEqual(['once', 'no'])
+      expect(
+        asked[0]?.title.endsWith(
+          `The git repository in ${other} is not one Stellarator trusts, so this asks each time. Start Stellarator in that folder to trust it.`,
+        ),
+      ).toBe(true)
+    })
+
+    it('removing a folder keeps its record', async () => {
+      const c = await contain()
+      await c.addFolder(other, { remember: true })
+      await (await openPermissions(home, project)).remove('folders', other)
+      expect((await openPermissions(home, other)).repo).toBeNull()
+    })
   })
 })

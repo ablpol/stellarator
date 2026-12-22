@@ -6,6 +6,7 @@ What Stellarator protects you from, what it does not, and how to tell us about a
 
 - [Reporting a problem](#reporting-a-problem)
 - [The short version](#the-short-version)
+- [Modes](#modes)
 - [What is protected](#what-is-protected)
   - [The programs Stellarator starts](#the-programs-stellarator-starts)
   - [The git Stellarator runs](#the-git-stellarator-runs)
@@ -13,6 +14,7 @@ What Stellarator protects you from, what it does not, and how to tell us about a
   - [Reading credentials](#reading-credentials)
   - [The sessions folder](#the-sessions-folder)
   - [Your keys](#your-keys)
+  - [Keys you saved](#keys-you-saved)
   - [Logs on disk](#logs-on-disk)
   - [Sockets and the kernel](#sockets-and-the-kernel)
   - [The network](#the-network)
@@ -23,6 +25,9 @@ What Stellarator protects you from, what it does not, and how to tell us about a
   - [Headless runs](#headless-runs)
   - [No silent fallback](#no-silent-fallback)
   - [Plan mode](#plan-mode)
+  - [Folders you added](#folders-you-added)
+  - [Trusting a folder](#trusting-a-folder)
+  - [Your other devices](#your-other-devices)
 - [What is not protected](#what-is-not-protected)
 - [What the tests prove, and where](#what-the-tests-prove-and-where)
 
@@ -36,10 +41,12 @@ vulnerability reporting). Say what you ran, on which system, and what happened.
 
 Every command the agent runs is held by the operating system, not by a list of bad words: on Linux by
 bubblewrap, on macOS by Seatbelt (`sandbox-exec`, *unproven on macOS*). This is on by default. A command may change files only in the
-folder you started Stellarator in, its own cache folder and the temporary folders. It cannot read the credential
+folder you started Stellarator in (unless it is a wide folder, below), the folders you added, its own cache folder and
+the temporary folders. It cannot read the credential
 places listed below: hiding is a list, so a credential kept anywhere else is readable. On Linux it cannot see other
 programs, Stellarator included. It reaches the network only through Stellarator's own proxy, which lets it reach
-package registries and the hosts you allowed for this project. When a command needs more, you are asked first.
+package registries and the hosts you allowed for this project. When a command needs more, Ask asks you first, and Auto
+refuses it and tells you.
 
 **macOS was first run on 2026-11-28**, by this repository's CI, which now runs the whole suite on a Mac with the
 sandbox required (see "What the tests prove, and where"). The marks *(unproven on macOS)* below were written before
@@ -47,8 +54,110 @@ that run and have not each been matched to a test since: read a marked claim as 
 No person has used Stellarator day to day on a Mac yet. Where the macOS profile does not compile, the sandbox is
 unavailable and every command asks: that much fails closed.
 
-`--no-sandbox` turns all of this off. It is meant for throwaway containers and CI, where the container is the
-boundary.
+Full access (`--mode full`, `/permissions full`, or the older `--no-sandbox`) turns all of this off. It is meant for
+throwaway containers and CI, where the container is the boundary, and for a person who chooses it knowing that. It
+is never the default and never remembered.
+
+## Modes
+
+The interface runs in one of three modes. `shift+tab` switches between Ask and Auto (never while a card or a list
+is open), `/permissions ask|auto|full` sets one, and `--mode` sets the one a start takes. The interface starts in
+the mode you picked last, Ask or Auto; `-p` and piped input never read it.
+
+**Ask** is the sandbox as the rest of this page describes it: what it refuses shows a card.
+
+**Auto** is the same sandbox with a different asker. It opens no second, looser sandbox and adds no way out. It
+answers by kind, and every answer it gives leaves a line in the transcript (`✓ auto` or `▲ auto refused`; on stderr
+with `-p`):
+
+| What is asked | Ask | Auto |
+| --- | --- | --- |
+| A new host at a public address | card | reached for that call; one line per site per session |
+| A host on this machine or its network | card: always or no | refused and shown, unless allowed "always" before |
+| A cloud metadata address | never reached, never asked | the same |
+| A `.env` file of the start folder or a folder you added | card | read; one line |
+| A `.env` file outside those folders | card | refused and shown |
+| A file with other names that may be a key store | card: once or no | refused and shown |
+| A command that may change files with your uncommitted work | card: once or no | allowed; a copy of each is kept first |
+| A command outside the sandbox | card | refused and shown, unless an "always" of yours covers it, which runs it outside in both modes |
+| A write outside the folders | card | refused and shown, unless that exact path was allowed "always" before |
+| A git repository that appeared during the session | card | refused and shown, as with `-p` |
+| An MCP server to start | card | refused and shown |
+| A key store, a `.git` folder, Stellarator's own folder | refused, no card | the same, and shown |
+
+Auto's refusal of a command outside the sandbox names the command, as what was refused, and says that you can run
+a command yourself with `!`. It never offers that command as a line to run: the model chose it, and a line you
+copy would run outside the sandbox with your rights.
+
+What holds Auto to the sandbox is the operating system and Stellarator's own tools, never a reading of a command's
+text: key and password stores stay hidden from commands and refused to the `read` tool; commands write only in the
+folders listed under Writing; `write` and `edit` refuse every other path outside the folders; and nothing leaves
+the sandbox on Auto's say-so. The only ways out are the ones you opened: an "always" you gave on a card, a folder
+you added, a command you typed with `!`.
+
+- **Auto needs the sandbox.** Where the sandbox cannot run, Auto cannot be turned on, by key, by `/permissions`, by
+  `--mode auto` or by the saved mode. The start says why and stays in Ask. With `-p --mode auto` and no sandbox,
+  commands are refused.
+- **Auto needs a trusted folder.** In a folder you answered "No" for, or have not answered yet, the mode stays Ask
+  (with `-p` or piped input, a folder never answered is treated as trusted for that run); see "Trusting a folder".
+- **Remembered permissions keep their own rules.** Once the session has read outside content (Provenance), a
+  remembered command or write stops applying: in Ask that is a card, in Auto a refusal that says "this session has
+  read outside content". In Auto a page a command fetches is not recorded as outside content, so a command you
+  allowed "always" still runs outside after it; a file the agent reads with the `read` tool from outside the folders
+  stops it.
+- **From another device** nothing changes a session's mode. A message from one runs in the mode set at this terminal,
+  Ask or Auto, and a turn in a Full access session runs in Ask and says so. A `!command` from another device is
+  refused: it runs outside the sandbox with your rights, so it is taken only from this terminal. "Always" is not
+  offered on another device, and an `always` sent from one is refused; a card that offers nothing else can only be
+  refused there, and otherwise waits for this terminal. See [Your other devices](#your-other-devices).
+
+What Auto does not protect against. None of it is new in kind; Auto makes some of it happen without a card.
+
+- **What a command can read can leave.** In Auto every public site is reachable. A command can read the whole disk
+  except the listed key stores: other projects, files in the home folder that are not on the list, this folder's
+  `.env`. Text planted in a web page or a file can make the agent send any of that anywhere. In Ask the site's card
+  was the check; in Auto there is none.
+- **The folder's secrets reach the model.** Auto lets `read` open the folders' `.env` files. Their content goes to
+  whoever runs the model.
+- **The floor is a list.** Key stores are hidden by name (Reading credentials). A key kept anywhere else is readable
+  in every mode.
+- **The folder itself.** A command can delete or rewrite everything in the start folder and the folders you added
+  that is not held. Without git nothing is held. In a folder you added nothing is held, and from a wide start folder
+  nothing is held anywhere.
+- **Your uncommitted work, with a copy.** Auto lets a command change files that hold uncommitted work. A copy is kept
+  and `/rewind` restores it, except for a file over 16 MiB and for a job that outlives its call (Your uncommitted
+  work).
+- **What you allowed "always" still runs outside.** A remembered `git push` or `make build` runs with your rights, on
+  files the agent can change. The `git` and `gh` rule (Stepping outside) narrows one case; it does not close the
+  class (What is not protected).
+- **What the agent leaves for you to run.** A changed `Makefile`, a script in `package.json`, a hook in the work
+  tree: the sandbox holds the agent, not you when you run them later.
+- **macOS.** The sandbox there still carries claims marked "unproven on macOS". Auto leans on all of them.
+
+**Full access** is `--no-sandbox` under a plain name: no sandbox for the turn, so the tools get no guard and nothing
+asks. It is entered only by name and only in a folder you trust (with `-p` or piped input, a folder never answered is treated as trusted for that run): `--mode full` (or `--no-sandbox`) on the command
+line, or `/permissions full` in the interface, which shows a card that says what it turns off, answered `y` or `n`
+by a key at this terminal, never by piped input or another device. It is never read from the saved mode, never
+saved with a session and never offered at the first start. It counts from the next turn: a turn that started in the
+sandbox keeps it until it ends, a job started sandboxed stays sandboxed, and a job started in Full access stays
+outside after a switch back (the switch's line counts them). `-p --mode full` is `-p --no-sandbox`, and a folder
+answered "No" refuses both.
+
+What Full access does not protect against: anything. Every key store is readable, any file your user can write can
+be changed or deleted, any address is reached, key-shaped text in output is no longer masked by shape, and the
+Polytrope token can be read and used to spend your balance or approve an agent's cards. What still holds is small:
+provider keys are kept out of commands' environment, the exact values of keys in use are masked, and the files a
+turn reads from outside are still recorded, so a session resumed with the sandbox knows.
+
+**`stellarator machine` and the agent.** Three walls keep an agent from widening what your other devices can reach
+(approving a folder, pairing a device, reading the machine's keys). Inside the sandbox, `<home>/machine` (the keys,
+the approved folders, the service's socket) is hidden and cannot be written. Outside it, a command with the word
+`stellarator` or `stella` asks every time, offers no "always" and is never remembered. And the commands that change
+folders or pairing refuse under an agent's command (`STELLARATOR_SESSION`) and without a terminal you type in. The
+second wall matches words: a name built by the command (spliced, a glob, base64, a variable) or a remembered command
+that runs it (`make`) is not seen, and the other two hold alone. In Full access only the third is left, and a
+command can unset the marker and take a terminal of its own (`script`): an injected command in a Full access turn
+can approve a folder, pair a device or read the machine's keys.
 
 ## What is protected
 
@@ -104,7 +213,9 @@ read (`--git-dir`, `--work-tree`), so it never looks for another:
 - A subfolder you start Stellarator in is a project of its own. Its first look does not trust a `.git` that lies
   below a folder Stellarator has already looked at (one above the project, with a record of its own) unless that
   folder trusts the same `.git`: a command of a session there could have made it. It asks like one that appeared
-  later, so a repository of yours nested under a folder you ran Stellarator in asks once ("always" records it).
+  later, so a repository of yours nested under a folder you ran Stellarator in asks once ("always" records it). A wide
+  folder keeps no such record, since commands cannot write in it. A folder you add gets its first look at the moment
+  you add it, and its own trusted repository.
 - While the nearest `.git` is not trusted (not answered yet, answered no, or with `-p`), your files are held by the
   repository the nearest folder above trusts, when one does: a `.git` planted in a subfolder of your repository
   takes no file of yours out of the hold. `/review`, `/diff`, `/rewind` and the `@` finder still run no git there.
@@ -144,8 +255,10 @@ read (`--git-dir`, `--work-tree`), so it never looks for another:
 
 ### Writing
 
-**Writing.** On Linux a sandboxed command can write only inside the project folder, `/tmp` and the project's own
-cache folder; its `TMPDIR` is `/tmp`, wherever yours points. On macOS it can also write your temporary folder
+**Writing.** On Linux a sandboxed command can write only inside the project folder (unless it is a wide folder,
+below), the folders you added, `/tmp` and the project's own cache folder; its `TMPDIR` is `/tmp`, wherever yours
+points. A wide folder is read-only to commands wherever it lies: a wide folder that is or lies in `/tmp` stays
+read-only, and commands get the project's cache folder as their `TMPDIR` instead. On macOS it can also write your temporary folder
 (`$TMPDIR`), unless that is `/`, your home folder or above it, the project or above it, or a folder inside a dot
 folder of your home *(unproven on macOS)*. Stellarator's own folder (`~/.stellarator`, or `STELLARATOR_HOME`), which
 holds the permissions you gave, is read-only, and its sessions folder is hidden from commands.
@@ -159,8 +272,10 @@ Stellarator folder and its cache, and those folders down to each repository cann
 *(unproven on macOS; the tests for a folder swap in either direction and for a hard link into `.git` exist and
 have not run)*. Not protected: a repository a command creates (it is read-only from the next command on), one past
 the walk's limit or in a skipped folder, and hooks or settings kept in the work tree (`core.hooksPath`, such as
-husky's `.husky`). A project with more than 200 repositories gets no sandbox: every command asks, and the reason
-says so; one that grows past 200 during a session stops its sandboxed commands until it shrinks.
+husky's `.husky`). A folder with more than 200 repositories is a wide folder (below), read-only to commands; the
+limit counts the start folder and the folders you added together. A start folder that grows past 200 during a
+session stops its sandboxed commands until it shrinks; an added folder that does is left out, with a line, and the
+command runs.
 
 A command can write the file where its last folder is kept, but cannot remove it or replace it with a link (on
 Linux it is a bind mount; on macOS only writing its data is allowed, *unproven on macOS*). Stellarator reads that
@@ -200,6 +315,23 @@ Stellarator's folder, `run`, `auth`, `sessions` and the old `credentials.json` a
 `Chromium`, `Firefox`, `BraveSoftware`, `Microsoft Edge`, `Arc`, `Vivaldi` and `com.operasoftware.Opera`
 *(unproven on macOS)*.
 
+On WSL 2 each Windows drive (each `drvfs` mount, `/mnt/c` and the like) is hidden from commands whole, except the
+project and the folders you added that lie on one; a wide project there is read and not written *(unproven on WSL)*.
+In each Windows profile (`<drive>/Users/<name>`) the home folder's places listed above and `AppData/Roaming/Microsoft/Credentials`,
+`AppData/Local/Microsoft/Credentials`, `AppData/Roaming/Microsoft/Protect`, `AppData/Roaming/GitHub CLI`,
+`AppData/Roaming/gcloud`, `AppData/Local/Google`, `AppData/Local/Chromium`, `AppData/Local/Microsoft/Edge`,
+`AppData/Local/BraveSoftware`, `AppData/Local/Vivaldi`, `AppData/Roaming/Mozilla`, `AppData/Roaming/Opera Software`
+and `_netrc` are hidden from the `read` tool, and from commands where a profile lies inside the project *(unproven
+on WSL)*. A Windows drive ignores letter case, so the project and each folder you add on one are taken at the drive's
+own spelling, as its folders list their names, whatever case you typed (`/mnt/c/users/me` is `/mnt/c/Users/me`):
+that is the spelling every check and bind compares. Still, a hidden place is hidden at one spelling: inside a project
+on a Windows drive another spelling (`users/ME/.SSH`) reaches it for commands; the `read` tool compares identity, so
+not for it *(unproven on WSL)*. What is unproven on WSL here: that a drive lists each name in its own spelling and
+that the sandbox's hiding at that spelling holds over the drive's mount; it was tested on Linux with a stand-in drive,
+whose folders mind case. The drives are read once, when a session starts: a drive mounted while a session runs is not hidden from its
+commands, nor its profiles from the `read` tool, until the next session. Work in the Linux home folder. WSL 1 was
+not tried.
+
 How far the hiding reaches:
 - Folders are hidden whole. A link inside a hidden folder is hidden at its target too, followed through linked
   folders 3 levels deep and up to 200 targets for each hidden place; a target under `/tmp`, the temporary folder,
@@ -224,12 +356,18 @@ How far the hiding reaches:
   the new file. End background jobs before you run an outside command that signs in or pushes.
 
 Not covered: credentials anywhere else (another tool's store, a project's own `.env` or `.npmrc`, browsers not on
-the list such as LibreWolf, Zen, Floorp and Waterfox, WSL's `/mnt/c/Users/*/.ssh`, a home folder reached through a
-network filesystem mounted twice under different devices), and the link targets named above.
+the list such as LibreWolf, Zen, Floorp and Waterfox, a home folder reached through a network filesystem mounted
+twice under different devices), and the link targets named above.
 
-A project that is your home folder, holds it, or holds a credential place or one of the link targets above (for
-example a project started in `~/.config`) cannot be contained, since a place that does not exist yet cannot be
-hidden: Stellarator treats the sandbox as unavailable (below).
+A folder that is your home folder, holds it, or holds a credential place or one of the link targets above (for
+example `~/.config`) is a wide folder. A place that does not exist yet cannot be hidden from a command that could
+create it, so in a wide folder commands create nothing: the sandbox runs with the folder read-only, and commands
+write only in the folders you added, the cache and the temporary folders. A folder that holds more than 200 git
+repositories is a wide folder too. Nothing in a wide folder is inside: a read there is a read outside the project
+(no card, and it counts as outside content, see Provenance), a write there is a write outside, and no command run
+there can be remembered. The target of a credential link that lies in a wide folder, or in your own project, is
+hidden like the link: commands and the file tools cannot read it, in any mode but Full access (a `!command` you
+type still can).
 
 Your Polytrope sign-in is out of reach too: in `~/.stellarator/auth` (a hidden folder) or the old
 `credentials.json` when your system has no keychain; in the macOS Keychain, whose folder is hidden and whose
@@ -240,7 +378,7 @@ device's id and name in base64, so reading the item prints the token, which reda
 earlier version stored is base64 of the whole credential until your next sign-in rewrites it; where the token is
 redacted, that form is too. Every token the credential files hold is redacted as well, another server's too (a
 sign-in made with `STELLARATOR_POLYTROPE_URL` set); a keychain item of a server other than the current one is not
-known to redaction. Every command the agent runs, sandboxed, outside or with `--no-sandbox`, also gets
+known to redaction. Every command the agent runs, sandboxed, outside or in Full access, also gets
 `STELLARATOR_SESSION=1` (`test/run.test.ts`). The package's own Polytrope commands (`src/polytrope/commands.ts`:
 `login`, `logout`, `whoami`, `models`, `agents`, `agent`) and the polytrope model (`src/cli.ts`: `-p --model
 polytrope/...` and the interface's) refuse to run when it is set, and the interface then offers no `/login`,
@@ -286,6 +424,22 @@ output reaches results only in whole lines: a line that a size cut would split i
 a running job's unfinished line appears once it ends, so a key printed on one line is not split between results. A
 key the command itself splits (`cut`, `rev`, `base64`, two writes on separate lines) is not recognised.
 
+### Keys you saved
+
+**Keys you saved.** `stellarator login key <provider>` and the interface's key field save a provider key in the system
+keychain; where there is none (or `STELLARATOR_KEYCHAIN=off`), in `~/.stellarator/auth/credentials.json`, readable
+only by you in a folder only you can open. It is read from stdin or typed into a masked field, never taken from an
+argument, and never printed or shown again: `doctor` names where it is kept; neither it nor `/config` (which lists which ways are set up) shows its value. Before it
+is saved it is tried with one request to its own provider's address, which follows no redirect; a provider that
+refuses it (401 or 403) is told as a fixed line with the status, never the provider's own words, since those may
+repeat part of the key. A saved key is sent only to the address its route owns: the fixed address of OpenAI,
+OpenRouter or Google, Anthropic's only when `ANTHROPIC_BASE_URL` is not set, and for another address only the one
+saved with it; no variable, flag or `--base-url` sends it anywhere else. A key for another address is kept under that
+address's name, as the Polytrope token is kept under its server's, so the keychain, which the whole machine shares,
+gives it only to a config.json naming that same address: another `STELLARATOR_HOME`, or a cloned folder's own, finds
+no key for an address of its own. A saved key is never put in a command's environment, and it is added to what is masked in the interface, in `-p` output, in `export` and in tool results, as a key in the environment is.
+Under an agent's command (`STELLARATOR_SESSION` set) stored keys read as none and `login` refuses.
+
 ### Logs on disk
 
 **Logs on disk.** A job's log is rewritten redacted at the end of the turn it ends in. Two stay raw on disk,
@@ -301,7 +455,9 @@ kernel keyrings (`add_key`, `request_key`, `keyctl`) are refused; a command cann
 or `unshare` with `CLONE_NEWUSER` is refused, `clone3` answers "not implemented"), so Chromium's own sandbox does not
 start inside (Chromium did not run in the sandbox before either: it needs a Unix socket). The filter knows x86-64
 (with x32), i386, AArch64 and 32-bit ARM; on any other processor (riscv64, ppc64le, s390x, loongarch) the sandbox is
-unavailable and every command asks. A command holds no file descriptor of the sandbox's own namespaces.
+unavailable and every command asks. A command holds no file descriptor of the sandbox's own namespaces. On WSL a
+sandboxed command cannot start a Windows program: the drives that hold them are hidden, and WSL starts one through
+a Unix socket, which the filter refuses *(unproven on WSL)*.
 
 On macOS *(unproven on macOS)* the profile refuses Unix sockets; named POSIX shared memory is refused except reading
 the notification center's (`apple.shm.notification_center`); named POSIX semaphores are allowed (a command could
@@ -345,7 +501,8 @@ or write another project's *(macOS part unproven on macOS)*.
 
 ### Stepping outside
 
-**Stepping outside.** A command runs outside the sandbox only when the agent asks for it and you agree. The card
+**Stepping outside.** A command runs outside the sandbox only when the agent asks for it and you agree: on its card
+in Ask, or by an "always" you gave before. Auto never agrees for you. The card
 shows the exact command with control characters, non-ASCII and long runs of spaces escaped, and so are the other
 fields the model controls: the folder, the paths in a title and the sources. Every card names what it is about on
 a row of its own, in both views: `in <folder>` for a command outside the sandbox, `file <real path>` for a write
@@ -369,8 +526,26 @@ exact text; what it runs can still depend on the project's files (`$(...)`, glob
 prefix never applies:
 - in a folder inside a git repository: one with a `.git` here or above, a bare repository here or above (HEAD,
   `objects` and `refs`), or anywhere while `GIT_DIR` is set (the answer is only "once" or "no", because a command
-  run outside could run a hook a sandboxed command left behind);
-- when the command's folder is outside the project;
+  run outside could run a hook a sandboxed command left behind); except for `git` and `gh` in the repository
+  trusted for that folder, while git's hooks folder is one commands cannot write (the default `.git/hooks`, or a
+  `core.hooksPath` outside every folder commands can write, read with Stellarator's own git). Even there, `git`
+  and `gh` are remembered only by subcommand, and never bare, with an option first, or with a subcommand that runs
+  another program or sets one to run: `git bisect`, `submodule`, `config`, `difftool`, `mergetool`,
+  `filter-branch`, `rebase`, and `gh extension`, `alias`, `api`. Where the hooks live in the work tree the card
+  says so and stays "once" or "no". A `git` or `gh` command with one of these words is never plain, so it asks
+  each time in Ask and is refused in Auto, whatever was remembered:
+
+  | Word | What it does |
+  | --- | --- |
+  | a refspec that starts with `+` (`+main`) | forces the update and drops the remote's commits |
+  | a word with `:` that is not an option (`main:main`, `:old`) | sets or, with nothing before `:`, deletes a ref |
+  | `-f`, `-d`, `-D`, or a short cluster with one (`-uf`) | forces, or deletes a branch or tag |
+  | `--force`, `--force-with-lease`, `--force-if-includes`, `--mirror` | overwrites the remote's refs |
+  | `--delete`, `drop`, `prune` (the deleting stems below) | deletes refs or stashes |
+  | `clear` | `git stash clear` drops every stash |
+
+- when the command's folder is outside the project and the folders you added (in a wide folder, outside the
+  folders you added);
 - for a command with a word that starts like one that deletes or pays (`rm`, `delet`, `remov`, `uninstall`,
   `prune`, `unpublish`, `flush`, `rb`, `pay`, `charg`, `transfer`, `refund`, `cancel`, `subscri`, ...: `rmi`,
   `charges` and `payouts` match). A list that errs toward asking, and blind to quoting (`r''m`);
@@ -391,8 +566,9 @@ prefix never applies:
 **Provenance.** The session records where its context came from. Once the `read` tool has shown a file from
 outside the project, or `edit` has (a missed match shows the nearest lines), a remembered "run outside the
 sandbox" or "write outside the project" stops applying for the rest of the session: those ask again and name the
-sources. This holds with `--no-sandbox` too, so a session resumed with the sandbox knows. Hosts you allowed stay
-allowed. This is a fixed rule, not a model's judgement. `AGENTS.md` or `CLAUDE.md` in folders between the git root
+sources (in Auto, are refused and say so). This holds in Full access too, so a session resumed with the sandbox
+knows. In a wide folder every file read there, outside the folders you added, is from outside the project. Hosts you
+allowed stay allowed. This is a fixed rule, not a model's judgement. `AGENTS.md` or `CLAUDE.md` in folders between the git root
 and the project (outside the project) are put in the system prompt and trusted like the project's own files; they
 are not recorded as sources.
 
@@ -402,7 +578,9 @@ are not recorded as sources.
 `read` and `edit` tools show one to the model only after you agree: `.env`, `.env.*` (not `.example`, `.sample`,
 `.template`, `.dist`), `.envrc`, `.dev.vars` and `.dev.vars.*`. A project's `.npmrc` and other tools' files are not on that list. A file you
 attach with `@path` in the interface is read by the same `read` tool, through the same guard: a `.env` asks,
-a credential place is refused, and a file from outside the project is a source as if the agent had read it.
+a credential place is refused, and a file from outside the project is a source as if the agent had read it. That
+holds wherever the file is, also outside the project: an outside `.env` asks in Ask (and still counts as outside
+content after a yes), is refused in Auto, and is refused with `-p` unless `--allow read_secret`.
 
 ### Your uncommitted work
 
@@ -444,15 +622,21 @@ rules are checked as text only *(unproven on macOS)*.
 result, unless `--allow` named that kind (`write_outside`, `network_host`, `unsandboxed`, `read_secret`,
 `person_files`); even then
 only "once" is answered, so a local network address is never allowed headless. A git repository the guard does not
-trust is never trusted headless.
+trust is never trusted headless. With `--mode auto` the Auto asker answers instead, as it does in the interface: it
+reaches public sites, reads the `.env` files of the folder and of the folders you added, and lets a command change
+files with your uncommitted work once a copy is kept. Everything else is refused. `-p` takes its mode from the
+command line only, and never asks whether a folder is trusted. `--allow` may be given with `--mode auto`: a kind it
+names is answered as above, the rest by Auto. A folder answered "No" refuses `--mode auto` and `--mode full` before
+the first request; one never answered is treated as trusted for that run. Piped input into the interface is a script
+too: its mode comes from `--mode`, and a piped line cannot turn on Auto or Full access or answer a Full access card.
 
 ### No silent fallback
 
 **No silent fallback.** Where the sandbox cannot run (bubblewrap or `nsenter` missing or outside the system
-folders, user namespaces turned off, an unknown processor, an unsupported system, a project that is or holds your
-home folder or a credential place, a project with more than 200 git repositories), Stellarator says so when it
-starts and asks before every command, one you allowed "always" before too; with `-p` every command is refused
-unless `--allow unsandboxed`. `--allow` with `--no-sandbox` is refused, since without the sandbox nothing asks.
+folders, user namespaces turned off, an unknown processor, an unsupported system, Stellarator's `auth` folder cannot
+be made), Stellarator says so when it starts and asks before every command, one you allowed "always" before too;
+with `-p` every command is refused unless `--allow unsandboxed`. Auto cannot be turned on where the sandbox cannot
+run. `--allow` with Full access is refused, since without the sandbox nothing asks.
 
 ### Plan mode
 
@@ -460,8 +644,8 @@ unless `--allow unsandboxed`. `--allow` with `--no-sandbox` is refused, since wi
 read-only: on Linux bubblewrap binds it with `--ro-bind` and binds none of its folders writable again; on macOS
 the profile refuses every write under the project *(unproven on macOS)*. The cache, `/tmp` and the one file
 each command writes its folder to stay writable. `edit` and `write` are not offered and the guard refuses any
-write; a command outside the sandbox is refused without a card, and where the sandbox cannot run, or with
-`--no-sandbox`, no command runs. A sandboxed command reaches only hosts already allowed (the package registries
+write; a command outside the sandbox is refused without a card, and where the sandbox cannot run, or in
+Full access, no command runs. A sandboxed command reaches only hosts already allowed (the package registries
 and hosts answered "always" before), since reading docs is planning; a new host is refused without a card, so no
 "always" can be given during a plan. Plan mode is kept with the session, so a `-p` run on a session saved in it
 runs read-only too. Plan mode stops no job: one an earlier normal turn started keeps the write access it had, and
@@ -476,12 +660,132 @@ and added under another name, or copied unchanged shows its content under the ne
 shapes redacted. Plan mode limits the agent, not the person: a `!command` the person types runs outside the sandbox
 as the person's own, in plan mode too.
 
+### Folders you added
+
+**Folders you added.** `/add-dir <folder>` and `--add-dir <folder>` put the folder's real path in this start
+folder's permissions file, in Stellarator's own folder, where commands cannot change it (`-p`, and piped input,
+keep it for that run only). For every command the sandbox binds each added folder writable with the same treatment
+the start folder gets: its `.git` folders read-only, the folders down to them held in place. The tools treat a
+path in an added folder as inside the project. `/permissions` lists the folders added, and enter on one forgets it.
+
+A folder cannot be added when:
+- it is not a folder;
+- it is your home folder, holds it, or is `/`;
+- it is, holds or lies in a system folder (`/usr`, `/etc`, `/bin`, `/System`, `/Library`, ...): programs and
+  settings of the whole machine;
+- it is, holds or lies in Stellarator's own folder, or in the folder Stellarator is installed in;
+- it is or lies in a temporary folder, where a command can swap a folder for a link between the check and the mount;
+- it holds a place where keys and passwords are kept, or lies in one;
+- it lies in a hidden folder of your home folder (`~/.config/x`) or in `~/Library`, where programs keep their
+  settings;
+- it is already inside the start folder or a folder you added, holds the start folder (start Stellarator there
+  instead), or holds a folder you added (forget that one first);
+- with the start folder and the folders you have, it would hold more than 200 git repositories.
+
+A refusal that suggests adding a folder names one that passes these checks, never one they refuse. Each added folder
+is checked again at every command, against these rules and against the real path it had when added: one that was
+removed, replaced by a link, grown past 200 repositories, or that fails a check for any other reason (one written
+into the file by hand, such as `/`) is left out of that command, with a line, never bound and never inside.
+
+Three gaps remain:
+- **No hold there.** The hold on uncommitted work (Your uncommitted work) covers the start folder's repository only.
+  In a folder you added a command can change a file with uncommitted work; in a wide start folder there is no start
+  repository, so nothing is held anywhere.
+- **No trust card there.** A `.git` that appears in a folder you added after you added it, or one its first look did
+  not trust, has no "Trust the git repository?" card: that card is part of the hold. `git` and `gh` there go back to
+  once or no, and the card says why: `The git repository in ~/code/shared is not one Stellarator trusts, so this
+  asks each time. Start Stellarator in that folder to trust it.`
+- **Sessions stay with the start folder.** A folder you added is not a second project with its own sessions.
+
+### Trusting a folder
+
+**Trusting a folder.** The interface asks once, at the first start in a folder, whether you trust it, and keeps the
+answer in the folder's permissions file, which commands cannot write. A folder that had sessions before this
+question existed counts as trusted. Untrusted (answered "No", or not answered yet) means two things only: the
+instruction files of the folder and of the folders above it up to the git root are not loaded
+(`~/.stellarator/AGENTS.md` still is), and the mode is Ask, so Auto and Full access are refused there. A folder is
+trusted only by a key at this terminal: never from piped input or from another device. `/permissions` changes the
+answer; taking trust back leaves the instruction files out from the next turn (trusting reads them from the next
+new session). Trust is not inherited by subfolders. `-p` and piped input never ask: a folder answered "No" stays "No", and one never answered is treated as
+trusted for that run, instruction files included. An unreadable permissions file trusts nothing.
+
+### Your other devices
+
+`stellarator machine` lets the Polytrope app and polytrope.ai read and steer your sessions on this machine
+([docs/machines.md](docs/machines.md)). Everything between the machine and a device is sealed end to end.
+
+**What Polytrope's server can and cannot do.** It passes sealed frames on and keeps none. It stores each device's
+name, system, public key, proof and last-seen time, whether a machine is online, and two numbers: the sessions
+running and the sessions waiting. It also keeps the account key's generation number, each pairing (open ten minutes at
+most and readable ten minutes after it finishes, with what its two devices sealed for each other, until that
+person's next pairing clears it), and the sealed key letters one device leaves
+the others when the account key changes, until each fetches its own. All of these are sealed or plain metadata. It
+cannot open a frame. It cannot add a device the others accept, because it holds no account key
+to make the proof. A pairing it passes on without knowing the six digits fails on both devices, with one guess in a
+million a try.
+
+**Who may command a machine.** Only a device proven as an app. A machine's keys cannot drive another machine.
+
+**What can be reached.** Sessions started in an approved folder or below it, except those started with `--local`.
+Folders are approved only here, at a terminal you type in; a folder that holds Stellarator's own program cannot be
+approved. A wide folder, once you answered the question, makes every session in it and below it reachable; commands
+there read it and write nothing in it, as in any wide folder.
+
+**What a stolen phone or browser can do** until you remove it: open every reachable session of every paired machine,
+send messages, answer cards with "once" or "no", and start sessions in approved folders where the sandbox runs,
+sandboxed (where it cannot run, a session is never started from afar; one started at the machine asks before every
+command). It can also approve a device that waits to be paired, as any paired device can: the new device must be
+signed in to your account, and its
+six-digit code is shown on it and typed on the approver. A device paired that way holds the account key and stays
+when the stolen one is removed. And it can remove your other devices, machines included: the server takes a removal
+from any sign-in to your account in the app or on polytrope.ai. It cannot approve a folder, change a mode or a
+folder's trust, run a `!` line or answer "always". A message from it never runs in Full access. Each pairing and each
+removal is pushed to your devices and, where Polytrope sends mail, emailed to you. Remove ends its sign-in at once and
+fails a pairing it was answering; the next paired device that connects changes the account key, and frames made under
+the old key no longer open. Then also remove any device you do not know. Remove works from any sign-in, paired or
+not, so it works even after your own devices were removed; Start over forgets every device, the ones it paired too.
+
+**What Start over does.** It forgets every paired device, after a code sent to your email (and the password, where
+the account has one). It gives access to nothing: every machine stops serving until it is paired again at the
+machine.
+
+**The limits.**
+
+- **The website is served by Polytrope.** A paired browser runs script Polytrope's servers send, and that script
+  holds the keys while it runs. Someone who takes over the servers and changes the script could take a paired
+  browser's keys. For machines and the phone app the promise that a broken-into server cannot read or drive holds
+  fully; for the website it holds only against a server that is read (a stolen database, a log, a curious
+  operator), not one that is made to ship different code. Pair only the phone app for the stronger promise.
+- **A command you let run outside the sandbox** has your full rights on that machine, and could read its keys. Such
+  cards are offered on your devices too, and the card says the command runs outside the sandbox. Damage stays on that
+  machine, since its keys cannot drive another. Full access is the same limit, set out in "`stellarator machine` and
+  the agent" under [Modes](#modes).
+- **A removed device with a dishonest server.** Removal rests on the server ending the device's sign-in and telling
+  the others. A removed device working with a server that does not is outside what removal protects against.
+- **One paired machine's keys with a dishonest server** amount to the whole account. Every paired device holds the
+  account key, which makes each device's proof. Someone who takes the keys from one paired machine and also controls
+  the server can make a proof for a device of their own, and every other device will accept it. Either alone does
+  not: the server alone holds no key, and stolen keys alone end with Remove.
+
+**A folder added with `/add-dir`** that holds a Stellarator checkout run by `node` is accepted (the install folder
+of the binary is refused). A session steered from another device can then change the program the service next
+starts outside the sandbox.
+
 ## What is not protected
 
+- **A key you saved, from a command run outside the sandbox.** A key in the keychain is out of reach of sandboxed
+  commands, which cannot reach the keychain service *(unproven on macOS)*. It is not safe from a command you let
+  run outside the sandbox: on macOS the item is readable by the same system program that wrote it, and on Linux by
+  anything on the session bus. The 0600 file is readable by anything running as you outside the sandbox. The keychain
+  keeps keys out of backups and out of plain files; it is not a wall against your own user.
 - **Data sent to a host you allowed, or to a package registry.** The proxy decides by host and port. A command can
   send anything it can read to a host on the list, and publish to a registry with a token it was given.
 - **Reading the rest of the disk.** A command can read every file your user can read except the hidden places
   above: your other projects, `/etc`, files in your home folder not on the list.
+- **A file in a wide folder, to the `read` tool.** In a wide start folder (your home folder, say) the `read` tool
+  opens any file that is not a key store and not a `.env`-like file, with no card, in every mode, as it does for a
+  file outside a project. What it reads goes to whoever runs the model. The read is recorded as outside content and
+  remembered answers stop applying after it; nothing else marks it.
 - **What a command reads or downloads does not count as outside content.** Only files the `read` and `edit` tools
   open outside the project do. A command that prints a web page or a file from elsewhere, or copies it into the
   project first, does not stop remembered permissions. The prefix rules do not bound this: they bound the command's
@@ -543,12 +847,14 @@ as the person's own, in plan mode too.
   group). On Linux every process a command starts shares its PID namespace, so stopping or
   interrupting the command ends them all (`test/run.test.ts` looks for the interrupted command's own process); a
   background process keeps its job counted as running until it ends: run a server as its own command.
-- **macOS hard links.** Whether a command can hard-link a hidden file or a file in `.git` into `/tmp` and read or
-  write it there is not known *(unproven on macOS)*.
+- **macOS hard links.** Whether a command can hard-link a hidden file, a file in `.git`, or any file outside the
+  folders commands may write, a wide start folder's included, into `/tmp` and read or write it there is not known
+  *(unproven on macOS)*.
 - **A job after `/fork`.** The parent's jobs keep running in the parent's sandbox and network. The fork is told
   which still run and can stop them (`bash_output`), but cannot reach what they serve.
 - **No secret broker yet.** A command cannot use a token it is not allowed to see; work that needs one (`git push`,
-  `gh`, a cloud CLI) has to run outside the sandbox, after you agree.
+  `gh`, a cloud CLI) has to run outside the sandbox, after you agree. In Auto such a command runs only if an
+  "always" of yours covers it.
 
 ## What the tests prove, and where
 
@@ -565,3 +871,16 @@ with `python3`.
   A test runs on Linux only where what it checks does not exist on macOS (namespaces, `/proc`, bubblewrap,
   seccomp, one loopback shared between commands, stopping a process that left its process group); each says so
   where it is marked. The macOS profile is also checked as text and by a small evaluator of its rules on Linux.
+- **Your other devices.** `test/machines/` holds the protocol's test vectors, replay, re-ordering, key generations
+  and the receiver; `test/machine-service/whole.test.ts` runs the whole machine against a fake relay (pairing,
+  a session started and read, a card answered once, interrupt, a restart, and that the relay sees no text of the
+  session); `test/safety/containment.test.ts` holds the wall that makes a command naming Stellarator ask every
+  time.
+- **WSL** has run no test. `test/safety/wsl.test.ts` checks how WSL and its drives are found, from sample kernel
+  versions and mount tables, and how a path is taken at a drive's own spelling; four tests in
+  `test/safety/sandbox.test.ts` run the real Linux sandbox with a plain folder standing in for a drive: the drive is
+  hidden, the project and a folder added on it are written, a wide project on it is read and not written, and a
+  project typed in another letter case is bound at the drive's spelling with its keys hidden.
+  `test/safety/containment.test.ts` and `test/machine-service/config.test.ts` check that added and approved folders
+  are judged and stored at the drive's spelling, and the first also that a link met at that spelling is followed
+  before anything is made.

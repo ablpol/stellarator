@@ -1,3 +1,5 @@
+import { envRoutes } from './routes.js'
+
 /** Dollars per million tokens. */
 export interface Price {
   inPerM: number
@@ -59,15 +61,21 @@ export const GATEWAY_MODEL = 'polytrope/anthropic/claude-haiku-5.5'
  * The model when none is given or resumed: it follows the credential there is. A key wins; with
  * none, a Polytrope sign-in runs the gateway model, except under an agent's command (which may not
  * use the account) or with another address (the gateway takes none). Otherwise the key's model,
- * whose missing key says how to sign in.
+ * whose missing key says how to sign in. With neither a key nor a sign-in, and no address given,
+ * the first key route whose variable is set: one exported for another tool never takes a signed-in
+ * person off their account.
  */
 export function defaultModel(o: {
   env: Record<string, string | undefined>
   signed: boolean
   baseUrl?: string
 }): string {
-  if (o.env.ANTHROPIC_API_KEY || !o.signed || o.baseUrl || o.env.STELLARATOR_SESSION)
-    return DEFAULT_MODEL
+  if (o.env.ANTHROPIC_API_KEY) return DEFAULT_MODEL
+  if (!o.signed && !o.baseUrl) {
+    const route = envRoutes(o.env).find((r) => r.suggested)
+    if (route) return `${route.id}/${route.suggested}`
+  }
+  if (!o.signed || o.baseUrl || o.env.STELLARATOR_SESSION) return DEFAULT_MODEL
   return GATEWAY_MODEL
 }
 
@@ -79,7 +87,7 @@ export function defaultModel(o: {
  */
 export const shortModel = (model: string): string =>
   model
-    .replace(/^(?:anthropic|openai-chat|demo)\//, '')
+    .replace(/^(?:anthropic|openai-chat|openai|openrouter|gemini|demo)\//, '')
     .replace(/^claude-/, '')
     .replace(/-(\d+)-(\d+)$/, '-$1.$2')
 
@@ -110,6 +118,7 @@ export function isRouter(baseUrl: string | undefined): boolean {
  */
 export function reportsCost(model: string, baseUrl?: string): boolean {
   if (model.startsWith('polytrope/')) return true
+  if (model.startsWith('openrouter/')) return true
   if (model.startsWith('openai-chat/')) return isRouter(baseUrl)
   return priceOf(model.replace(/^anthropic\//, ''), 0) !== null
 }

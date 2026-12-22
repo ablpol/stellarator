@@ -44,6 +44,7 @@ jobs:
       - run: bun run test
         env:
           STELLARATOR_REQUIRE_SANDBOX: "1"
+      - run: bun run test:vectors
       - run: node --test release/npm/*.test.mjs release/test/workflows.test.mjs
       - run: bash release/test/build.test.sh
       # /bin/bash: on macOS that is the bash 3.2 a Mac ships, which the installer must run under.

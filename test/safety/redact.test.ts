@@ -146,3 +146,40 @@ describe('more secret shapes (review of group 5)', () => {
     }
   })
 })
+
+describe('a stored machine key', () => {
+  test('both redactors mask the saved line, alone and inside other output', async () => {
+    const { mkdtempSync, readFileSync, rmSync } = await import('node:fs')
+    const { tmpdir } = await import('node:os')
+    const { join } = await import('node:path')
+    const { keyStore } = await import('../../src/machine-service/keys.js')
+    const { redact } = await import('../../src/session/redact.js')
+    const dir = mkdtempSync(join(tmpdir(), 'stl-redact-'))
+    const home = join(dir, 'home')
+    try {
+      const bytes = new Uint8Array(32).fill(7)
+      await keyStore({
+        home,
+        server: 'https://x.example',
+        env: { STELLARATOR_KEYCHAIN: 'off' },
+      }).save({
+        id: 'm',
+        name: 'n',
+        system: 'linux',
+        keyPair: { secretKey: bytes, publicKey: bytes },
+        accountKey: bytes,
+        generation: 1,
+      })
+      const line = readFileSync(join(home, 'machine', 'keys.json'), 'utf8')
+      const body = line.split(' ')[1] as string
+      for (const text of [line, `$ cat keys.json\n${line}\ndone`, `cat: ${line}`])
+        for (const redactIt of [redactKnownSecrets, redact]) {
+          const out = redactIt(text)
+          expect(out).not.toContain(body)
+          expect(out).toContain('[redacted]')
+        }
+    } finally {
+      rmSync(dir, { recursive: true, force: true })
+    }
+  })
+})

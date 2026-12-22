@@ -224,3 +224,21 @@ test('facts in a folder that is gone say they could not be gathered', async () =
   expect(facts).toMatch(/could not be gathered/)
   expect(facts.split('\n')).toHaveLength(1)
 })
+
+test('with folder: false only the home AGENTS.md is loaded', async () => {
+  const home = join(root, 'home')
+  const repo = join(root, 'repo')
+  await mkdir(home, { recursive: true })
+  await mkdir(join(repo, '.git'), { recursive: true })
+  await writeFile(join(home, 'AGENTS.md'), 'HOME RULES')
+  await writeFile(join(repo, 'AGENTS.md'), 'ROOT RULES')
+  await writeFile(join(repo, 'CLAUDE.md'), 'CLAUDE RULES')
+  const text = (await projectInstructions(home, repo, { folder: false })) ?? ''
+  expect(text).toContain('HOME RULES')
+  expect(text).not.toContain('ROOT RULES')
+  expect(text).not.toContain('CLAUDE RULES')
+  expect(await projectInstructions(home, repo, { folder: true })).toContain('ROOT RULES')
+  // Without the home file there is nothing to load.
+  await rm(join(home, 'AGENTS.md'))
+  expect(await projectInstructions(home, repo, { folder: false })).toBeNull()
+})

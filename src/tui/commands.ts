@@ -1,11 +1,33 @@
-import { chmod, mkdir, readFile, stat, writeFile } from 'node:fs/promises'
-import { dirname, join, relative } from 'node:path'
+import { chmod, readFile, stat, writeFile } from 'node:fs/promises'
+import { homedir } from 'node:os'
+import { dirname, join, relative, resolve } from 'node:path'
+import { readConfig, SETUP, writeConfig } from '../config.js'
 import { estimateTokens, outputCallId } from '../engine/index.js'
 import { PolytropeError } from '../polytrope/api.js'
 import { CANCELLED, TOKEN_REACH } from '../polytrope/commands.js'
 import { instructionFiles, projectInstructions, systemPrompt } from '../prompt.js'
-import { GATEWAY_MODEL, KNOWN_MODELS, priceOf, reportsCost } from '../providers/prices.js'
+import { heldOf as held, keepKey, removeKey, savedIn } from '../providers/keep.js'
+import {
+  defaultModel,
+  GATEWAY_MODEL,
+  KNOWN_MODELS,
+  priceOf,
+  reportsCost,
+  shortModel,
+} from '../providers/prices.js'
+import {
+  addressProblem,
+  envRoutes,
+  keyLine,
+  ROUTES,
+  type Route,
+  routeOf,
+  storeId,
+} from '../providers/routes.js'
 import { compactAt, costText, tokens, usageText } from '../run.js'
+import { AddRefused } from '../safety/containment.js'
+import type { Mode } from '../safety/mode.js'
+import { tilde } from '../safety/sandbox.js'
 import { exportSession } from '../session/export.js'
 import type { Remembered } from '../session/permissions.js'
 import {
@@ -18,19 +40,19 @@ import {
 import { firstLine, runningJobs } from '../tools/shell.js'
 import { OSC52_MAX } from './clipboard.js'
 import { diffLines, diffStat, hunks, marked } from './diff.js'
-import { doctorText } from './doctor.js'
+import { type Check, doctorText } from './doctor.js'
 import { FENCE, isClose } from './markdown.js'
 import { reviewPrompt } from './review.js'
 import {
   type Account,
   bareModel,
   type CommandContext,
+  fullNow,
   type Item,
   type NoticeTone,
   type Picture,
   shellWord,
   type Theme,
-  unavailableLine,
 } from './store.js'
 import { truncate } from './text.js'
 
@@ -38,7 +60,7 @@ import { truncate } from './text.js'
 export const COMMANDS: { name: string; summary: string; args?: string }[] = [
   {
     name: '/model',
-    args: '[provider/model]',
+    args: '[route/model]',
     summary: 'Switch the model, or pick one from a list',
   },
   {
@@ -85,16 +107,30 @@ export const COMMANDS: { name: string; summary: string; args?: string }[] = [
     name: '/status',
     summary: 'The session, model, sandbox and instruction files, and what fills the context',
   },
-  { name: '/sandbox', summary: 'The sandbox, and what you allowed always: enter forgets one' },
+  {
+    name: '/permissions',
+    args: '[ask|auto|full]',
+    summary: 'What is allowed here, and the mode',
+  },
+  { name: '/sandbox', summary: 'Another name for /permissions' },
+  {
+    name: '/add-dir',
+    args: '<folder>',
+    summary: 'Let commands and edits work in another folder',
+  },
   {
     name: '/jobs',
     summary: 'The jobs the agent left running: show the last lines of one, or stop it',
   },
   {
     name: '/login',
-    summary: 'Sign in to Polytrope with a code, and see which credential is in use',
+    summary: 'Every way to run models: sign in, add, replace or remove a key',
   },
-  { name: '/logout', summary: 'Sign this device out of Polytrope and remove its token' },
+  {
+    name: '/logout',
+    args: '[route]',
+    summary: 'Sign this device out of Polytrope, or remove the key of one route',
+  },
   {
     name: '/agents',
     summary: 'Your hosted Polytrope agents: enter puts @name in the input, to send one a message',
@@ -115,15 +151,20 @@ export const COMMANDS: { name: string; summary: string; args?: string }[] = [
     name: '/doctor',
     summary: 'Check the sandbox, the key, the address, git, the clipboard and the terminal',
   },
+  {
+    name: '/config',
+    summary: 'Settings: the ways to run models, the model, the theme, the spinner',
+  },
   { name: '/theme', args: '[night|day|auto]', summary: 'Choose the colours' },
   { name: '/help', summary: 'The commands and the keys' },
   { name: '/exit', summary: 'Leave; the session is kept' },
 ]
 
-/** How /sandbox names each kind of remembered answer. */
+/** How /permissions names each kind of remembered answer, in the order it lists them. */
 const REMEMBERED: Record<keyof Remembered, string> = {
-  hosts: 'network',
+  folders: 'folder',
   commands: 'command',
+  hosts: 'network',
   writes: 'write',
   reads: 'read',
 }
@@ -151,6 +192,7 @@ export const KEYS = [
   'ctrl+v pastes a picture; @ finds a file, which goes with the message as read gives it; !command runs a command yourself, and its output goes to the agent with your next message; !!command keeps it from the agent',
   'while a step or a !command runs, its last 5 lines show under it',
   "a hosted agent's card: y approves, n denies; esc stops following, deciding nothing",
+  'shift+tab switches between Ask and Auto, not while a card or a list is open: in Auto nothing asks, new sites are reached and .env files are read, and what would leave the sandbox is refused and shown',
 ]
 
 const INIT_PROMPT =
@@ -220,16 +262,124 @@ const age = (ms: number) => {
 const NOT_HERE =
   "Signing in to Polytrope is not available here: in the demo, or under an agent's command."
 
+/** Why /logout <route> has no keys to reach. */
+const NO_KEYS = "Keys are not kept here: in the demo, or under an agent's command."
+
+/** The first line of what was typed into a field, trimmed. */
+const typedLine = (text: string) => text.split(/\r\n?|\n/)[0]?.trim() ?? ''
+
 /** The CLI's lines (each ends in a newline) as notices, in `tone`. */
 function sayAll(ctx: CommandContext, text: string, tone: NoticeTone): void {
   for (const line of text.split('\n')) if (line.trim()) ctx.notice(tone, line)
 }
 
 /**
- * Signs in to Polytrope as `stellarator login` does. The code shows only in the picker's title, so it
+ * Asks for an API key and keeps it: the provider, for Another address its address, then the key in a
+ * field that shows only dots. The key is tried with one request to its own address before it is kept,
+ * and is in no line, item or history entry. `route` starts at that route's own first screen.
+ */
+export async function addKey(
+  ctx: CommandContext,
+  o: { route?: Route; back(): void; done(route: Route, models: string[]): void },
+): Promise<void> {
+  const routes = ctx.routes
+  if (!routes) return o.back()
+  const say = (text: string) => ctx.notice('info', text)
+
+  const store = (route: Route, url: string | undefined, typed: string) =>
+    keepKey(route, url, typedLine(typed), {
+      ...routes,
+      home: ctx.home,
+      fetch: routes.fetch,
+      note: routes.note,
+      remedy: `run /logout ${route.id} to remove it before the next turn.`,
+    })
+
+  const providers = () =>
+    ctx.picker(
+      {
+        kind: 'provider',
+        title: 'An API key: which provider?',
+        rows: ROUTES.filter((r) => r.kind === 'key').map((r) => ({
+          id: r.id,
+          label: r.label,
+          detail: r.detail,
+        })),
+      },
+      async (id) => begin(ROUTES.find((r) => r.id === id) as Route),
+      o.back,
+    )
+  const up = o.route ? o.back : providers
+
+  const address = (route: Route) =>
+    ctx.picker(
+      {
+        kind: 'address',
+        title: 'Another address: type its address · enter goes on · esc goes back',
+        input: 'plain',
+        rows: [],
+      },
+      async (_id, typed) => {
+        const url = typedLine(typed ?? '')
+        const why = addressProblem(url)
+        if (!why) return key(route, url)
+        say(`▲ That is not an address a key can be sent to: ${why}.`)
+        address(route)
+      },
+      up,
+    )
+
+  const key = (route: Route, url?: string) => {
+    const host = url ? new URL(url).host : route.label
+    const kept = routes.keychain
+      ? 'the system keychain.'
+      : '~/.stellarator/auth, readable only by you.'
+    ctx.picker(
+      {
+        kind: 'key',
+        title: url
+          ? `Paste the key for ${host} · enter saves · esc goes back`
+          : `Paste your ${route.label} key · enter saves · esc goes back`,
+        input: 'masked',
+        foot: [
+          `It is checked with one free request, then kept in ${kept}`,
+          'It is never shown again, never sent to the model, and never given to a command.',
+        ],
+        rows: [],
+      },
+      async (_id, typed) => {
+        const result = await store(route, url, typed ?? '')
+        if (typeof result === 'object' && 'stuck' in result) return say(result.stuck)
+        say(keyLine(host, result, true))
+        if (typeof result === 'object' && 'saved' in result)
+          return o.done(route, result.models ?? [])
+        key(route, url)
+      },
+      () => (url ? address(route) : up()),
+    )
+  }
+
+  const begin = (route: Route) => {
+    if (ctx.plain) {
+      const more = route.id === 'openai-chat' ? ' <address>' : ''
+      say(
+        `A key cannot be typed here, where it would show. Run: stellarator login key ${route.id}${more}`,
+      )
+      return o.back()
+    }
+    if (route.id === 'openai-chat') address(route)
+    else key(route)
+  }
+
+  if (o.route) begin(o.route)
+  else providers()
+}
+
+/**
+ * Signs in to Polytrope as `stellarator login` does; true when signed in at its end. The code shows only in the picker's title, so it
  * reaches no item, history line or session file; esc (the picker closed unpicked) cancels at once.
  */
-async function signInHere(ctx: CommandContext, account: Account): Promise<void> {
+async function signInHere(ctx: CommandContext, account: Account): Promise<boolean> {
   // One cancel covers the whole sign-in: the list shows from the start, before the code is asked
   // for, so esc or leaving ends it at any point and nothing is saved.
   const stop = new AbortController()
@@ -282,9 +432,11 @@ async function signInHere(ctx: CommandContext, account: Account): Promise<void> 
         if (line.trim()) ctx.notice(line === TOKEN_REACH ? 'info' : 'ok', line)
     }
   } catch (error) {
-    if (stop.signal.aborted) return ctx.notice('info', CANCELLED)
-    sayAll(ctx, said, 'info')
-    ctx.notice('needsYou', messageOf(error).replace(/\s*\n\s*/g, ' '))
+    if (stop.signal.aborted) ctx.notice('info', CANCELLED)
+    else {
+      sayAll(ctx, said, 'info')
+      ctx.notice('needsYou', messageOf(error).replace(/\s*\n\s*/g, ' '))
+    }
   } finally {
     // The code goes from the screen once it is used, or no longer can be.
     const shown = ctx.state().picker
@@ -292,13 +444,35 @@ async function signInHere(ctx: CommandContext, account: Account): Promise<void> 
     ctx.refreshBalance()
   }
   // Signed in, a model that cannot run (no key for it) moves to one that can.
-  if (!signed) return
+  if (!signed) return false
   try {
     await ctx.sendFor(ctx.model())
   } catch {
     await switchModel(ctx, GATEWAY_MODEL)
   }
+  return true
 }
+
+/** /doctor's checks for the model in use. */
+async function doctorList(
+  ctx: CommandContext,
+  doctor: NonNullable<CommandContext['doctor']>,
+): Promise<Check[]> {
+  // In Full access no command has the sandbox, whatever it could do.
+  const containment =
+    ctx.state().header.sandbox === 'off' || fullNow(ctx.state()) ? null : await ctx.containment()
+  const model = ctx.model()
+  return doctor({
+    model,
+    baseUrl: ctx.urlFor(model),
+    sandbox: containment ? containment.sandbox : 'off',
+    sessions: dirname(ctx.session().dir),
+  })
+}
+
+/** One check as a notice. */
+const say = (ctx: CommandContext, check: Check) =>
+  ctx.notice(check.ok ? 'ok' : 'warn', doctorText([check]))
 
 /** True when nothing runs; else says why `name` waits. */
 function idle(ctx: CommandContext, name: string): boolean {
@@ -310,16 +484,43 @@ function idle(ctx: CommandContext, name: string): boolean {
   return false
 }
 
-async function switchModel(ctx: CommandContext, model: string): Promise<void> {
+async function switchModel(ctx: CommandContext, model: string): Promise<boolean> {
   try {
     await ctx.sendFor(model)
   } catch (error) {
     ctx.notice('needsYou', messageOf(error))
-    return
+    return false
   }
   await ctx.setModel(model)
   ctx.notice('ok', `Now using ${model}.`)
   keepBudgetPossible(ctx)
+  return true
+}
+
+/** A pick by the person: the model is used now, and remembered as `config.model` and on its route. */
+async function chooseModel(ctx: CommandContext, model: string): Promise<boolean> {
+  if (!(await switchModel(ctx, model))) return false
+  const route = routeOf(model)
+  // Not the demo's, and not an agent's command's.
+  if (!route || !ctx.routes) return true
+  try {
+    await writeConfig(ctx.home, { model, routes: { [route.id]: { model: bareModel(model) } } })
+  } catch (error) {
+    ctx.notice('warn', `The choice could not be remembered: ${messageOf(error)}`)
+  }
+  return true
+}
+
+/** What `route` holds here: a key, `'unreadable'`, or null when it is not set up. */
+const heldOf = (ctx: CommandContext, routes: NonNullable<CommandContext['routes']>, route: Route) =>
+  held({ ...routes, home: ctx.home }, route)
+
+/** Takes the stored key of `route` out, then its address from config.json. */
+async function logoutRoute(ctx: CommandContext, route: Route): Promise<void> {
+  const routes = ctx.routes
+  if (!routes) return ctx.notice('info', NO_KEYS)
+  const { tone, text } = await removeKey(route, { ...routes, home: ctx.home })
+  ctx.notice(tone, text)
 }
 
 function showBudget(ctx: CommandContext): void {
@@ -335,20 +536,8 @@ function showBudget(ctx: CommandContext): void {
 }
 
 async function setTheme(ctx: CommandContext, theme: Theme): Promise<void> {
-  const file = join(ctx.home, 'config.json')
   try {
-    let config: Record<string, unknown> = {}
-    try {
-      config = JSON.parse(await readFile(file, 'utf8'))
-    } catch (error) {
-      if ((error as NodeJS.ErrnoException).code !== 'ENOENT') {
-        // Writing over a file that cannot be read would lose what else it holds.
-        throw new Error(`${file} could not be read, so the theme is not saved: ${messageOf(error)}`)
-      }
-    }
-    await mkdir(ctx.home, { recursive: true, mode: 0o700 })
-    await writeFile(file, `${JSON.stringify({ ...config, theme }, null, 2)}\n`, { mode: 0o600 })
-    await chmod(file, 0o600)
+    await writeConfig(ctx.home, { theme })
   } finally {
     // The theme holds for this run even when it could not be saved.
     ctx.set({ theme })
@@ -360,7 +549,12 @@ async function resume(ctx: CommandContext, id: string): Promise<void> {
   if (!idle(ctx, '/resume')) return
   let next: Session
   try {
-    next = await openSession({ home: ctx.home, cwd: ctx.cwd, resume: id })
+    next = await openSession({
+      home: ctx.home,
+      cwd: ctx.cwd,
+      resume: id,
+      ...(ctx.local && { local: true as const }),
+    })
   } catch (error) {
     ctx.notice('warn', messageOf(error))
     return
@@ -415,7 +609,11 @@ async function rename(ctx: CommandContext, args: string): Promise<void> {
 async function clear(ctx: CommandContext): Promise<void> {
   if (!idle(ctx, '/clear')) return
   const { model, effort, baseUrl, plan } = ctx.session().meta
-  const next = await openSession({ home: ctx.home, cwd: ctx.cwd })
+  const next = await openSession({
+    home: ctx.home,
+    cwd: ctx.cwd,
+    ...(ctx.local && { local: true as const }),
+  })
   try {
     if (model) await next.setModel(model, { effort, baseUrl })
     // Plan mode stays on: the person turned it on for the work in this folder, which a new
@@ -684,12 +882,14 @@ async function status(ctx: CommandContext): Promise<void> {
     `Model ${model} · effort: ${session.meta.effort ?? 'the provider default'}`,
     (state.header.demo
       ? 'Demo: a scripted model in a sample project'
-      : {
-          on: 'Sandbox on',
-          starting: 'Sandbox starting',
-          unavailable: 'Sandbox unavailable here: every command asks first',
-          off: 'Sandbox off (--no-sandbox): commands run unprotected',
-        }[state.header.sandbox]) + (state.status.plan ? ' · plan mode: read-only' : ''),
+      : fullNow(state)
+        ? 'Sandbox off (Full access): commands run unprotected'
+        : {
+            on: 'Sandbox on',
+            starting: 'Sandbox starting',
+            unavailable: 'Sandbox unavailable here: every command asks first',
+            off: 'Sandbox off (--no-sandbox): commands run unprotected',
+          }[state.header.sandbox]) + (state.status.plan ? ' · plan mode: read-only' : ''),
   ]
 
   // The instructions the session holds; before its first message, those that message will load.
@@ -698,7 +898,9 @@ async function status(ctx: CommandContext): Promise<void> {
     systemPrompt({
       cwd: ctx.cwd,
       facts: '',
-      projectInstructions: await projectInstructions(ctx.home, ctx.cwd),
+      projectInstructions: await projectInstructions(ctx.home, ctx.cwd, {
+        folder: state.folder.trusted,
+      }),
     })
   const files = instructionFiles(prompt)
   lines.push(
@@ -895,19 +1097,409 @@ async function diff(ctx: CommandContext): Promise<void> {
   )
 }
 
+/** A model's price per million tokens as a detail; false where it has none. */
+const prices = (i: number | null | undefined, o: number | null | undefined) =>
+  typeof i === 'number' &&
+  typeof o === 'number' &&
+  `$${i.toFixed(2)} in · $${o.toFixed(2)} out a million tokens`
+
+/** One way's actions: Use now (its model, or a word where it has none), then `more`; esc goes back. */
+function openWay(
+  ctx: CommandContext,
+  title: string,
+  model: string | undefined,
+  more: { id: string; label: string; run(): unknown }[],
+  back: () => void,
+): void {
+  const actions = [
+    {
+      id: 'use',
+      label: 'Use now',
+      run: () =>
+        model
+          ? chooseModel(ctx, model)
+          : ctx.notice('info', `Pick a model for ${title} with /model.`),
+    },
+    ...more,
+  ]
+  ctx.picker(
+    {
+      kind: 'way',
+      title,
+      rows: actions.map((a) => ({ id: a.id, label: a.label, detail: '' })),
+    },
+    async (id) => void (await actions.find((a) => a.id === id)?.run()),
+    back,
+  )
+}
+
+const READY_TAIL =
+  '/init writes AGENTS.md for this project · /config changes any of this · ? lists the keys'
+
+/**
+ * Step 5 of the first run, and /config's Mode at start: Ask, and Auto where the sandbox runs (known once it has
+ * opened). Full access is never offered here. `picked` gets the mode after it is saved and set.
+ */
+async function modeList(
+  ctx: CommandContext,
+  picked: (mode: 'ask' | 'auto') => Promise<void> | void,
+  closed?: () => Promise<void>,
+): Promise<void> {
+  const sandbox = (await ctx.containment().catch(() => null))?.sandbox
+  ctx.picker(
+    {
+      kind: 'mode',
+      title: 'How much may it do without asking?',
+      rows: [
+        {
+          id: 'ask',
+          label: 'Ask',
+          detail: 'Work inside this folder runs. Anything that steps outside asks first.',
+        },
+        ...(sandbox && 'platform' in sandbox
+          ? [
+              {
+                id: 'auto',
+                label: 'Auto',
+                detail:
+                  "Nothing asks. It reaches any site and reads this folder's .env files.\nIt never leaves the sandbox: what would is refused and shown to you.",
+              },
+            ]
+          : []),
+      ],
+      foot: [
+        'shift+tab switches between the two while you work.',
+        'Full access turns the sandbox off. It is not offered here: /permissions full.',
+      ],
+    },
+    async (id) => {
+      const mode = id === 'auto' ? 'auto' : 'ask'
+      // Saved only from a key at this terminal: piped input and another device do not change what a start opens in.
+      if (ctx.origin === 'local' && !ctx.piped) {
+        await writeConfig(ctx.home, { mode }).catch((error: unknown) =>
+          ctx.notice('warn', messageOf(error)),
+        )
+      }
+      ctx.pickMode(mode)
+      await picked(mode)
+    },
+    closed,
+  )
+}
+
+/**
+ * The first run: how to run models, a model, a theme and a mode, then a line saying it is ready. Only the
+ * pickers and steps `/login`, `/model`, `/theme` and `/config` use. esc inside a way's own steps goes back one
+ * screen; at the first, the model, the theme or the mode step it leaves, and `setup` is written only when something
+ * can run now (a held key or a sign-in; a keychain that did not answer is neither). Resolves when it ends.
+ */
+export function firstRun(ctx: CommandContext): Promise<void> {
+  const routes = ctx.routes
+  if (!routes) return Promise.resolve()
+  return new Promise<void>((end) => {
+    const warn = (error: unknown) => ctx.notice('warn', messageOf(error))
+    let way = ''
+    const mark = () => writeConfig(ctx.home, { setup: SETUP }).catch(warn)
+    const signed = async () => {
+      const me = await ctx.account?.who?.().catch(() => null)
+      return me !== null && me !== undefined && me !== 'unreadable'
+    }
+    const holds = async (route: Route) => {
+      const held = await heldOf(ctx, routes, route)
+      return held !== null && held !== 'unreadable'
+    }
+    /** Whether `model`'s route can run now. */
+    const runs = async (model: string) => {
+      const route = routeOf(model)
+      return route ? (route.id === 'polytrope' ? signed() : holds(route)) : false
+    }
+    const anyRuns = async () =>
+      (await signed()) ||
+      (await Promise.all(ROUTES.filter((r) => r.kind === 'key').map(holds))).some(Boolean)
+    /** Leaves; `byModel`: past the way, only a model that runs now counts. */
+    const leave = async (byModel: boolean) => {
+      const ok = byModel
+        ? await runs(
+            readConfig(ctx.home).model ?? defaultModel({ env: routes.env, signed: await signed() }),
+          )
+        : await anyRuns()
+      if (ok) await mark()
+      end()
+    }
+
+    const finish = async (mode: 'ask' | 'auto') => {
+      await mark()
+      const theme = ctx.state().theme
+      ctx.notice(
+        'ok',
+        `✓ Ready: ${way} · ${shortModel(ctx.model())} · ${theme === 'auto' ? ctx.scheme() : theme} · ${mode}`,
+      )
+      if (ctx.doctor) {
+        const sandbox = (await doctorList(ctx, ctx.doctor)).find((c) =>
+          c.line.startsWith('Sandbox'),
+        )
+        if (sandbox) say(ctx, sandbox)
+      }
+      ctx.notice('info', READY_TAIL)
+      end()
+    }
+
+    const theme = () => {
+      const before = ctx.state().theme
+      ctx.picker(
+        {
+          kind: 'theme',
+          title: 'Pick a theme · the screen changes as you move',
+          rows: [
+            ...THEMES.filter((t) => t.id === 'auto'),
+            ...THEMES.filter((t) => t.id !== 'auto'),
+          ].map((t) => ({
+            id: t.id,
+            label: t.id[0]?.toUpperCase() + t.id.slice(1),
+            detail: t.id === 'auto' ? `follows your terminal (${ctx.scheme()} now)` : t.detail,
+          })),
+        },
+        async (id) => {
+          await setTheme(ctx, id as Theme).catch(warn)
+          await modeList(ctx, finish, () => leave(true))
+        },
+        () => {
+          ctx.set({ theme: before })
+          return leave(true)
+        },
+        (id) => ctx.set({ theme: id as Theme }),
+      )
+    }
+
+    const chosen = async (model: string, route: Route, listed: string[]) => {
+      if (await chooseModel(ctx, model)) return theme()
+      await models(route, listed)
+    }
+
+    const models = async (route: Route, listed: string[]) => {
+      let account: Awaited<ReturnType<CommandContext['accountModels']>> = null
+      if (route.id === 'polytrope') {
+        try {
+          account = await ctx.accountModels()
+        } catch (error) {
+          ctx.notice('warn', `Polytrope's models could not be listed: ${messageOf(error)}`)
+        }
+      }
+      const own = route.id === 'polytrope' ? (account ?? []).map((m) => m.id) : listed
+      const names = own.length
+        ? own
+        : route.id === 'anthropic'
+          ? [...KNOWN_MODELS]
+          : route.suggested
+            ? [route.suggested]
+            : []
+      const lead = route.suggested && names.includes(route.suggested) ? [route.suggested] : []
+      const ordered = [...lead, ...names.filter((n) => !lead.includes(n))]
+      const close = () => leave(true)
+      if (route.id === 'polytrope' && ordered.length === 0)
+        ordered.push(GATEWAY_MODEL.slice(route.id.length + 1))
+      if (ordered.length === 0)
+        return ctx.picker(
+          {
+            kind: 'modelname',
+            title: "Type the model's name · you can change it any time with /model",
+            input: 'plain',
+            rows: [],
+          },
+          async (_id, typed) => {
+            const name = typedLine(typed ?? '')
+            if (name) return chosen(`${route.id}/${name}`, route, listed)
+            await models(route, listed)
+          },
+          close,
+        )
+      ctx.picker(
+        {
+          kind: 'model',
+          title: 'Pick a model · you can change it any time with /model',
+          rows: ordered.map((name) => {
+            const price = route.id === 'anthropic' ? priceOf(name, 0) : null
+            const given = account?.find((m) => m.id === name)?.pricing
+            return {
+              id: `${route.id}/${name}`,
+              label: `${route.id}/${name}`,
+              detail: [
+                name === lead[0] && 'suggested',
+                given
+                  ? prices(given.promptPerMillion, given.completionPerMillion)
+                  : prices(price?.inPerM, price?.outPerM),
+              ]
+                .filter(Boolean)
+                .join(' · '),
+            }
+          }),
+        },
+        (id) => chosen(id, route, listed),
+        close,
+      )
+    }
+
+    const welcome = () => {
+      const env = envRoutes(routes.env)
+      ctx.picker(
+        {
+          kind: 'welcome',
+          title: 'Welcome to Stellarator.\nHow do you want to run models?',
+          foot: ['↑↓ move · enter choose · esc set up later'],
+          rows: [
+            ...env.map((r) => ({
+              id: `env:${r.id}`,
+              label: `Use ${r.env} from your environment`,
+              detail: 'found',
+            })),
+            ...(ctx.account
+              ? [{ id: 'polytrope', label: 'Polytrope account', detail: poly.detail }]
+              : []),
+            {
+              id: 'key',
+              label: 'An API key',
+              detail: 'Anthropic, OpenAI, OpenRouter, any compatible address',
+            },
+          ],
+        },
+        async (id) => {
+          if (id === 'polytrope' && ctx.account) {
+            if (!(await signed()) && !(await signInHere(ctx, ctx.account))) return welcome()
+            way = 'Polytrope account'
+            return models(poly, [])
+          }
+          if (id === 'key')
+            return addKey(ctx, {
+              back: welcome,
+              done: (route, listed) => {
+                way = `${route.label} key`
+                void models(route, listed)
+              },
+            })
+          const route = env.find((r) => `env:${r.id}` === id)
+          if (!route) return
+          way = `${route.label} key`
+          if (!readConfig(ctx.home).model && route.suggested)
+            await writeConfig(ctx.home, { model: `${route.id}/${route.suggested}` }).catch(warn)
+          await models(route, [])
+        },
+        () => leave(false),
+      )
+    }
+    const poly = ROUTES.find((r) => r.id === 'polytrope') as Route
+    welcome()
+  })
+}
+
+/** The kinds of remembered answer that hold a path, shown with ~. */
+const PATHS = new Set<keyof Remembered>(['folders', 'writes', 'reads'])
+
+/** /permissions and /sandbox: the mode, this folder, the sandbox and what is remembered; a word sets the mode. */
+async function permissions(ctx: CommandContext, args: string): Promise<void> {
+  if (args) {
+    if (args === 'ask' || args === 'auto' || args === 'full') ctx.setMode(args as Mode, ctx.origin)
+    else ctx.notice('info', '/permissions takes ask, auto or full.')
+    return
+  }
+  const containment = await ctx.containment()
+  const state = ctx.state()
+  const { mode, full } = state.status
+  const sandbox = containment?.sandbox
+  const rows = [
+    {
+      id: 'mode',
+      label: 'Mode',
+      detail: full
+        ? 'full access · shift+tab for Ask'
+        : `${mode} · shift+tab switches · Full access: /permissions full`,
+    },
+    {
+      id: 'folder',
+      label: 'This folder',
+      // Enter flips the trust answer, so it shows in a wide folder too; read-only only where the sandbox holds it.
+      detail: [
+        tilde(ctx.cwd),
+        state.folder.trusted ? 'trusted' : 'not trusted',
+        ...((containment?.folder.wide ?? state.folder.wide)
+          ? [sandbox && 'platform' in sandbox && !fullNow(state) ? 'read-only to commands' : 'wide']
+          : []),
+      ].join(' · '),
+    },
+    {
+      id: 'sandbox',
+      label: 'Sandbox',
+      detail: fullNow(state)
+        ? 'off · Full access'
+        : !sandbox
+          ? 'off'
+          : 'unavailable' in sandbox
+            ? `cannot run here: ${sandbox.unavailable}`
+            : `on (${sandbox.platform}) · ${
+                mode === 'auto' ? 'any site, registries' : 'registries and the hosts below'
+              }, .git read-only`,
+    },
+  ]
+  // Containment's own list, read now: what the person answered "always" to in this project.
+  const held = containment?.remembered()
+  for (const kind of Object.keys(REMEMBERED) as (keyof Remembered)[]) {
+    for (const value of held?.[kind] ?? []) {
+      rows.push({
+        id: JSON.stringify([kind, value]),
+        label: `${REMEMBERED[kind].padEnd(7)} ·  ${PATHS.has(kind) ? tilde(value) : value}`,
+        detail: '',
+      })
+    }
+  }
+  // Folders added for this run alone (piped --add-dir or /add-dir): listed, with nothing to forget.
+  for (const folder of containment?.folders() ?? []) {
+    if (held?.folders.includes(folder)) continue
+    rows.push({
+      id: JSON.stringify(['run', folder]),
+      label: `${REMEMBERED.folders.padEnd(7)} ·  ${tilde(folder)}`,
+      detail: 'for this run',
+    })
+  }
+  ctx.picker(
+    { kind: 'sandbox', title: 'Permissions · enter changes or forgets one', rows },
+    async (id) => {
+      const now = ctx.state()
+      // As shift+tab: Ask and Auto switch, and Full access goes to Ask.
+      if (id === 'mode')
+        return ctx.setMode(
+          now.status.mode === 'ask' && !now.status.full ? 'auto' : 'ask',
+          ctx.origin,
+        )
+      if (id === 'folder') return ctx.trustFolder(!now.folder.trusted)
+      if (id === 'sandbox' || !containment) return
+      const [kind, value] = JSON.parse(id) as [keyof Remembered | 'run', string]
+      if (kind === 'run') return
+      await containment.forget(kind, value)
+      ctx.notice(
+        'ok',
+        kind === 'folders'
+          ? `Forgot folder · ${tilde(value)}; commands and edits there ask again.`
+          : `Forgot ${REMEMBERED[kind]} · ${value}; it asks again next time.`,
+      )
+    },
+  )
+}
+
 const RUN: Record<string, (ctx: CommandContext, args: string) => Promise<void> | void> = {
   async '/model'(ctx, args) {
-    if (args) return switchModel(ctx, args)
-    const prices = (i: number | null | undefined, o: number | null | undefined) =>
-      typeof i === 'number' &&
-      typeof o === 'number' &&
-      `$${i.toFixed(2)} in · $${o.toFixed(2)} out a million tokens`
+    if (args) {
+      await chooseModel(ctx, args)
+      return
+    }
+    const routes = ctx.routes
+    /** One model of a route; its detail starts with the route's label. */
     const row = (id: string, ...detail: (string | false)[]) => ({
       id,
       label: id,
-      detail: [...detail, id === ctx.model() && 'in use'].filter(Boolean).join(' · '),
+      detail: [routeOf(id)?.label, ...detail, id === ctx.model() && 'in use']
+        .filter(Boolean)
+        .join(' · '),
     })
-    /** Why `model`'s provider cannot be built here (no key, no address), its first sentence; else false. */
+    /** Why `model`'s provider cannot be built here, its first sentence; else false. */
     const unreachable = async (model: string) => {
       try {
         await ctx.sendFor(model)
@@ -923,10 +1515,39 @@ const RUN: Record<string, (ctx: CommandContext, args: string) => Promise<void> |
     } catch (error) {
       ctx.notice('warn', `Polytrope's models could not be listed: ${messageOf(error)}`)
     }
-    const noKey = await unreachable(`anthropic/${KNOWN_MODELS[0]}`)
-    // A row that names no model (no `/` in its id) says what to set for its provider.
-    const rows = [
-      ...(account === null
+    // The models this folder's sessions used, by route; an openai-chat one only at the address in
+    // use, since its key goes to that address.
+    const used = new Map<string, string[]>()
+    for (const s of await listSessions({ home: ctx.home, cwd: ctx.cwd }).catch(() => [])) {
+      const id = s.model
+      const route = id && routeOf(id)
+      if (!id || !route || id.startsWith('demo/')) continue
+      if (route.id === 'openai-chat' && (!s.baseUrl || s.baseUrl !== ctx.urlFor(id))) continue
+      used.set(route.id, [...(used.get(route.id) ?? []), bareModel(id)])
+    }
+    const config = readConfig(ctx.home)
+    /** A route's section: what it offers, the model chosen on it, the ones used here. */
+    const section = (route: Route, offered: { name: string; detail: (string | false)[] }[]) => {
+      const names = new Map(offered.map((m) => [m.name, m.detail]))
+      const chosen = config.routes?.[route.id]?.model
+      if (chosen && !names.has(chosen)) names.set(chosen, ['chosen before'])
+      for (const name of used.get(route.id) ?? [])
+        if (!names.has(name)) names.set(name, ['used here before'])
+      return [...names].map(([name, detail]) => row(`${route.id}/${name}`, ...detail))
+    }
+    const polytrope = ROUTES.find((r) => r.id === 'polytrope') as Route
+    const rows =
+      account === null
+        ? []
+        : section(
+            polytrope,
+            account.map((m) => ({
+              name: m.id,
+              detail: [prices(m.pricing.promptPerMillion, m.pricing.completionPerMillion)],
+            })),
+          )
+    const off: { id: string; label: string; detail: string }[] =
+      account === null
         ? [
             {
               id: 'polytrope',
@@ -934,48 +1555,57 @@ const RUN: Record<string, (ctx: CommandContext, args: string) => Promise<void> |
               detail: 'not signed in: /login signs in, then its models are listed here',
             },
           ]
-        : account.map((m) =>
-            row(
-              `polytrope/${m.id}`,
-              prices(m.pricing.promptPerMillion, m.pricing.completionPerMillion),
-              'on Polytrope',
-            ),
-          )),
-      ...KNOWN_MODELS.map((m) => {
-        const price = priceOf(m, 0)
-        return row(`anthropic/${m}`, noKey, prices(price?.inPerM, price?.outPerM))
-      }),
-    ]
+        : []
+    // Without stored keys (an agent's command) only what the environment holds runs; the demo
+    // answers every model alike, so it holds no key for any route. In parallel: a locked keychain
+    // can take 10 s for each entry.
+    const keyRoutes = ROUTES.filter((r) => r.kind === 'key')
+    const readies = await Promise.all(
+      keyRoutes.map(async (route) =>
+        routes
+          ? (await heldOf(ctx, routes, route)) !== null
+          : !ctx.state().header.demo &&
+            !(await unreachable(`${route.id}/${route.suggested ?? 'model'}`)),
+      ),
+    )
+    for (const [i, route] of keyRoutes.entries()) {
+      if (readies[i])
+        rows.push(
+          ...section(
+            route,
+            route.id === 'anthropic'
+              ? KNOWN_MODELS.map((name) => {
+                  const price = priceOf(name, 0)
+                  return { name, detail: [prices(price?.inPerM, price?.outPerM)] }
+                })
+              : route.suggested
+                ? [{ name: route.suggested, detail: ['suggested'] }]
+                : [],
+          ),
+        )
+      else if (routes)
+        off.push({
+          id: route.id,
+          label: route.label,
+          detail: `${route.label} · not set up: enter adds a key`,
+        })
+    }
+    rows.push(...off)
     // The model in use is always there to go back to, whatever its provider.
     if (!rows.some((r) => r.id === ctx.model())) rows.push(row(ctx.model()))
-    // Then the models this folder's sessions used, newest first; an openai-chat one only at the
-    // address in use, since its key goes to that address.
-    for (const s of await listSessions({ home: ctx.home, cwd: ctx.cwd }).catch(() => [])) {
-      const id = s.model
-      if (!id || id.startsWith('demo/') || rows.some((r) => r.id === id)) continue
-      if (id.startsWith('openai-chat/') && (!s.baseUrl || s.baseUrl !== ctx.urlFor(id))) continue
-      rows.push(row(id, 'used here before'))
-    }
-    if (
-      !rows.some((r) => r.id.startsWith('openai-chat/')) &&
-      /base-url/.test(String(await unreachable('openai-chat/model')))
-    ) {
-      rows.push({
-        id: 'openai-chat',
-        label: 'openai-chat',
-        detail:
-          'start with --model openai-chat/<model> --base-url <address>, and OPENAI_API_KEY set',
-      })
-    }
+    const again = () => void RUN['/model']?.(ctx, '')
     ctx.picker({ kind: 'model', title: 'Model', rows }, async (id) => {
       // Polytrope's row when not signed in starts the sign-in, as /login does.
       if (id === 'polytrope' && ctx.account) {
         if (!idle(ctx, '/login')) return
-        return signInHere(ctx, ctx.account)
+        await signInHere(ctx, ctx.account)
+        return
       }
+      const way = ROUTES.find((r) => r.id === id && r.kind === 'key')
+      if (way) return addKey(ctx, { route: way, back: again, done: again })
       const hint = id.includes('/') ? undefined : rows.find((r) => r.id === id)
       if (hint) return ctx.notice('needsYou', `${hint.label}: ${hint.detail}.`)
-      return switchModel(ctx, id)
+      await chooseModel(ctx, id)
     })
   },
 
@@ -1109,6 +1739,7 @@ const RUN: Record<string, (ctx: CommandContext, args: string) => Promise<void> |
           home: ctx.home,
           cwd: ctx.cwd,
           from: ctx.session(),
+          ...(ctx.local && { local: true as const }),
           ...(id !== 'here' && { turn: Number(id) }),
         })
         // A fork from an earlier turn holds less than the screen shows: its conversation is shown.
@@ -1249,48 +1880,105 @@ const RUN: Record<string, (ctx: CommandContext, args: string) => Promise<void> |
     if (!account) return ctx.notice('info', NOT_HERE)
     // A running turn holds the token a sign-in would replace and sign out.
     if (!idle(ctx, '/login')) return
-    // The key's row only where the key's model cannot be built, as /model tells it: with the key
-    // set it is already in use, and setting it again changes nothing.
-    let keyed = true
-    try {
-      await ctx.sendFor(`anthropic/${KNOWN_MODELS[0]}`)
-    } catch {
-      keyed = false
-    }
+    const routes = ctx.routes
+    const again = () => void RUN['/login']?.(ctx, '')
+    // A who that fails is not "nobody": a sign-in may be there, so none is offered over it.
+    const me = (await account.who?.().catch(() => 'unreadable' as const)) ?? null
+    const keys = await Promise.all(
+      ROUTES.filter((r) => r.kind === 'key' && routes).map(async (route) => ({
+        route,
+        held: await heldOf(ctx, routes as NonNullable<typeof routes>, route),
+      })),
+    )
+    const saved = savedIn(ctx.home)
+    const keyRow = ({ route, held }: (typeof keys)[number]) => ({
+      id: route.id,
+      label: `${held && held !== 'unreadable' ? '✓ ' : ''}${route.label} key`,
+      detail:
+        held === null
+          ? 'not set up'
+          : held === 'unreadable'
+            ? 'the keychain did not answer'
+            : held.from === 'env'
+              ? `${route.env} in your environment`
+              : `${routes?.where(storeId(route, saved)) === 'file' ? 'in ~/.stellarator/auth' : 'in the keychain'} · ends ${held.key.slice(-4)}`,
+    })
+    const poly =
+      me === 'unreadable'
+        ? { id: 'polytrope', label: 'Polytrope account', detail: 'the keychain did not answer' }
+        : me
+          ? {
+              id: 'polytrope',
+              label: '✓ Polytrope account',
+              detail:
+                [me.email, me.leftUsd !== null && `$${me.leftUsd.toFixed(2)} left`]
+                  .filter(Boolean)
+                  .join(' · ') || 'signed in',
+            }
+          : { id: 'polytrope', label: 'Polytrope account', detail: 'not signed in' }
     ctx.picker(
       {
         kind: 'login',
-        title: await account.active(ctx.model()),
+        title: 'Ways to run models · enter opens one',
         rows: [
-          {
-            id: 'polytrope',
-            label: 'Polytrope (sign in with a code)',
-            detail: 'approve it in the app',
-          },
-          ...(keyed
+          ...(me ? [poly] : []),
+          ...keys.filter((k) => k.held !== null).map(keyRow),
+          ...(me ? [] : [poly]),
+          ...keys.filter((k) => k.held === null).map(keyRow),
+          ...(routes ? [{ id: 'add', label: 'Add an API key', detail: '' }] : []),
+        ],
+      },
+      async (id) => {
+        if (id === 'add') return addKey(ctx, { back: again, done: again })
+        const key = keys.find((k) => k.route.id === id)
+        if (!key) {
+          if (me === 'unreadable')
+            return ctx.notice(
+              'needsYou',
+              'The keychain did not answer, so no sign-in is started over one that may be there. Unlock it and try /login again.',
+            )
+          if (me) {
+            const own = readConfig(ctx.home).routes?.polytrope?.model
+            return openWay(
+              ctx,
+              'Polytrope account',
+              own ? `polytrope/${own}` : GATEWAY_MODEL,
+              [],
+              again,
+            )
+          }
+          await signInHere(ctx, account)
+          return
+        }
+        const { route, held } = key
+        if (held === null) return addKey(ctx, { route, back: again, done: again })
+        const own = readConfig(ctx.home).routes?.[route.id]?.model ?? route.suggested
+        const actions =
+          held !== 'unreadable' && held.from === 'env'
             ? []
             : [
                 {
-                  id: 'key',
-                  label: 'Use your own key',
-                  detail: 'set ANTHROPIC_API_KEY and start again',
+                  id: 'replace',
+                  label: 'Replace',
+                  run: () => addKey(ctx, { route, back: again, done: again }),
                 },
-              ]),
-        ],
+                { id: 'remove', label: 'Remove', run: () => logoutRoute(ctx, route) },
+              ]
+        return openWay(ctx, `${route.label} key`, own && `${route.id}/${own}`, actions, again)
       },
-      async (id) =>
-        id === 'key'
-          ? ctx.notice(
-              'info',
-              'Set ANTHROPIC_API_KEY and start stellarator again to use your own key.',
-            )
-          : signInHere(ctx, account),
     )
   },
 
   async '/logout'(ctx, args) {
-    if (args) {
-      ctx.notice('info', '/logout takes no words.')
+    if (args && args !== 'polytrope') {
+      const route = ROUTES.find((r) => r.id === args && r.kind === 'key')
+      if (route) return logoutRoute(ctx, route)
+      const ids = ROUTES.filter((r) => r.kind === 'key').map((r) => r.id)
+      // What follows may be a pasted key: it is not shown back.
+      ctx.notice(
+        'info',
+        `That is not a way to run models. /logout takes ${ids.slice(0, -1).join(', ')} or ${ids.at(-1)}.`,
+      )
       return
     }
     const account = ctx.account
@@ -1407,51 +2095,51 @@ const RUN: Record<string, (ctx: CommandContext, args: string) => Promise<void> |
     )
   },
 
-  async '/sandbox'(ctx, args) {
-    if (args) {
-      ctx.notice(
-        'info',
-        '/sandbox takes no words. To run without the sandbox, start Stellarator with --no-sandbox.',
-      )
-      return
-    }
+  '/permissions': permissions,
+  '/sandbox': permissions,
+
+  async '/add-dir'(ctx, args) {
+    if (!args) return ctx.notice('info', '/add-dir takes a folder: /add-dir ~/code/app')
+    // What every later session here may write is widened only at this terminal.
+    if (ctx.origin === 'remote')
+      return ctx.notice('info', 'Folders are added only at this terminal.')
     const containment = await ctx.containment()
-    if (!containment) {
-      ctx.notice(
-        'info',
-        'The sandbox is off (--no-sandbox): commands run unprotected, and nothing is asked or remembered.',
-      )
-      return
-    }
-    const { sandbox } = containment
-    const state =
-      'platform' in sandbox
-        ? `Sandbox on (${sandbox.platform}): this project writable, .git read-only; network: registries and the hosts below.`
-        : unavailableLine(sandbox.unavailable)
-    // Containment's own list, read now: what the person answered "always" to in this project.
-    const held = containment.remembered()
-    const rows = (Object.keys(REMEMBERED) as (keyof Remembered)[]).flatMap((kind) =>
-      held[kind].map((value) => ({
-        id: JSON.stringify([kind, value]),
-        label: `${REMEMBERED[kind]} · ${value}`,
-        detail: '',
-      })),
+    if (!containment) return ctx.notice('info', 'No folder can be added: there is no sandbox here.')
+    const path = resolve(
+      ctx.cwd,
+      args === '~' ? homedir() : args.startsWith('~/') ? join(homedir(), args.slice(2)) : args,
     )
-    if (rows.length === 0) {
-      ctx.notice(
-        'info',
-        `${state} Nothing is remembered for this project: each "always" you answer is listed here.`,
-      )
-      return
+    // From piped input it lasts for this run, as a run's own folders do: a script widens no later session.
+    const add = (make: boolean) => containment.addFolder(path, { remember: !ctx.piped, make })
+    let real: string
+    try {
+      real = await add(false)
+    } catch (error) {
+      if (!(error instanceof AddRefused)) throw error
+      if (!error.missing) return ctx.notice('info', error.message)
+      const yes = await ctx.confirm({
+        title: `${error.message} Make it and add it?`,
+        details: [],
+        keys: 'y · n',
+        piped: 'Nothing was made: make the folder first.',
+      })
+      if (!yes) return
+      try {
+        real = await add(true)
+      } catch (again) {
+        if (!(again instanceof AddRefused)) throw again
+        return ctx.notice('info', again.message)
+      }
     }
-    ctx.picker(
-      // The action first: a title too long for the screen is cut at its end.
-      { kind: 'sandbox', title: `Enter forgets an answer. ${state}`, rows },
-      async (id) => {
-        const [kind, value] = JSON.parse(id) as [keyof Remembered, string]
-        await containment.forget(kind, value)
-        ctx.notice('ok', `Forgot ${REMEMBERED[kind]} · ${value}; it asks again next time.`)
-      },
+    ctx.notice(
+      'info',
+      containment.folder.wide
+        ? `✓ Added ${tilde(real)}. Commands and edits work there.`
+        : `✓ Added ${tilde(real)}. Commands and edits work there as in this folder.`,
+    )
+    ctx.notice(
+      'info',
+      '  Your uncommitted work there is not held. /permissions lists and removes it.',
     )
   },
 
@@ -1490,23 +2178,14 @@ const RUN: Record<string, (ctx: CommandContext, args: string) => Promise<void> |
 
   async '/doctor'(ctx) {
     if (!ctx.doctor) return ctx.notice('info', '/doctor is not available here.')
-    const state = ctx.state()
-    const containment = state.header.sandbox === 'off' ? null : await ctx.containment()
-    const model = ctx.model()
-    const list = await ctx.doctor({
-      model,
-      baseUrl: ctx.urlFor(model),
-      sandbox: containment ? containment.sandbox : 'off',
-      sessions: dirname(ctx.session().dir),
-    })
-    for (const check of list) ctx.notice(check.ok ? 'ok' : 'warn', doctorText([check]))
+    for (const check of await doctorList(ctx, ctx.doctor)) say(ctx, check)
   },
 
   async '/plan'(ctx) {
     const state = ctx.state()
     const plan = state.status.plan !== true
     ctx.set({ status: { ...state.status, plan } })
-    const sandbox = state.header.sandbox
+    const sandbox = fullNow(state) ? 'off' : state.header.sandbox
     const commands =
       sandbox === 'on' || sandbox === 'starting'
         ? 'commands run in the sandbox with the project read-only'
@@ -1520,6 +2199,57 @@ const RUN: Record<string, (ctx: CommandContext, args: string) => Promise<void> |
     // Kept in the session, so a restart, /resume or a crash comes back in it. The mode holds in
     // memory at once; a write that fails is told after, as a command that throws is.
     await ctx.session().setPlan(plan)
+  },
+
+  async '/config'(ctx) {
+    const routes = ctx.routes
+    const again = () => void RUN['/config']?.(ctx, '')
+    const me = (await ctx.account?.who?.().catch(() => 'unreadable' as const)) ?? null
+    const ways = [
+      ...(me ? [(ROUTES.find((r) => r.id === 'polytrope') as Route).label] : []),
+      ...(
+        await Promise.all(
+          ROUTES.filter((r) => r.kind === 'key' && routes).map(async (r) => ({
+            label: r.label,
+            held: await heldOf(ctx, routes as NonNullable<typeof routes>, r),
+          })),
+        )
+      )
+        .filter((k) => k.held !== null)
+        .map((k) => `${k.label} key`),
+    ]
+    const { theme, reducedMotion } = ctx.state()
+    ctx.picker(
+      {
+        kind: 'config',
+        title: 'Settings · enter changes one',
+        rows: [
+          { id: 'ways', label: 'Ways to run models', detail: ways.join(', ') || 'none' },
+          { id: 'model', label: 'Model', detail: ctx.model() },
+          {
+            id: 'theme',
+            label: 'Theme',
+            detail: `${theme} (${theme === 'auto' ? ctx.scheme() : theme})`,
+          },
+          { id: 'mode', label: 'Mode at start', detail: readConfig(ctx.home).mode ?? 'ask' },
+          { id: 'spinner', label: 'Still spinner', detail: reducedMotion ? 'on' : 'off' },
+        ],
+      },
+      async (id) => {
+        if (id === 'ways') return RUN['/login']?.(ctx, '')
+        if (id === 'model') return RUN['/model']?.(ctx, '')
+        if (id === 'theme') return RUN['/theme']?.(ctx, '')
+        if (id === 'mode') return modeList(ctx, again)
+        try {
+          await writeConfig(ctx.home, { reducedMotion: !reducedMotion })
+        } catch (error) {
+          ctx.notice('warn', messageOf(error))
+        }
+        // The spinner stands still for this run even when it could not be saved, as the theme holds.
+        ctx.set({ reducedMotion: !reducedMotion })
+        again()
+      },
+    )
   },
 
   async '/theme'(ctx, args) {

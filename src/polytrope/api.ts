@@ -7,12 +7,21 @@ export class PolytropeError extends Error {
   code: string
   /** The whole `error` object of the answer, for fields such as `windowEndsAt`. */
   body?: Record<string, unknown>
-  constructor(status: number, code: string, message: string, body?: Record<string, unknown>) {
+  /** The answer's `Retry-After` in whole seconds, when it is a whole number above 0. */
+  readonly retryAfterS?: number
+  constructor(
+    status: number,
+    code: string,
+    message: string,
+    body?: Record<string, unknown>,
+    retryAfterS?: number,
+  ) {
     super(message)
     this.name = 'PolytropeError'
     this.status = status
     this.code = code
     this.body = body
+    this.retryAfterS = retryAfterS
   }
 }
 
@@ -95,13 +104,21 @@ async function send(
     throw new PolytropeError(0, 'unreachable', `Polytrope could not be reached at ${server}.`)
   }
   if (res.ok) return res
+  const header = res.headers.get('retry-after') ?? ''
+  const retryAfterS = /^[0-9]{1,9}$/.test(header) && Number(header) > 0 ? Number(header) : undefined
   let error: Record<string, unknown> | undefined
   try {
     error = (JSON.parse(await cappedText(res)) as { error?: Record<string, unknown> }).error
   } catch {}
   if (error && typeof error.code === 'string' && typeof error.message === 'string')
-    throw new PolytropeError(res.status, error.code, error.message, error)
-  throw new PolytropeError(res.status, 'http_error', `Polytrope answered ${res.status}.`)
+    throw new PolytropeError(res.status, error.code, error.message, error, retryAfterS)
+  throw new PolytropeError(
+    res.status,
+    'http_error',
+    `Polytrope answered ${res.status}.`,
+    undefined,
+    retryAfterS,
+  )
 }
 
 /**

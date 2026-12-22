@@ -13,7 +13,8 @@ import { isHarnessNote, isPersonMessage, textOf } from '../engine/context.js'
 import type { ResponseEvent } from '../engine/responses-api.js'
 import { LOST_TOOL_OUTPUT } from '../engine/saved-items.js'
 import { eventStreamResponse, type Row, type Send } from '../providers/shared.js'
-import type { AskAnswer, Asker } from '../safety/ask.js'
+import type { AskAnswer, Asker, AskRequest } from '../safety/ask.js'
+import { requestId } from '../safety/policy.js'
 import { outsideRun } from '../safety/programs.js'
 
 const FILES: Record<string, string> = {
@@ -56,7 +57,7 @@ const MARKER = '.stellarator-demo'
  * The sample project, in `dir` when it is given and empty, else in a new temporary folder. A folder
  * that already holds the demo's project is used as it is, so a second process can open the same
  * session. Any other folder with files is refused: the script runs commands and edits files (in the
- * sandbox unless --no-sandbox), and they are meant for the sample project, not for a person's own.
+ * sandbox), and they are meant for the sample project, not for a person's own.
  */
 export async function demoProject(dir?: string): Promise<string> {
   if (dir !== undefined) {
@@ -152,10 +153,21 @@ const SMALL = (step: number, out: number): Answer['usage'] => [
 ]
 
 const ANSWERED: Record<AskAnswer, string> = {
-  once: 'Allowed once: registry.npmjs.org for this one command. The demo installs nothing, so nothing was fetched.',
+  once: 'Allowed once: raw.githubusercontent.com:443 for this one command. The demo fetches nothing, so no file was written.',
   always:
-    'Allowed for this project: registry.npmjs.org stays reachable for its commands. The demo installs nothing, so nothing was fetched.',
-  no: 'Left zod out: you said no.',
+    'Allowed for this project: raw.githubusercontent.com:443 stays reachable for its commands. The demo fetches nothing, so no file was written.',
+  no: 'Left the .gitignore out: you said no.',
+}
+
+/** The card the script hands the asker: a host no default list reaches without asking. */
+export const DEMO_CARD: AskRequest = {
+  id: requestId('network_host', 'raw.githubusercontent.com:443'),
+  kind: 'network_host',
+  title: 'Let a command of this session reach raw.githubusercontent.com:443.',
+  command: 'curl -fsSLO https://raw.githubusercontent.com/github/gitignore/main/Node.gitignore',
+  target: 'raw.githubusercontent.com:443',
+  sources: [],
+  options: ['once', 'always', 'no'],
 }
 
 const LONG = [
@@ -216,19 +228,8 @@ async function script(
   const said = turn.first.toLowerCase()
   if (said.includes('checkout'))
     return CHECKOUT[Math.min(turn.calls, CHECKOUT.length - 1)] as Answer
-  if (said.includes('zod') || said.includes('install')) {
-    const answer = await asker.ask(
-      {
-        id: 'net:registry.npmjs.org',
-        kind: 'network_host',
-        title: 'registry.npmjs.org is not allowed for this project',
-        command: 'npm install zod',
-        target: 'registry.npmjs.org',
-        sources: [],
-        options: ['once', 'always', 'no'],
-      },
-      signal,
-    )
+  if (said.includes('gitignore')) {
+    const answer = await asker.ask(DEMO_CARD, signal)
     return { text: ANSWERED[answer], usage: SMALL(0, 60) }
   }
   if (turn.afterRefusal) {
@@ -276,7 +277,7 @@ async function script(
       ?.trim() ?? ''
   const stop = /[.?!]$/.test(line) ? '' : '.'
   return {
-    text: `You wrote: ${line}${stop} This is the scripted demo model: try "fix the failing checkout test", "install zod", "tidy the tests", "slow" or "long".`,
+    text: `You wrote: ${line}${stop} This is the scripted demo model: try "fix the failing checkout test", "add a .gitignore for node", "tidy the tests", "slow" or "long".`,
     usage: SMALL(0, 45),
   }
 }

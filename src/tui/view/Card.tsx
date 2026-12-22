@@ -63,15 +63,23 @@ export function cardLines(
     for (const row of kept) after.push([gap(2), { text: row, tone: 'text2' }])
     if (kept !== all) after.push([gap(2), { text: more(all.length - kept.length), tone: 'text3' }])
   }
-  // The answers on one row when they fit, else one a row: none may be cut off.
+  // The answers on one row when they fit, else one a row: none may be cut off. The store's own question words its
+  // keys itself (`y turn it on · n stay in ask`), and takes no note.
   const agent = request.kind === 'agent'
-  const keyed = request.options.map((option) => (agent ? AGENT_WORDS : WORDS)[option])
+  const keyed: [key: string, words: string][] =
+    request.kind === 'confirm'
+      ? request.keys.split(' · ').map((part) => {
+          const at = part.indexOf(' ')
+          return at < 0 ? [part, ''] : [part.slice(0, at), part.slice(at + 1)]
+        })
+      : request.options.map((option) => (agent ? AGENT_WORDS : WORDS)[option])
   if (agent) keyed.push(['esc', 'stop following'])
-  else if (request.options.includes('no')) keyed.push(['tab', 'no, say instead'])
+  else if (request.kind !== 'confirm' && request.options.includes('no'))
+    keyed.push(['tab', 'no, say instead'])
   const answers = keyed.map(
     ([key, words]): Line => [
       { text: key, bold: true },
-      { text: ` ${words}`, tone: 'text2' },
+      { text: words ? ` ${words}` : '', tone: 'text2' },
     ],
   )
   const together: Line = [gap(2)]

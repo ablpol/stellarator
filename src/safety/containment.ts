@@ -1,5 +1,6 @@
 import {
   chmodSync,
+  existsSync,
   lstatSync,
   readdirSync,
   readlinkSync,
@@ -15,16 +16,32 @@ import { openPermissions, type Remembered } from '../session/permissions.js'
 import { openSources } from '../session/sources.js'
 import type { AskAnswer, Asker, AskRequest } from './ask.js'
 import {
+  folderState,
+  type GitSettings,
+  gitSettings,
+  hooksHeld,
+  nearestGit,
+  repoFor,
+  repoOf,
+  same,
+  type Trusted,
+} from './hands.js'
+import {
+  bareOnTheWay,
   escapeCommand,
   inGitTree,
   irreversible,
+  namesStellarator,
   plainPrefix,
   prefixCovers,
   rememberable,
   requestId,
 } from './policy.js'
+import { writableOf } from './programs.js'
 import { type ProxyServer, startProxy } from './proxy.js'
 import {
+  addable,
+  checkedFolders,
   hiddenNames,
   hiddenPaths,
   openSandbox,
@@ -33,9 +50,14 @@ import {
   proxySocketPath,
   realOr,
   type SandboxSpec,
+  tilde,
   under,
+  type Wide,
+  type Writable,
+  wideOf,
   writableTmp,
 } from './sandbox.js'
+import { driveCase, windowsProfiles, wslDrives } from './wsl.js'
 
 /**
  * One per session: the remembered answers, the session's outside sources, the proxy and the sandbox, and the
@@ -46,6 +68,11 @@ import {
 export interface Guard {
   /** Whether commands run in the sandbox (false: the sandbox cannot run, every command asks). */
   readonly sandboxed: boolean
+  /**
+   * The folders a sandboxed command can write besides the temporary ones, read at each call: `writableOf`, which
+   * keeps every folder bound in this process, and the folders added for this run.
+   */
+  writable(): Writable
   /** How a command runs; throws ToolError when the person (or headless mode) refuses. */
   command(
     o: {
@@ -87,12 +114,30 @@ export interface Guard {
   /**
    * Whether to trust the git repository whose .git is at `path` (a real path), which is not the one first found in
    * the project: git runs outside the sandbox on it. Never remembered here: the guard keeps an "always" (hands.ts).
+   * 'refused': an asker refused it in the person's place (Auto), which is not the person's no: not kept, so Ask
+   * asks. The notes say so.
    */
-  trustRepo(path: string, signal: AbortSignal): Promise<AskAnswer>
+  trustRepo(path: string, signal: AbortSignal): Promise<AskAnswer | 'refused'>
 }
 
 export interface Containment {
   readonly sandbox: { platform: 'bwrap' | 'seatbelt' } | { unavailable: string }
+  /**
+   * The start folder: why it is wide (commands read it and write nothing in it, and nothing in it is inside), or
+   * that it lies in a place where keys are kept.
+   */
+  readonly folder: { wide?: Wide; inKeys?: true }
+  /**
+   * The folders added, the file's and this run's, that pass the check now (`checkedFolders`), read at each call:
+   * a path in one is inside, and the sandbox binds the same list.
+   */
+  folders(): readonly string[]
+  /**
+   * Adds a folder: `remember` writes it to this project's file, else it lasts for this run. `make` makes a folder
+   * not there yet. Resolves with its real path; rejects with `AddRefused` where it may not be added (nothing is
+   * made or listed then).
+   */
+  addFolder(path: string, o: { remember: boolean; make?: boolean }): Promise<string>
   /**
    * The guard for one turn: requests go to `asker`, aborted with `signal`. The turn is open until `signal`
    * aborts or the next turn starts; a connection with no turn open (a job left running) is refused, so the
@@ -109,12 +154,27 @@ export interface Containment {
   close(): Promise<void>
 }
 
+/** A folder `addFolder` did not add: `message` is the person's line; `missing`, that it is not there yet. */
+export class AddRefused extends Error {
+  constructor(
+    message: string,
+    readonly missing: boolean,
+  ) {
+    super(message)
+    this.name = 'AddRefused'
+  }
+}
+
 /** Package registries every command may reach on port 443 without asking. */
 const REGISTRIES = new Set(
   `registry.npmjs.org registry.yarnpkg.com pypi.org files.pythonhosted.org crates.io static.crates.io index.crates.io proxy.golang.org sum.golang.org rubygems.org index.rubygems.org repo.maven.apache.org repo1.maven.org`.split(
     ' ',
   ),
 )
+
+/** Whether a command reaches this host and port without asking: the package registries, on 443. */
+export const reachedWithoutAsking = (host: string, port: number): boolean =>
+  port === 443 && REGISTRIES.has(host)
 
 /** A `.env` file that may hold secrets; the example and template copies do not. */
 const SECRET_FILE = /^\.env(\..+)?$|^\.envrc$|^\.dev\.vars(\..+)?$/
@@ -124,6 +184,8 @@ export const secretFile = (name: string) => SECRET_FILE.test(name) && !EXAMPLE_F
 
 const ONCE_ALWAYS_NO = ['once', 'always', 'no'] as const
 const ONCE_NO = ['once', 'no'] as const
+const NOT_THE_ONE =
+  'The git repository here is not the one Stellarator trusts, so this asks each time.'
 /** A local address is never allowed by `--allow network_host`, which answers only 'once': a person must. */
 const ALWAYS_NO = ['always', 'no'] as const
 
@@ -153,8 +215,10 @@ export async function openContainment(o: {
   cwd: string
   home: string
   sessionDir: string
+  /** Folders added for this run only (`-p --add-dir`): never written to the file. */
+  folders?: string[]
 }): Promise<Containment> {
-  const project = realpathSync(o.cwd)
+  const project = driveCase(realpathSync(o.cwd), wslDrives())
   const runDir = join(o.home, 'run')
   await mkdir(runDir, { recursive: true, mode: 0o700 })
   chmodSync(runDir, 0o700)
@@ -182,6 +246,8 @@ export async function openContainment(o: {
     places?: Places
     /** Files with other names the person let the model read once: not asked again this turn. */
     linkedReads: Set<string>
+    /** Whether the note that a wide folder is read-only to commands was made in this turn. */
+    wideNoted: boolean
   }
   let current: Turn | undefined
 
@@ -198,6 +264,7 @@ export async function openContainment(o: {
       id: requestId(request.kind, subject),
       ...rest,
       ...(rest.target === undefined ? {} : { target: escapeCommand(rest.target) }),
+      ...(rest.addDir === undefined ? {} : { addDir: escapeCommand(rest.addDir) }),
       sources: sources.list.map(escapeCommand),
     }
     const answer = chain.then(
@@ -253,7 +320,7 @@ export async function openContainment(o: {
     const subject = local.length > 0 ? `${target} (local ${addresses})` : target
     const covers = (v: string) =>
       v === subject || (local.length === 0 && v.startsWith(`${target} (local `))
-    if (local.length === 0 && port === 443 && REGISTRIES.has(host)) return true
+    if (local.length === 0 && reachedWithoutAsking(host, port)) return true
     if (permissions.remembered.hosts.some(covers)) return true
     const turn = current
     if (!turn || turn.signal.aborted) return false
@@ -302,12 +369,14 @@ export async function openContainment(o: {
         // The answer is this connection's; it is kept for the call only while that call runs.
         const same = call === turn.call
         if (answer === 'no') {
+          // Refused in the person's place (Auto): other new hosts are still answered on their own.
+          const words = turn.asker.refusal?.(id)
           if (same) {
             turn.refused.add(subject)
-            turn.declined = true
+            if (!words) turn.declined = true
           }
           turn.notes.push(
-            `[the sandbox refused a connection to ${where}: the person did not allow it]`,
+            `[the sandbox refused a connection to ${where}: ${words ? `${words.message} ${words.hint}` : 'the person did not allow it'}]`,
           )
           return false
         }
@@ -324,37 +393,46 @@ export async function openContainment(o: {
 
   const linux = process.platform === 'linux'
   const home = realOr(homedir())
-  let proxy: ProxyServer | undefined
-  let opened: Awaited<ReturnType<typeof openSandbox>>
-  if (under(home, project)) {
-    // The sandbox can hide only what exists, so a home folder it holds would not stay hidden.
-    opened = {
-      unavailable:
-        'the project is your home folder (or holds it); start Stellarator in a project folder',
-    }
-  } else {
-    const started = await startProxy({
-      listen: linux ? { path: proxySocketPath(runDir) } : { port: 0 },
-      allow,
-    })
-    proxy = started
-    opened = await openSandbox({
-      project,
-      stellaratorHome: o.home,
-      runDir,
-      proxy:
-        started.socketPath !== undefined
-          ? { socketPath: started.socketPath }
-          : { port: started.port as number },
-      proxyToken: started.token,
-    }).catch((e: Error) => ({ unavailable: e.message }))
-    if ('unavailable' in opened) {
-      // No command will reach it: no proxy, and no folder made for its socket outside the run folder.
-      proxy = undefined
-      await started.close()
-      const folder = started.socketPath && dirname(started.socketPath)
-      if (folder && folder !== runDir) rmSync(folder, { recursive: true, force: true })
-    }
+  // Commands read a wide folder and write nothing in it, so it can hold what the sandbox hides (`wideOf`).
+  const wide = wideOf(project, homedir(), o.home)
+  const run = (o.folders ?? []).map((f) => realOr(resolve(f)))
+  // Each run folder gets its first look, as an added one does, before it is listed or bound: a .git a command
+  // makes there during the run is not trusted by a later session started there.
+  for (const f of run) {
+    if (existsSync(f)) await repoOf(f, folderState(o.sessionDir, f), o.home, undefined, project)
+  }
+  /** The folders added, as the file and this run list them, unchecked: what the sandbox is given too. */
+  const entries = () => {
+    const stored = permissions.remembered.folders
+    return [...stored, ...run.filter((f) => !stored.includes(f))]
+  }
+  const folders = () =>
+    checkedFolders(entries(), { start: project, home: homedir(), stellaratorHome: o.home }).folders
+  // Counted as writable (`everBound`) from now, before a command binds them: a program an earlier run left in
+  // one is not trusted meanwhile.
+  folders()
+  const started = await startProxy({
+    listen: linux ? { path: proxySocketPath(runDir) } : { port: 0 },
+    allow,
+  })
+  let proxy: ProxyServer | undefined = started
+  const opened = await openSandbox({
+    project,
+    stellaratorHome: o.home,
+    runDir,
+    proxy:
+      started.socketPath !== undefined
+        ? { socketPath: started.socketPath }
+        : { port: started.port as number },
+    proxyToken: started.token,
+    folders: entries,
+  }).catch((e: Error) => ({ unavailable: e.message }))
+  if ('unavailable' in opened) {
+    // No command will reach it: no proxy, and no folder made for its socket outside the run folder.
+    proxy = undefined
+    await started.close()
+    const folder = started.socketPath && dirname(started.socketPath)
+    if (folder && folder !== runDir) rmSync(folder, { recursive: true, force: true })
   }
   const sandbox = 'unavailable' in opened ? undefined : opened
   const unavailable = 'unavailable' in opened ? opened.unavailable : ''
@@ -369,7 +447,28 @@ export async function openContainment(o: {
         return name
       }
     })
-  const inProject = (path: string) => under(path, project)
+  /**
+   * The folder `path` is inside: the start folder unless it is wide, or a folder added (`added`, called only when the
+   * start folder does not hold it: the check walks each added folder's git places); else none.
+   */
+  const holderOf = (path: string, added: () => readonly string[]) =>
+    !wide && under(path, project) ? project : added().find((f) => under(path, f))
+  const inProject = (path: string) => holderOf(path, folders) !== undefined
+  /** Whether `/add-dir` may take `dir` now: true, or the line that says why not. */
+  const mayAdd = (dir: string, added: readonly string[]) =>
+    addable(dir, { start: project, home: homedir(), stellaratorHome: o.home, folders: added })
+  /**
+   * The folder `/add-dir` would take to make `path` (a real path outside every folder) inside: under a wide start
+   * folder the first folder below it on the way, else the path's own folder; none where that may not be added.
+   */
+  const addDirOf = (path: string, added: readonly string[]) => {
+    let dir = dirname(path)
+    if (wide && under(path, project)) {
+      if (dir === project) return undefined
+      while (dirname(dir) !== project) dir = dirname(dir)
+    }
+    return mayAdd(dir, added) === true ? dir : undefined
+  }
   // macOS's disks ignore letter case (and fold Unicode: `ſ` is `s`) by default, so `.GIT/hooks` is `.git/hooks`
   // and `.SSH` is `.ssh` there. Identity is compared as well, which holds whatever the disk folds.
   const fold = (p: string) =>
@@ -397,7 +496,8 @@ export async function openContainment(o: {
   }
   const findPlaces = (): Places => {
     // Never the home folder or above it, should a hidden name be a link there: that would hide everything.
-    const places = [...hidden(), ...hiddenPaths(homedir(), o.home, project)].filter(
+    // In a wide folder the link targets in it are hidden too, as the sandbox hides them.
+    const places = [...hidden(), ...hiddenPaths(homedir(), o.home, project, wide)].filter(
       (p) => !under(home, realOr(p)),
     )
     const ids = new Set<string>()
@@ -429,6 +529,16 @@ export async function openContainment(o: {
     'Library/Application Support/BraveSoftware',
     'Library/Application Support/Microsoft Edge',
   ]
+  /** The same in each Windows profile (WSL), besides the list above. */
+  const UNWALKED_WINDOWS = [
+    'AppData/Local/Google',
+    'AppData/Local/Chromium',
+    'AppData/Local/Microsoft/Edge',
+    'AppData/Local/BraveSoftware',
+    'AppData/Local/Vivaldi',
+    'AppData/Roaming/Mozilla',
+    'AppData/Roaming/Opera Software',
+  ]
   const hiddenFiles = (known: Places) => {
     if (known.files) return known.files
     const ids = new Set<string>()
@@ -456,7 +566,12 @@ export async function openContainment(o: {
       return true
     }
     let complete = true
-    const unwalked = UNWALKED.map((name) => realOr(join(homedir(), name)))
+    const unwalked = [
+      ...UNWALKED.map((name) => join(homedir(), name)),
+      ...windowsProfiles(wslDrives()).flatMap((profile) =>
+        [...UNWALKED, ...UNWALKED_WINDOWS].map((name) => join(profile, name)),
+      ),
+    ].map(realOr)
     for (const place of known.places) {
       const real = realOr(place)
       if (seen.has(real) || unwalked.some((dir) => under(real, dir))) continue
@@ -510,6 +625,8 @@ export async function openContainment(o: {
     return inside(real, realOr(dir)) || steps(abs, real).some((step) => id && step.id === id)
   }
 
+  const inKeys = findPlaces().places.some((place) => under(project, realOr(place)))
+
   /** The temporary folders `write` changes without asking: /tmp and $TMPDIR, by the sandbox's rule. */
   const temporary = (path: string) =>
     ['/tmp', tmpdir()].some((dir) => {
@@ -519,6 +636,48 @@ export async function openContainment(o: {
 
   return {
     sandbox: state,
+    folder: { ...(wide && { wide }), ...(inKeys && { inKeys: true }) },
+    folders,
+    async addFolder(path, { remember, make }) {
+      const judge = (real: string) => {
+        const verdict = mayAdd(real, folders())
+        if (verdict !== true) throw new AddRefused(verdict, false)
+      }
+      let real = resolve(path)
+      try {
+        // Until it holds still: the drive's spelling can name a link the typed spelling missed (a folder that minds
+        // case), and the link is followed before anything is judged or made.
+        for (let i = 0; ; i++) {
+          const next = driveCase(realTarget(real), wslDrives())
+          if (next === real) break
+          if (i === 40) throw new Error('its links do not end')
+          real = next
+        }
+      } catch (e) {
+        throw new AddRefused(
+          `${tilde(resolve(path))} cannot be added: ${(e as Error).message}.`,
+          false,
+        )
+      }
+      judge(real)
+      if (!existsSync(real)) {
+        if (!make) throw new AddRefused(`${tilde(real)} is not there.`, true)
+        await mkdir(real, { recursive: true })
+        // Made through whatever lies on the way now: judged again where it is.
+        real = driveCase(realpathSync(real), wslDrives())
+        judge(real)
+      }
+      // Its first look, checked against the folders above it, is recorded before it is listed: a .git made there
+      // by a command afterwards is not trusted by this session or a later one.
+      await repoOf(real, folderState(o.sessionDir, real), o.home, undefined, project).catch(
+        (e: Error) => {
+          throw new AddRefused(`${tilde(real)} cannot be added: ${e.message}.`, false)
+        },
+      )
+      if (remember) await permissions.add('folders', real)
+      else if (!run.includes(real)) run.push(real)
+      return real
+    },
     turn({ asker, signal, readOnly }) {
       const turn: Turn = {
         asker,
@@ -532,13 +691,76 @@ export async function openContainment(o: {
         notes: [],
         pending: new Map(),
         linkedReads: new Set(),
+        wideNoted: false,
       }
       current = turn
+      const writable = (): Writable => writableOf(project, o.home, folders())
+      /**
+       * Whether git, run as the person's command in `dir` (a real path in a git tree), would find the repository
+       * Stellarator trusts and nothing a command can change would run: `allowed`, or `reason`, the card's words,
+       * for a rule that failed (none for a repository that could not be looked at).
+       */
+      const gitAllowed = async (dir: string): Promise<{ allowed: boolean; reason?: string }> => {
+        const repo = await repoFor(dir, {
+          start: project,
+          folders: folders(),
+          sessionDir: o.sessionDir,
+          home: o.home,
+        }).catch(() => undefined)
+        if (!repo) return { allowed: false }
+        if (repo.top === null || !repo.git) {
+          const holder = holderOf(dir, folders)
+          return {
+            allowed: false,
+            reason:
+              holder !== undefined && holder !== project
+                ? `The git repository in ${escapeCommand(holder)} is not one Stellarator trusts, so this asks each time. Start Stellarator in that folder to trust it.`
+                : NOT_THE_ONE,
+          }
+        }
+        if (repo.untrusted || !under(dir, repo.top)) return { allowed: false, reason: NOT_THE_ONE }
+        // git finds the nearest .git, or a bare repository on the way, or the one GIT_DIR names.
+        if (
+          bareOnTheWay(dir, repo.top) ||
+          process.env.GIT_DIR ||
+          !same(await nearestGit(dir), repo.git)
+        ) {
+          return { allowed: false, reason: NOT_THE_ONE }
+        }
+        const trusted = { ...repo, writable: writable() } as Trusted
+        let read: GitSettings
+        try {
+          read = await gitSettings(trusted)
+        } catch (error) {
+          return {
+            allowed: false,
+            reason: `Git's settings for this repository can be changed by commands, so this asks each time: ${escapeCommand((error as Error).message)}.`,
+          }
+        }
+        const hooks = await hooksHeld(trusted, read)
+        return hooks === true
+          ? { allowed: true }
+          : {
+              allowed: false,
+              reason: `This repository runs hooks from ${escapeCommand(hooks)}, which commands can change, so this asks each time.`,
+            }
+      }
+      /** The error for a no: the asker's words when it refused in the person's place, else the person's no. */
+      const refusedBy = (
+        kind: AskRequest['kind'],
+        subject: string,
+        person: string,
+        next: string,
+      ) => {
+        const words = asker.refusal?.(requestId(kind, subject))
+        return words ? new ToolError(words.message, words.hint) : new ToolError(person, next)
+      }
       return {
         sandboxed: sandbox !== undefined,
+        writable,
 
-        trustRepo(path, callSignal) {
-          return ask(
+        async trustRepo(path, callSignal) {
+          const answer = await ask(
             asker,
             {
               subject: path,
@@ -550,6 +772,12 @@ export async function openContainment(o: {
             },
             callSignal,
           )
+          const words = answer === 'no' ? asker.refusal?.(requestId('git_repo', path)) : undefined
+          if (!words) return answer
+          turn.notes.push(
+            `[the git repository at ${escapeCommand(path)} was not trusted: ${words.message} ${words.hint}]`,
+          )
+          return 'refused'
         },
 
         async command({ command, cwd, outside, prefix, busy, person }, callSignal) {
@@ -583,7 +811,9 @@ export async function openContainment(o: {
               callSignal,
             )
             if (answer === 'no') {
-              throw new ToolError(
+              throw refusedBy(
+                'person_files',
+                `${command}\0${person.named.map((f) => f.path).join('\0')}`,
                 'The person did not allow this command to change those files.',
                 'Leave them as they are, change one with edit, or ask the person.',
               )
@@ -591,23 +821,39 @@ export async function openContainment(o: {
             return 'sandbox'
           }
           const dir = realOr(cwd)
-          const git = inGitTree(dir)
+          const inTree = inGitTree(dir)
+          const danger = irreversible(command) || namesStellarator(command)
           // The shell gives the real folder it will run in; one that is not (a link swapped in) is not judged.
           const inside = dir === cwd && inProject(dir)
-          const danger = irreversible(command)
+          // In a git tree, `git` and `gh` may still be remembered where git itself would find the trusted
+          // repository and could run nothing a command can change; else why not, for the card.
+          const gitRule =
+            inTree && sandbox && inside && !danger && /^(git|gh)$/.test(command.split(' ')[0] ?? '')
+              ? await gitAllowed(dir)
+              : undefined
+          const git = inTree && gitRule?.allowed !== true
           // An entry that could never have been remembered (one planted in the file) never applies.
           const covered = permissions.remembered.commands.some(
             (p) => rememberable(p) && prefixCovers(p, command),
           )
+          // A remembered prefix that starts the command but does not cover it: more than plain words follow.
+          const starts = covered
+            ? undefined
+            : permissions.remembered.commands.find(
+                (p) => rememberable(p) && command.startsWith(`${p} `),
+              )
           // The program the outside command will run (shell.ts gives it `outsideEnv`'s PATH): one in or linked
           // into a folder commands can write could have been planted.
-          const planted =
-            covered &&
-            outsideProgram(
-              command.split(' ')[0] as string,
-              outsideEnv(process.env, project),
-              project,
-            ) === undefined
+          let planted = false
+          if (covered || starts !== undefined) {
+            const reach = writable()
+            planted =
+              outsideProgram(
+                command.split(' ')[0] as string,
+                outsideEnv(process.env, reach),
+                reach,
+              ) === undefined
+          }
           const why =
             sources.list.length > 0
               ? 'this session has read outside content'
@@ -625,13 +871,27 @@ export async function openContainment(o: {
           let title = sandbox
             ? 'Run a command outside the sandbox.'
             : `The sandbox cannot run here (${escapeCommand(unavailable)}): run this command without it?`
-          if (sandbox && covered && !git && !danger && inside) {
+          const could = sandbox !== undefined && !git && !danger && inside
+          if (could && covered) {
             title += ` A remembered permission does not apply: ${why}.`
           }
+          // Why a remembered permission does not apply, for an asker that answers in the person's place.
+          const lapsed = !could
+            ? undefined
+            : covered
+              ? why
+              : starts === undefined
+                ? undefined
+                : (why ??
+                  `a permission you gave covers "${escapeCommand(starts)}" followed by plain words only`)
           if (person?.held) {
             const count = person.held === 1 ? '1 file holds' : `${person.held} files hold`
             const large = person.large ? `, but not of ${person.large} over 16 MiB` : ''
             title += ` ${count} your uncommitted work; a copy of each is kept first${large}, and /rewind of this turn puts the copies back if the command ends within its call.`
+          }
+          // Last, so the card ends with it.
+          if (gitRule?.allowed === false && gitRule.reason && rememberable(stored)) {
+            title += ` ${gitRule.reason}`
           }
           const answer = await ask(
             asker,
@@ -646,12 +906,16 @@ export async function openContainment(o: {
               }),
               command: escapeCommand(command),
               target: dir,
+              ...(lapsed !== undefined && { lapsed }),
+              ...(namesStellarator(command) && { atMachine: true as const }),
               options: always ? ONCE_ALWAYS_NO : ONCE_NO,
             },
             callSignal,
           )
           if (answer === 'no') {
-            throw new ToolError(
+            throw refusedBy(
+              'unsandboxed',
+              `${dir}\0${command}`,
               'The person did not allow this command to run outside the sandbox.',
               'Do the work inside the sandbox, or ask the person.',
             )
@@ -662,7 +926,19 @@ export async function openContainment(o: {
 
         spec(c) {
           if (!sandbox) throw new Error(`the sandbox cannot run here: ${unavailable}`)
-          return sandbox.spec(readOnly ? { ...c, readOnly } : c)
+          const made = sandbox.spec(readOnly ? { ...c, readOnly } : c)
+          if (wide && !readOnly && !turn.wideNoted) {
+            turn.wideNoted = true
+            const added = folders().map(escapeCommand).join(', ') || 'none yet'
+            turn.notes.push(
+              `[Commands cannot change ${escapeCommand(project)} in this session: it is read-only to them. They write in the temporary folders and in the folders the person added: ${added}.]`,
+            )
+          }
+          for (const folder of made.skipped) {
+            const line = `[${escapeCommand(folder)} is no longer a folder commands may be given, so they cannot write there.]`
+            if (!turn.notes.includes(line)) turn.notes.push(line)
+          }
+          return made
         },
 
         callStarted() {
@@ -693,6 +969,7 @@ export async function openContainment(o: {
           turn.places ??= findPlaces()
           const secret = isHidden(turn.places, abs, path, nlink)
           if (secret === true) {
+            asker.refused?.('read', escapeCommand(abs), 'where credentials are kept')
             throw new ToolError(
               `${abs} is where credentials are kept; commands and read cannot see it.`,
               'Ask the person to do this themselves.',
@@ -706,12 +983,15 @@ export async function openContainment(o: {
                 kind: 'read_secret',
                 title: `Let the model read ${escapeCommand(path)}, which has other names (hard links) that may be where credentials are kept.`,
                 target: path,
+                secret: 'linked',
                 options: ONCE_NO,
               },
               callSignal,
             )
             if (answer === 'no') {
-              throw new ToolError(
+              throw refusedBy(
+                'read_secret',
+                path,
                 `The person did not allow reading ${abs}.`,
                 'Work without it, or ask the person.',
               )
@@ -736,12 +1016,12 @@ export async function openContainment(o: {
             }
             return { path, outside: false, dev, ino }
           }
-          if (!inProject(path)) {
-            await sources.add(`file: ${path}`)
-            return { path, outside: true, dev, ino }
-          }
+          // Read by `holderOf` only for a path the start folder does not hold, which is all `addDirOf` is for.
+          let added: readonly string[] = []
+          const holder = holderOf(path, () => (added = folders()))
           const name = fold(basename(path))
           if (secretFile(name) && !permissions.remembered.reads.includes(path)) {
+            const addDir = holder === undefined ? addDirOf(path, added) : undefined
             const answer = await ask(
               asker,
               {
@@ -749,17 +1029,26 @@ export async function openContainment(o: {
                 kind: 'read_secret',
                 title: `Let the model read ${escapeCommand(path)}, which may hold secrets.`,
                 target: path,
+                ...(holder !== undefined
+                  ? { secret: 'folder', inFolder: escapeCommand(relative(holder, path)) }
+                  : { secret: 'outside', ...(addDir !== undefined && { addDir }) }),
                 options: ONCE_ALWAYS_NO,
               },
               callSignal,
             )
             if (answer === 'no') {
-              throw new ToolError(
+              throw refusedBy(
+                'read_secret',
+                path,
                 `The person did not allow reading ${abs}.`,
                 'Work without it, or ask the person.',
               )
             }
             if (answer === 'always') await remember(turn, 'reads', path)
+          }
+          if (holder === undefined) {
+            await sources.add(`file: ${path}`)
+            return { path, outside: true, dev, ino }
           }
           return { path, outside: false, dev, ino }
         },
@@ -796,15 +1085,18 @@ export async function openContainment(o: {
                 ? 'where credentials are kept'
                 : undefined
           if (never) {
+            asker.refused?.('write', escapeCommand(path), never)
             throw new ToolError(
               `${path} is ${never}; the agent cannot change it.`,
               'Ask the person to do it themselves.',
             )
           }
+          // Read by `holderOf` only for a path the start folder does not hold, which is all `addDirOf` is for.
+          let added: readonly string[] = []
           const title =
             links > 1
               ? 'Change a file that has other names (hard links), maybe outside the project.'
-              : inProject(path) || temporary(path)
+              : holderOf(path, () => (added = folders())) !== undefined || temporary(path)
                 ? undefined
                 : 'Write a file outside the project.'
           if (title === undefined) return path
@@ -812,6 +1104,8 @@ export async function openContainment(o: {
           if (plain && sources.list.length === 0 && permissions.remembered.writes.includes(path)) {
             return path
           }
+          // Adding a folder answers a plain write outside; a file with other names asks wherever it is.
+          const addDir = plain ? addDirOf(path, added) : undefined
           const answer = await ask(
             asker,
             {
@@ -819,12 +1113,15 @@ export async function openContainment(o: {
               kind: 'write_outside',
               title,
               target: path,
+              ...(addDir !== undefined && { addDir }),
               options: plain ? ONCE_ALWAYS_NO : ONCE_NO,
             },
             callSignal,
           )
           if (answer === 'no') {
-            throw new ToolError(
+            throw refusedBy(
+              'write_outside',
+              path,
               `The person did not allow writing ${path}.`,
               'Write inside the project, or ask the person.',
             )

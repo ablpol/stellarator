@@ -7,6 +7,7 @@ import {
   escapeCommand,
   inGitTree,
   irreversible,
+  namesStellarator,
   plainPrefix,
   prefixCovers,
   rememberable,
@@ -115,10 +116,59 @@ test('rememberable: only a bare program name first, and not a broad one', () => 
   }
 })
 
+test('tells a command that names Stellarator', () => {
+  for (const c of [
+    'stellarator machine folders add /',
+    'stella machine approve 483915',
+    '~/.local/bin/stellarator machine set remember on',
+    'cd /tmp && STELLA machine unpair',
+    'x=machine; stellarator "$x" set remember on',
+    'script -q /dev/null stellarator machine folders add /',
+  ])
+    expect(namesStellarator(c)).toBe(true)
+  for (const c of ['git status', 'cat constellation.txt', 'npm run stellar'])
+    expect(namesStellarator(c)).toBe(false)
+})
+
 test('irreversible', () => {
   expect(irreversible('aws s3 rm s3://x')).toBe(true)
   expect(irreversible('stripe charge create')).toBe(true)
   expect(irreversible('git status')).toBe(false)
+})
+
+test('a git or gh command that forces, deletes or clears is never plain', () => {
+  for (const c of [
+    'git push origin +main',
+    'git push origin +HEAD:main',
+    'git push origin main:main',
+    'git push origin :old-branch',
+    'git push -f origin main',
+    'git push -uf origin main',
+    'git push --force origin main',
+    'git push --force-with-lease origin main',
+    'git push --mirror origin',
+    'git push --delete origin old',
+    'git push -d origin old',
+    'git branch -D old',
+    'git fetch origin +main:main',
+    'git stash clear',
+    'git stash drop',
+    'gh repo sync --force',
+  ]) {
+    expect(irreversible(c), c).toBe(true)
+  }
+  for (const c of [
+    'git push',
+    'git push origin main',
+    'git push -u origin main',
+    'git stash',
+    'git stash pop',
+    'gh pr list',
+  ]) {
+    expect(irreversible(c), c).toBe(false)
+  }
+  // Only for git and gh: other programs keep their options.
+  expect(irreversible('ls -d src')).toBe(false)
 })
 
 test('requestId', () => {
@@ -249,4 +299,27 @@ test('more interpreters, wrappers and network clients are never remembered (revi
   ]) {
     expect(rememberable(`${name} x`), name).toBe(false)
   }
+})
+
+test.each([
+  'git',
+  'gh',
+  'git -c',
+  'git -C',
+  'git bisect',
+  'git submodule',
+  'git config',
+  'git difftool',
+  'git mergetool',
+  'git filter-branch',
+  'git rebase',
+  'gh extension',
+  'gh alias',
+  'gh api',
+])('rememberable: %s is never remembered', (prefix) => {
+  expect(rememberable(prefix)).toBe(false)
+})
+
+test.each(['git push', 'git status', 'gh pr'])('rememberable: %s may be remembered', (prefix) => {
+  expect(rememberable(prefix)).toBe(true)
 })
