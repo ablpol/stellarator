@@ -1,7 +1,7 @@
 import { createHash } from 'node:crypto'
 import { readFileSync, statSync } from 'node:fs'
 import { chmod, mkdir, open, rm, stat } from 'node:fs/promises'
-import { join } from 'node:path'
+import { isAbsolute, join } from 'node:path'
 import { z } from 'zod'
 import { writeAtomic } from './session.js'
 
@@ -10,6 +10,8 @@ export interface Remembered {
   commands: readonly string[]
   writes: readonly string[]
   reads: readonly string[]
+  /** Folders added to this project's reach, as absolute paths. */
+  folders: readonly string[]
 }
 
 /**
@@ -36,6 +38,10 @@ export interface Permissions {
   readonly remembered: Readonly<Remembered>
   /** The repo trusted here: undefined before the first look in the project, null when there was none. */
   readonly repo: RepoTrust | null | undefined
+  /** Whether the person trusts this folder: undefined before they answered, false when the file is unreadable. */
+  readonly trusted: boolean | undefined
+  /** Records the answer, keeping everything else in the file. Rejects, saying why, when the file is unreadable. */
+  setTrusted(value: boolean): Promise<void>
   /**
    * Records the repo trusted here. With `first`, only when nothing is recorded yet (the first look), and the
    * record as it stands is returned: two sessions looking at once agree on one.
@@ -52,6 +58,9 @@ const fileSchema = z.object({
   commands: z.array(z.string()),
   writes: z.array(z.string()),
   reads: z.array(z.string()),
+  // Any array: one bad entry must not make the file unreadable; the reader keeps the absolute paths.
+  folders: z.array(z.unknown()).optional(),
+  trusted: z.boolean().optional(),
   repo: z
     .object({
       path: z.string(),
@@ -65,6 +74,35 @@ const fileSchema = z.object({
     .optional(),
 })
 
+const EMPTY: Remembered = { hosts: [], commands: [], writes: [], reads: [], folders: [] }
+
+const absolutes = (list: readonly unknown[] | undefined): string[] =>
+  (list ?? []).filter((v): v is string => typeof v === 'string' && isAbsolute(v))
+
+/** A project's file as it is now, read without opening it for writing; null when missing or unreadable. */
+const stored = (home: string, project: string): z.infer<typeof fileSchema> | null => {
+  try {
+    return fileSchema.parse(JSON.parse(readFileSync(fileOf(home, project), 'utf8')))
+  } catch {
+    return null
+  }
+}
+
+/** The folders added in a project, read without opening the file for writing; none for a missing or unreadable file. */
+export const storedFolders = (home: string, project: string): string[] =>
+  absolutes(stored(home, project)?.folders)
+
+/** The project's recorded trust, read without opening the file for writing; undefined when none can be read. */
+export const storedTrusted = (home: string, project: string): boolean | undefined =>
+  stored(home, project)?.trusted
+
+const fileOf = (home: string, project: string): string =>
+  join(
+    home,
+    'permissions',
+    `${createHash('sha256').update(project).digest('hex').slice(0, 16)}.json`,
+  )
+
 /** A change takes milliseconds: a lock this old was left by a process that died holding it. */
 const LOCK_STALE_MS = 10_000
 
@@ -76,9 +114,10 @@ const LOCK_STALE_MS = 10_000
  */
 export async function openPermissions(home: string, project: string): Promise<Permissions> {
   const dir = join(home, 'permissions')
-  const file = join(dir, `${createHash('sha256').update(project).digest('hex').slice(0, 16)}.json`)
-  let remembered: Remembered = { hosts: [], commands: [], writes: [], reads: [] }
+  const file = fileOf(home, project)
+  let remembered: Remembered = EMPTY
   let repo: RepoTrust | null | undefined
+  let trusted: boolean | undefined
   // Which file `remembered` was read from: a rename (every write) gives a new inode and times.
   let seen = ''
   const fail = (error: unknown): never => {
@@ -96,8 +135,9 @@ export async function openPermissions(home: string, project: string): Promise<Pe
       if ((error as NodeJS.ErrnoException).code !== 'ENOENT') fail(error)
     }
     if (key === seen) return
-    let next: Remembered = { hosts: [], commands: [], writes: [], reads: [] }
+    let next: Remembered = EMPTY
     let nextRepo: RepoTrust | null | undefined
+    let nextTrusted: boolean | undefined
     if (key !== 'none') {
       try {
         const saved = fileSchema.parse(JSON.parse(readFileSync(file, 'utf8')))
@@ -106,21 +146,33 @@ export async function openPermissions(home: string, project: string): Promise<Pe
           commands: saved.commands,
           writes: saved.writes,
           reads: saved.reads,
+          folders: absolutes(saved.folders),
         }
         nextRepo = saved.repo
+        nextTrusted = saved.trusted
       } catch (error) {
         if ((error as NodeJS.ErrnoException).code !== 'ENOENT') fail(error)
       }
     }
     remembered = next
     repo = nextRepo
+    trusted = nextTrusted
     seen = key
   }
   const save = async (): Promise<void> => {
     try {
       await writeAtomic(
         file,
-        JSON.stringify({ project, ...remembered, ...(repo !== undefined && { repo }) }, null, 2),
+        JSON.stringify(
+          {
+            project,
+            ...remembered,
+            ...(repo !== undefined && { repo }),
+            ...(trusted !== undefined && { trusted }),
+          },
+          null,
+          2,
+        ),
       )
     } finally {
       // Read again next time: what was written, or, when writing failed, what the file still says.
@@ -162,9 +214,24 @@ export async function openPermissions(home: string, project: string): Promise<Pe
       try {
         load()
       } catch {
-        return { hosts: [], commands: [], writes: [], reads: [] }
+        return EMPTY
       }
       return remembered
+    },
+    get trusted() {
+      // An unreadable file trusts nothing; setTrusted says why.
+      try {
+        load()
+      } catch {
+        return false
+      }
+      return trusted
+    },
+    async setTrusted(value) {
+      await locked(async () => {
+        trusted = value
+        await save()
+      })
     },
     get repo() {
       // An unreadable file trusts no repo; setRepo says why.

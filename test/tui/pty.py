@@ -53,11 +53,12 @@ def main():
         finally:
             os._exit(127)
     os.close(slave)
-    # Asked to stop, it closes the terminal as a window does: the command gets SIGHUP, and this
-    # waits for it to finish leaving, so whoever stopped it can then clean up after it.
+    # Asked to stop, it closes the terminal as a window does: its last master descriptor closed, the
+    # kernel hangs it up, so the command gets SIGHUP and EIO on its reads and writes. This then
+    # waits for it to finish leaving, so whoever stopped it can clean up after it.
     def hang_up(*_):
         try:
-            os.killpg(pid, signal.SIGHUP)
+            os.close(master)
         except OSError:
             pass
 
@@ -74,7 +75,11 @@ def main():
     sources = [master, stdin] + ([control] if control is not None else [])
     pending = b""
     while True:
-        ready, _, _ = select.select(sources, [], [])
+        try:
+            ready, _, _ = select.select(sources, [], [])
+        except OSError:
+            # The terminal was closed (hang_up): there is nothing more to copy.
+            break
         if master in ready:
             try:
                 data = os.read(master, 65536)
@@ -90,12 +95,15 @@ def main():
                 # socket, also "Socket is not connected"): the terminal is closed as a window is,
                 # and the command, hung up, is still waited for below.
                 hang_up()
-                os.close(master)
                 break
         if stdin in ready:
             data = os.read(stdin, 65536)
             if data:
-                write_all(master, data)
+                try:
+                    write_all(master, data)
+                except OSError:
+                    # Closed by hang_up while this was being read.
+                    break
             else:
                 sources.remove(stdin)
         if control is not None and control in ready:

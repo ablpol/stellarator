@@ -203,9 +203,11 @@ export async function funds(
 export async function account(
   server: string,
   token: string,
+  signal?: AbortSignal,
 ): Promise<{ email: string; balanceLeftUsd: number | null }> {
   const me = await call<{ email: string; balanceLeftUsd: number | null }>(server, '/v1/me', {
     token,
+    signal,
   })
   const left = me.balanceLeftUsd
   // Only a number is a balance; anything else the server sends shows as none.

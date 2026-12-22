@@ -3,24 +3,66 @@
 // person leaves.
 
 import { createElement } from 'react'
+import { attachRemote } from '../machine-service/remote-view.js'
+import { idleRule } from '../machine-service/served.js'
+import type { Picture } from '../machines/index.js'
 import type { Model } from '../providers/polytrope.js'
 import type { Send, SendHooks } from '../providers/shared.js'
 import type { Asker } from '../safety/ask.js'
 import type { Containment } from '../safety/containment.js'
-import type { Session } from '../session/session.js'
+import type { Mode } from '../safety/mode.js'
+import { openPermissions } from '../session/permissions.js'
+import { hadSessionsBefore, type Session } from '../session/session.js'
 import type { Check, DoctorLive } from './doctor.js'
 import { sweepDrafts } from './external.js'
-import { runPlain } from './plain.js'
+import { runPlain, until } from './plain.js'
 import {
   type Account,
+  type CommandContext,
   createStore,
   type Funds,
   type HostedAgents,
+  type Sent,
   type State,
   type Store,
 } from './store.js'
 import { depthOf, makeTheme, schemeFromEnv, schemeFromOsc11 } from './theme.js'
 import type { Frame } from './view/Spans.js'
+
+/** The start folder's answer as the store takes it: what is recorded, and how to record one. */
+export type Trust = NonNullable<Parameters<typeof createStore>[0]['trust']>
+
+/**
+ * The start folder's trust, read from its permissions file. A folder with no answer that had sessions before this
+ * version is trusted without asking, and that is written. An unreadable file trusts nothing; a yes then says why.
+ */
+export async function folderTrust(home: string, cwd: string): Promise<Trust> {
+  const permissions = await openPermissions(home, cwd).catch(() => null)
+  let now = permissions === null ? false : permissions.trusted
+  if (now === undefined && (await hadSessionsBefore(home, cwd))) {
+    // Trusted for this run either way: a write that fails is tried again at the next start.
+    await permissions?.setTrusted(true).catch(() => {})
+    now = true
+  }
+  return { now, set: async (value) => (await openPermissions(home, cwd)).setTrusted(value) }
+}
+
+/**
+ * The questions a start opens, one after the other, so each gets its own answer: the first run, then whether the
+ * folder is trusted, then the list of sessions (`stellarator resume` with no id). A first run left at a closed
+ * picker never settles: the folder then stays untrusted for this run, and the next start asks.
+ */
+export function startQuestions(
+  store: Store,
+  o: { firstRun?: boolean; pickSession?: boolean },
+): void {
+  const trust = o.firstRun ? store.setup().then(() => store.askTrust()) : store.askTrust()
+  if (o.pickSession) {
+    void trust.then(() => {
+      if (!store.get().exited) store.submit('/resume')
+    })
+  }
+}
 
 /** A turn that ran this long rings the bell when it ends: a short one does not. */
 export const BELL_AFTER_MS = 20_000
@@ -102,19 +144,23 @@ export async function runInterface(o: {
   demo?: boolean
   /** The session goes when the process leaves (a plain --demo). */
   throwaway?: boolean
+  /** `--local`: every session this process opens stays off remote access. */
+  local?: true
   /** Lines in and out, no cursor movement or colour. */
   plain: boolean
   /**
    * Builds the provider for a `provider/model` at a base URL, or throws the line to show; a promise
    * when it reads a credential first (Polytrope's).
    */
-  sendFor(model: string, baseUrl: string | undefined, hooks?: SendHooks): Send | Promise<Send>
+  sendFor(model: string, baseUrl: string | undefined, hooks?: SendHooks): Sent | Promise<Sent>
   /** The models the person's Polytrope account may use, for /model; null when not signed in. */
   accountModels?(): Promise<Model[] | null>
   /** What pays a polytrope/* model's calls: the credits left, or the plan's meter when it pays. */
   balance?(): Promise<Funds | null>
   /** /login and /logout; none in the demo. */
   account?: Account
+  /** Stored keys; none in the demo or under an agent's command. */
+  routes?: CommandContext['routes']
   /** `@name message` and /agents; none in the demo or under an agent's command. */
   agents?: HostedAgents
   /** /doctor's checks; left out, /doctor says it is not available. */
@@ -126,16 +172,32 @@ export async function runInterface(o: {
   send?: (asker: Asker) => Send
   /** Opens on the list of this folder's sessions (`stellarator resume` with no id). */
   pickSession?: boolean
-  /** Opens on /login: a first start with no key and no sign-in (cli.ts says when). */
-  signIn?: boolean
-  /** The terminal's answer to OSC 11, asked by cli.ts, waited for at most `ms`; it ends the asking. */
-  background?: (ms?: number) => Promise<string>
-  /** Opens the sandbox for a session's folder; left out with --no-sandbox. */
+  /** Opens the first run: how to run models, a model, a theme and a mode (cli.ts says when). */
+  firstRun?: boolean
+  /**
+   * The terminal's answers to OSC 11 and to the kitty keyboard query, asked by cli.ts; the first is
+   * waited for at most `ms`. It ends the asking.
+   */
+  terminal?: (ms?: number) => Promise<{ background: string; kittyKeys: boolean }>
+  /** Opens the sandbox for a session's folder; always given (Full access decides turn by turn). */
   contain?(sessionDir: string): Promise<Containment>
+  /** The start folder's trust (`folderTrust`); left out in the demo, where nothing is asked. */
+  trust?: Trust
+  /** The mode the start asks for (cli.ts decides it). */
+  mode?: Mode
+  /** Folders `--add-dir` named, checked by cli.ts: added as `/add-dir` adds them. */
+  addDirs?: string[]
+  /**
+   * Started by the machine's service for another device (`stellarator machine session`): no view, the first message
+   * from that device, and gone once idle. `ticket` names the start in the hello.
+   */
+  served?: { ticket: string; text?: string; images?: Picture[]; from?: string }
 }): Promise<number> {
   let scripted: Send | undefined
   /** Whether the terminal said its background colour; null when it was not asked. */
   let heard: boolean | null = null
+  /** The colours the terminal shows: its own hint until it has answered. */
+  let scheme: 'night' | 'day' = schemeFromEnv(process.env) ?? 'night'
   const store: Store = createStore({
     version: o.version,
     home: o.home,
@@ -146,6 +208,8 @@ export async function runInterface(o: {
     budgetUsd: o.budgetUsd,
     demo: o.demo,
     throwaway: o.throwaway,
+    ...(o.local && { local: true as const }),
+    plain: o.plain,
     sendFor: (model, baseUrl, hooks) => {
       if (!o.send) return o.sendFor(model, baseUrl, hooks)
       scripted ??= o.send(store.asker)
@@ -156,6 +220,8 @@ export async function runInterface(o: {
     ...(o.accountModels && { accountModels: o.accountModels }),
     ...(o.balance && { balance: o.balance }),
     ...(o.account && { account: o.account }),
+    scheme: () => scheme,
+    ...(o.routes && { routes: o.routes }),
     ...(o.agents && { agents: o.agents }),
     // The terminal's answer to the background question is known only once the view starts.
     ...(o.doctor && {
@@ -163,21 +229,56 @@ export async function runInterface(o: {
         o.doctor?.({ ...live, background: heard }) ?? Promise.resolve([]),
     }),
     ...(o.contain && { contain: o.contain }),
+    ...(o.trust && { trust: o.trust }),
+    ...(o.mode && { mode: o.mode }),
+    ...(o.addDirs && { addDirs: o.addDirs }),
+    // Nobody is there to answer a question: the lines come from a pipe (plain mode's own test).
+    piped: !process.stdin.isTTY,
     // OSC 52 for /copy, in the Ink view only: plain mode writes no escape.
     ...(!o.plain && { write: (raw: string) => void process.stdout.write(raw) }),
   })
 
+  // Another device reaches the session through this machine's service, when one runs: never the demo or a
+  // throwaway, a session kept local, or one an agent's command started.
+  const remote =
+    o.served ||
+    o.demo ||
+    o.throwaway ||
+    o.local ||
+    o.session.meta.local ||
+    process.env.STELLARATOR_SESSION
+      ? undefined
+      : attachRemote(store, { home: o.home, cwd: o.cwd, version: o.version, served: false })
+
   // SIGTERM and SIGHUP (the terminal closed) leave at once, ending the jobs; SIGINT as onSigint says.
   const leave = () => void store.quit(true)
+  // A closed terminal fails what is read from or written to it with EIO (a pipe whose reader left,
+  // EPIPE), and that can come before its SIGHUP: the person has left. Nothing more is said to it.
+  // Once they have, any error of the terminal is its being gone: Ink giving it back its mode fails
+  // too, on Bun with no code.
+  let gone = false
+  const hangUp = () => {
+    gone = true
+    leave()
+  }
+  const onGone = (error: NodeJS.ErrnoException) => {
+    if (!gone && error.code !== 'EIO' && error.code !== 'EPIPE') throw error
+    hangUp()
+  }
   const onInt = onSigint(o.plain, store)
   process.on('SIGTERM', leave)
-  process.on('SIGHUP', leave)
+  process.on('SIGHUP', hangUp)
   process.on('SIGINT', onInt)
-  if (o.pickSession) store.submit('/resume')
-  if (o.signIn) store.submit('/login')
+  process.stdout.on('error', onGone)
+  process.stdin.on('error', onGone)
+  // From afar nobody is asked: the folder's recorded trust stands, and cli.ts opens no first run.
+  if (!o.served) startQuestions(store, o)
 
+  let code = 0
   try {
-    if (o.plain) {
+    if (o.served) {
+      code = await runServed(store, o, o.served)
+    } else if (o.plain) {
       await runPlain(store, { input: process.stdin, write: (text) => process.stdout.write(text) })
     } else {
       const [{ render }, { App }] = await Promise.all([import('ink'), import('./view/App.js')])
@@ -191,11 +292,12 @@ export async function runInterface(o: {
       await turn()
       const saved = store.get().theme
       const wanted = saved === 'auto' && !schemeFromEnv(process.env)
-      const reply = (await o.background?.(wanted ? 80 : 0)) ?? ''
-      heard = o.background && (wanted || reply) ? reply !== '' : null
+      const answers = await o.terminal?.(wanted ? 80 : 0)
+      const reply = answers?.background ?? ''
+      heard = o.terminal && (wanted || reply) ? reply !== '' : null
       await turn()
-      const scheme =
-        saved !== 'auto' ? saved : (schemeFromEnv(process.env) ?? schemeFromOsc11(reply) ?? 'night')
+      scheme = schemeFromEnv(process.env) ?? schemeFromOsc11(reply) ?? 'night'
+      // What `auto` shows; a theme the person chose is made from its own name by the view.
       const theme = makeTheme(scheme, depthOf(process.env, Boolean(process.stdout.isTTY)))
       // A terminal made narrower rewraps each row of the live frame that no longer fits, so the
       // frame is taller than Ink knows when it erases it to draw again: the cursor is first moved
@@ -238,9 +340,11 @@ export async function runInterface(o: {
           // to itself Ink draws nothing but a last frame where CI is set, terminal or not.
           interactive: true,
           // A terminal that answers the kitty keyboard query reports shift+enter apart from enter.
-          // Ink asks, turns on only the disambiguated keys, and puts the mode back on the way out
-          // and around ctrl+g's editor.
-          kittyKeyboard: { mode: 'auto' },
+          // Ink turns on only the disambiguated keys, and puts the mode back on the way out and
+          // around ctrl+g's editor. Ink's own query waits 200 ms from here and no longer, which a
+          // busy machine or a slow line misses, so the answer to the one made at the start counts;
+          // Ink asks only a terminal that had not answered it.
+          kittyKeyboard: { mode: answers?.kittyKeys ? 'enabled' : 'auto' },
         },
       )
       clear = () => instance.clear()
@@ -264,10 +368,57 @@ export async function runInterface(o: {
       process.stdout.off('resize', onResize)
     }
   } finally {
+    remote?.close()
     process.off('SIGTERM', leave)
-    process.off('SIGHUP', leave)
+    process.off('SIGHUP', hangUp)
     process.off('SIGINT', onInt)
   }
-  process.stdout.write(`${store.farewell().join('\n')}\n`)
+  // A session from afar prints nothing: what it would say is the person's own.
+  if (!gone && !o.served) process.stdout.write(`${store.farewell().join('\n')}\n`)
+  return code
+}
+
+/**
+ * A session the machine's service started, with no view: always sandboxed, so where the sandbox cannot run it ends
+ * before anything is said or sent. The first message goes in before the service hears of it; then it is attached
+ * as served and stays until it is told to leave or has had nothing to do for ten minutes. The exit code.
+ */
+async function runServed(
+  store: Store,
+  o: { home: string; cwd: string; version: string },
+  served: NonNullable<Parameters<typeof runInterface>[0]['served']>,
+): Promise<number> {
+  const refuse = async (line: string) => {
+    process.stderr.write(`${line}\n`)
+    await store.quit(true)
+    return 1
+  }
+  // Told to leave (SIGTERM) while the sandbox opens: nothing was said or sent.
+  await until(store, (s) => s.header.sandbox !== 'starting' || s.exited)
+  if (store.get().exited) return 0
+  if (store.get().header.sandbox !== 'on')
+    return refuse(`The sandbox cannot run in ${o.cwd}, so no session starts there from afar.`)
+  if (served.text !== undefined || served.images?.length) {
+    const before = store.get().items.length
+    if (!store.submitRemote(served.from ?? 'another device', served.text ?? '', served.images)) {
+      const said = store
+        .get()
+        .items.slice(before)
+        .find((item) => item.kind === 'notice')
+      return refuse(said?.kind === 'notice' ? said.text : 'The first message was refused.')
+    }
+  }
+  const remote = attachRemote(store, {
+    home: o.home,
+    cwd: o.cwd,
+    version: o.version,
+    served: true,
+    ticket: served.ticket,
+    onLeave: () => void store.quit(true),
+  })
+  const idle = idleRule(store)
+  await until(store, (s) => s.exited)
+  idle.stop()
+  remote.close()
   return 0
 }

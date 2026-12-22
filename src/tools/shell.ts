@@ -786,7 +786,9 @@ export function shellTools(env: ToolEnv): {
           held = await hands.person()
           // A .git that is not the one first trusted here: the person says whether git may run on it.
           if (held.untrusted) {
-            await hands.trust(await guard.trustRepo(held.untrusted, signal))
+            const answer = await guard.trustRepo(held.untrusted, signal)
+            // Refused in the person's place (Auto) is not the person's no: kept untrusted, and asked in Ask.
+            if (answer !== 'refused') await hands.trust(answer)
             held = await hands.person()
           }
           if (held.unasked) {
@@ -912,7 +914,7 @@ export function shellTools(env: ToolEnv): {
                 cwd: dir,
                 detached: true,
                 stdio: ['ignore', fd, fd],
-                env: { ...outsideEnv(commandEnv(), realOr(env.cwd)), [COMMAND_VAR]: run },
+                env: { ...outsideEnv(commandEnv(), guard.writable()), [COMMAND_VAR]: run },
               })
             : spawn('bash', ['-c', START, '_', cwdOf], {
                 cwd: dir,

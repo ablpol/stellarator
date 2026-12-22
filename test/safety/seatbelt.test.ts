@@ -492,7 +492,7 @@ describe('git places (all systems)', () => {
 
   const required = process.env.STELLARATOR_REQUIRE_SANDBOX === '1'
   it.runIf(required)(
-    'more than 200 make the sandbox unavailable with that reason (STELLARATOR_REQUIRE_SANDBOX=1)',
+    'more than 200 make the folder wide, not the sandbox unavailable (STELLARATOR_REQUIRE_SANDBOX=1)',
     async () => {
       const p = realpathSync(mkdtempSync(join('/var/tmp', 'stellarator-gits-')))
       const st = join(p, '.st')
@@ -513,7 +513,7 @@ describe('git places (all systems)', () => {
           proxyToken: 't',
         })
         if (!('unavailable' in opened)) await opened.close()
-        expect(opened).toEqual({ unavailable: 'the project holds more than 200 git repositories' })
+        expect('unavailable' in opened ? opened.unavailable : opened.wide).toBe('repos')
       } finally {
         server.close()
         rmSync(p, { recursive: true, force: true })
@@ -591,5 +591,64 @@ describe('seatbeltProfile: read-only (plan mode)', () => {
     expect(allowed(plan, 'file-write-data', '/private/tmp/scratch')).toBe(true)
     expect(allowed(plan, 'file-read-data', `${project}/src/a.ts`)).toBe(true)
     expect(allowed(profile, 'file-write-data', `${project}/src/a.ts`)).toBe(true)
+  })
+})
+
+describe('seatbeltProfile: a wide folder under /private/tmp', () => {
+  const project = '/private/tmp/wide'
+  const added = `${project}/b`
+  const profile = seatbeltProfile({ ...base, project, wide: true, folders: [added] })
+
+  it('is read-only to commands, though /private/tmp is writable; a folder added in it is not', () => {
+    for (const op of ['file-write-data', 'file-write-create', 'file-write-unlink'])
+      expect(allowed(profile, op, `${project}/aws/credentials`)).toBe(false)
+    // In any letter case, as the disk folds it.
+    expect(allowed(profile, 'file-write-data', '/private/tmp/WIDE/x')).toBe(false)
+    expect(allowed(profile, 'file-write-data', '/private/tmp/scratch')).toBe(true)
+    expect(allowed(profile, 'file-write-data', `${added}/src/a.ts`)).toBe(true)
+    expect(allowed(profile, 'file-write-data', `${cache}/npm/x`)).toBe(true)
+    expect(allowed(profile, 'file-write-data', writableFile)).toBe(true)
+  })
+})
+
+describe('seatbeltProfile: a wide folder and added folders', () => {
+  const added = `${root}/code/b`
+  const target = `${home}/dotfiles/aws/credentials`
+  const wide = {
+    ...base,
+    project: home,
+    wide: true,
+    folders: [added],
+    hidden: [ssh, netrc, target],
+    gits: [`${added}/sub/.git`],
+  }
+  const profile = seatbeltProfile(wide)
+
+  it('a wide project is absent from the allow rule, and a credential link’s target in it stays unreadable', () => {
+    for (const path of [`${home}/notes.txt`, `${home}/.kube`, `${DATA}${home}/x`]) {
+      expect(allowed(profile, 'file-write-data', path)).toBe(false)
+      expect(allowed(profile, 'file-write-create', path)).toBe(false)
+    }
+    expect(allowed(profile, 'file-read-data', `${home}/notes.txt`)).toBe(true)
+    expect(allowed(profile, 'file-read-data', target)).toBe(false)
+    expect(allowed(profile, 'file-read-data', target.toUpperCase())).toBe(false)
+    // The temporary folders, the cache and the writable file still.
+    expect(allowed(profile, 'file-write-data', '/private/tmp/scratch')).toBe(true)
+    expect(allowed(profile, 'file-write-data', `${cache}/npm/x`)).toBe(true)
+    expect(allowed(profile, 'file-write-data', writableFile)).toBe(true)
+  })
+
+  it('an added folder is in the allow rule, its .git in the deny rule; plan mode makes it read-only', () => {
+    expect(allowed(profile, 'file-write-data', `${added}/src/a.ts`)).toBe(true)
+    for (const path of [
+      `${added}/.git/hooks/pre-commit`,
+      `${added}/.GIT/config`,
+      `${added}/sub/.git/config`,
+    ])
+      expect(allowed(profile, 'file-write-data', path)).toBe(false)
+    expect(allowed(profile, 'file-write-unlink', added)).toBe(false)
+    const plan = seatbeltProfile({ ...wide, readOnly: true })
+    expect(allowed(plan, 'file-write-data', `${added}/src/a.ts`)).toBe(false)
+    expect(allowed(plan, 'file-write-data', '/private/tmp/scratch')).toBe(true)
   })
 })

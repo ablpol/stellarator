@@ -8,24 +8,55 @@ says exactly what the sandbox does and does not protect.
 
 **Commands run in a sandbox** by default: bubblewrap on Linux (install `bubblewrap`; `nsenter` and `setsid`
 come with util-linux), Seatbelt on macOS (new: the tests pass on a Mac, nobody has used it day to day yet). `SECURITY.md` says exactly what is and is not protected.
-`--no-sandbox` turns it off, for throwaway containers and CI. In the interface (`stellarator` with no `-p`)
+Full access (`/permissions full`, `--mode full`, or the older `--no-sandbox`) turns it off: for throwaway containers
+and CI, or for a person who chooses it knowing that. In the interface (`stellarator` with no `-p`)
 what the sandbox refuses shows as a card for you to answer (`y` once, `a` always for this project where it
 is offered, `n` no, `tab` no and what to do instead; a key, or in plain mode a line, entered within 400 ms of the
 card is taken as typed ahead and does not answer it; plain mode's piped input answers a card at once, since you
-wrote it), and the status line says `sandbox on`, `sandbox off`
+wrote it), and the status line says the mode (`ask`, `auto` or `full access`) and `sandbox on`, `sandbox off`
 or `sandbox unavailable` (with a notice saying why, and what to install when the reason comes from bubblewrap;
 the next message tries to open it again). Every card names what it is about on a row of its own (`in <folder>`,
 `file <path>`, `host`, `repo`); the prefix "always" would remember and the files a `person_files` command may
 change are on rows of their own, and `ctrl+o` with a card prints the whole card. With `-p` no one is there to ask:
-`--allow <kinds>` allows a kind, and anything else is refused. `/sandbox` says the sandbox's state and lists
-every "always" you answered in this project (`network · github.com:443`, `command · pnpm add`, ...), its title
-starting "Enter forgets an answer."; enter on one forgets it, and its request asks again next time (plain mode: a numbered list).
+`--allow <kinds>` allows a kind, and anything else is refused. `/permissions` (or `/sandbox`) says the mode, whether
+this folder is trusted and the sandbox's state, and lists the folders you added and every "always" you answered in
+this project (`network · github.com:443`, `command · pnpm add`, ...), its title "Permissions · enter changes or
+forgets one"; enter on the mode switches Ask and Auto, on the folder trusts it or takes trust back, and on an
+answer forgets it, so its request asks again next time (plain mode: a numbered list). `/permissions ask`, `auto`
+or `full` sets the mode.
+
+## Modes
+
+**Ask** is the default: what the sandbox refuses shows a card. **Auto**: nothing asks. New sites are reached and
+the `.env` files of the start folder and the folders you added are read; what would leave the sandbox (a command
+outside it, a write outside the folders, a host on this machine) is refused and shown as a line in the transcript
+(`▲ auto refused · ...`), with what you can do instead. `shift+tab` switches between the two, never while a card or
+a list is open; a plain tab never changes the mode. Auto needs the sandbox and a folder you trust. **Full access**
+turns the sandbox off: it is entered only by name, `/permissions full` (a card you answer with `y` at this
+terminal) or `--mode full`, only in a folder you trust (with `-p` or piped input, a folder never answered is treated as trusted for that run), and lasts until you switch back or leave; it is never
+remembered. A switch counts from the next request, or for Full access from the next turn, and the status line shows
+the mode the running turn has. The interface starts in the mode you picked last, Ask or Auto; `-p` and piped input
+take theirs from `--mode` only. [SECURITY.md](../SECURITY.md#modes) says what each mode protects and what it does not.
+
+## Folders
+
+**Any folder.** Stellarator starts in any folder. In a wide folder (your home folder, one that holds it, one that
+holds a place where keys are kept, or one with more than 200 git repositories) commands can read the folder but
+not change it while the sandbox runs, each edit asks (Auto refuses it), and no command there can be remembered; the start says so.
+`/add-dir <folder>` (or `--add-dir`) lets commands and edits work in another folder, remembered for this folder
+(for the run alone with `-p` or piped input); `/permissions` lists and forgets them. The first start in a folder asks
+whether you trust it: "No" opens it in Ask without its `AGENTS.md`. [SECURITY.md](../SECURITY.md#folders-you-added)
+says which folders cannot be added.
+
+## From your other devices
+
+While the machine service runs, a session in an approved folder shows `remote on` in the status line, and a message sent from another device shows `from <device>` under it. A card can be answered on either side: the first answer wins. `--local` keeps a session off. Resuming a session the service holds says so, and says when it lets go. [machines.md](machines.md) says what a device can do.
 
 ## `/doctor`
 
 **`/doctor`, and `stellarator doctor`** when the interface cannot start, print one line per check, `✓` or `▲`
 with its fix: the version and runtime, whether the sandbox can run (and the install and AppArmor steps when it
-cannot), the key for the model in use (by its variable's name; a value is never printed), the address (its origin and path
+cannot), the key for the model in use, found as a run finds it (by its variable's name, or where a saved one is kept; a value is never printed), the address (its origin and path
 only: a user, a password, a query or a fragment is left out, and a key in use is masked), the Polytrope sign-in, whether this project's sessions folder is private, git,
 the clipboard tools for `ctrl+v` and `/copy` (these two counted only in the system's folders, where Stellarator
 runs them from), colours, whether the terminal said its background, shift+enter
@@ -91,9 +122,10 @@ names the jobs of the original that still run: the fork can stop them, but not r
 the session and shows after the model on the status line. `alt+p` opens `/model` over what you are typing.
 The model picker lists Polytrope's models (when signed in), Anthropic's, the model in use, then the models this
 folder's sessions used; an openai-chat one only at the address in use, since its key goes there. A provider it
-cannot reach says what to set: `/login` for Polytrope, `ANTHROPIC_API_KEY`, or `--base-url` for openai-chat;
-enter on Polytrope's row, not signed in, starts the sign-in. A sign-in moves a model that cannot run to
-`polytrope/anthropic/claude-haiku-5.5`, and a first start with no key and no sign-in opens `/login` by itself.
+cannot reach shows as "not set up: enter adds a key" for a key route, and enter on it opens the key field;
+enter on Polytrope's row, not signed in, starts the sign-in. A sign-in moves a
+model that cannot run to `polytrope/anthropic/claude-haiku-5.5`, and the first start opens the first run, which
+asks how to run models, then a model, a theme and a mode, instead of `/login`.
 Each provider's address stays with it: a key is never sent to another provider's address.
 
 ## Rewind
@@ -133,8 +165,9 @@ outside the agent's edits has no earlier copy, and says so.
 
 **A new line in the input:** `alt+enter`, `ctrl+j`, or `\` then enter, in any terminal. `shift+enter` too in a
 terminal that answers the kitty keyboard protocol's query (kitty, Ghostty, foot, and others where it is on): the
-interface asks at start, turns on only its disambiguated keys, and puts the terminal back on the way out and
-around `ctrl+g`'s editor. Plain mode asks nothing.
+interface asks as it starts, so the answer has until it has loaded to come (over ssh it can take a while), turns
+on only its disambiguated keys, and puts the terminal back on the way out and around `ctrl+g`'s editor. Plain
+mode asks nothing.
 
 ## Your uncommitted work
 

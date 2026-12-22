@@ -27,9 +27,14 @@ import { LOST_TOOL_OUTPUT, type Logger, runLoop } from '../../src/engine/index.j
 import { SYSTEM_DIRS, systemProgram } from '../../src/safety/sandbox.js'
 import {
   forkSession,
+  hadSessionsBefore,
   listSessions,
+  lockHolder,
   machineOf,
   openSession,
+  projectDir,
+  readMeta,
+  readSaved,
   type Session,
   startOf,
 } from '../../src/session/session.js'
@@ -95,7 +100,7 @@ test('two saves at once do not interleave: the last one called is what stays', a
   ])
   const again = await openSession({ home, cwd, resume: session.id })
   expect(again.state.messages).toBe('second')
-  expect((await readdir(session.dir)).sort()).toEqual(['files', 'state.json'])
+  expect((await readdir(session.dir)).sort()).toEqual(['files', 'meta.json', 'state.json'])
 })
 
 test('a save whose rename fails rejects naming the path and keeps the earlier state.json', async () => {
@@ -270,6 +275,7 @@ test('the model round-trips, and a folder from before meta.json resumes with no 
   expect(JSON.parse(await readFile(meta, 'utf8'))).toEqual({
     model: 'anthropic/claude-haiku-5-5',
     cwd,
+    since: 2,
   })
   expect((await openSession({ home, cwd, resume: session.id })).model).toBe(
     'anthropic/claude-haiku-5-5',
@@ -277,6 +283,7 @@ test('the model round-trips, and a folder from before meta.json resumes with no 
   // A folder the first piece wrote: state and events only.
   const old = await openSession({ home, cwd })
   await old.save({ ...old.state, messages: [{ role: 'user', content: 'hi' }] })
+  await rm(join(old.dir, 'meta.json'))
   const again = await openSession({ home, cwd, resume: old.id })
   expect(again.model).toBeUndefined()
   expect(again.turn).toBe(0)
@@ -2165,3 +2172,173 @@ test('an undo through a snapshot line with no mode keeps the mode the file has n
     expect(await readFile(file, 'utf8')).toBe('by the agent')
     expect((await stat(file)).mode & 0o777).toBe(0o755)
   }))
+
+test('a new session carries the mark and an old one does not', async () => {
+  const meta = async (dir: string) => JSON.parse(await readFile(join(dir, 'meta.json'), 'utf8'))
+  expect(await hadSessionsBefore(home, cwd)).toBe(false)
+  const session = await openSession({ home, cwd })
+  expect(await meta(session.dir)).toEqual({ cwd, since: 2 })
+  // A later write to meta.json keeps it.
+  await session.setModel('anthropic/claude-haiku-5-5')
+  expect((await meta(session.dir)).since).toBe(2)
+  const fork = await forkSession({ home, cwd, from: session })
+  expect((await meta(fork.dir)).since).toBe(2)
+  expect(await hadSessionsBefore(home, cwd)).toBe(false)
+  await session.close()
+  await fork.close()
+  // A session from before this version: a meta.json without the mark, or none at all beside its conversation.
+  await writeFile(join(session.dir, 'meta.json'), JSON.stringify({ cwd }))
+  expect(await hadSessionsBefore(home, cwd)).toBe(true)
+  await rm(join(session.dir, 'meta.json'))
+  await writeFile(join(session.dir, 'state.json'), '{}')
+  expect(await hadSessionsBefore(home, cwd)).toBe(true)
+  // Another folder's sessions say nothing about this one.
+  expect(await hadSessionsBefore(home, '/work/other')).toBe(false)
+})
+
+test('a session folder a crash left with nothing in it is not one from before', async () => {
+  // Made, then the process ended before its meta.json was written: nothing says it is old, so it is not.
+  const project = projectDir(home, cwd)
+  await mkdir(join(project, '20261211-000000-abcd'), { recursive: true })
+  expect(await hadSessionsBefore(home, cwd)).toBe(false)
+  // A session from before this version holds its conversation.
+  await writeFile(join(project, '20261211-000000-abcd', 'state.json'), '{}')
+  expect(await hadSessionsBefore(home, cwd)).toBe(true)
+})
+
+test('instructions are replaced only when asked to', async () => {
+  const session = await openSession({ home, cwd })
+  await session.setInstructions('Be brief.')
+  await expect(session.setInstructions('Be long.')).rejects.toThrow(/instructions/)
+  await session.setInstructions('Be long.', { replace: true })
+  expect(session.instructions).toBe('Be long.')
+  expect(await readFile(join(session.dir, 'instructions.txt'), 'utf8')).toBe('Be long.')
+})
+
+/** A child process holding session `id` (or a new one) the way `served` says; it lets go when its stdin ends. */
+async function holding(o: {
+  served?: true
+}): Promise<{ id: string; pid: number; stop(): Promise<void> }> {
+  const module = new URL('../../src/session/session.ts', import.meta.url).href
+  const child = spawn(
+    process.execPath,
+    [
+      '--import',
+      'tsx',
+      '--input-type=module',
+      '-e',
+      `const { openSession } = await import(${JSON.stringify(module)})
+       const s = await openSession({ home: ${JSON.stringify(home)}, cwd: ${JSON.stringify(cwd)}, ...${JSON.stringify(o)} })
+       console.log(s.id)
+       process.stdin.resume()
+       process.stdin.on('end', () => process.exit(0))`,
+    ],
+    { cwd: process.cwd() },
+  )
+  const id = await new Promise<string>((done, failed) => {
+    let out = ''
+    child.stdout.on('data', (chunk) => {
+      out += chunk
+      if (out.includes('\n')) done(out.trim())
+    })
+    child.on('close', () => failed(new Error('the holder ended early')))
+  })
+  return {
+    id,
+    pid: child.pid as number,
+    stop: () =>
+      new Promise((done) => {
+        child.on('close', () => done())
+        child.kill('SIGKILL')
+      }),
+  }
+}
+
+test('a lock held by a service-started process says so, with its pid', async () => {
+  const held = await holding({ served: true })
+  try {
+    expect(await holderOf(`${projectDir(home, cwd)}/${held.id}.lock`)).toMatchObject({
+      pid: held.pid,
+      served: true,
+    })
+    await expect(openSession({ home, cwd, resume: held.id })).rejects.toThrow(
+      `Session ${held.id} is held by the machine service for remote access (process ${held.pid}). It lets go ten minutes after its work ends. To take it now, stop it from your other device, or run: kill ${held.pid}`,
+    )
+  } finally {
+    await held.stop()
+  }
+})
+
+test("a lock held by an ordinary process keeps today's message", async () => {
+  const held = await holding({})
+  try {
+    await expect(openSession({ home, cwd, resume: held.id })).rejects.toThrow(
+      `Session ${held.id} is in use by process ${held.pid}. Close it there, or start a new session.`,
+    )
+  } finally {
+    await held.stop()
+  }
+})
+
+test('lockHolder names a live holder and not a stale one', async () => {
+  const held = await holding({ served: true })
+  const lock = `${projectDir(home, cwd)}/${held.id}.lock`
+  expect(await lockHolder({ home, cwd, id: held.id })).toMatchObject({
+    pid: held.pid,
+    served: true,
+  })
+  const before = await readFile(lock, 'utf8')
+  await held.stop()
+  expect(await lockHolder({ home, cwd, id: held.id })).toBeNull()
+  // It changes nothing on disk: the stale lock is still there, and a session with no lock is free.
+  expect(await readFile(lock, 'utf8')).toBe(before)
+  expect(await lockHolder({ home, cwd, id: 'nosuchsession' })).toBeNull()
+})
+
+test('local is written at start and survives a resume without the flag', async () => {
+  const session = await openSession({ home, cwd, local: true })
+  expect((await readMeta(session.dir))?.local).toBe(true)
+  expect(session.meta.local).toBe(true)
+  await session.setModel('anthropic/claude-haiku-5-5')
+  expect(session.meta.local).toBe(true)
+  await session.close()
+  const again = await openSession({ home, cwd, resume: session.id })
+  expect(again.meta.local).toBe(true)
+  await again.close()
+  expect((await readMeta(session.dir))?.local).toBe(true)
+  // A session made without it becomes local when a --local process takes it up, and stays so.
+  const plain = await openSession({ home, cwd })
+  expect((await readMeta(plain.dir))?.local).toBeUndefined()
+  await plain.close()
+  const taken = await openSession({ home, cwd, resume: plain.id, local: true })
+  await taken.close()
+  expect((await readMeta(plain.dir))?.local).toBe(true)
+  expect(
+    new Set((await listSessions({ home, cwd })).filter((s) => s.local).map((s) => s.id)),
+  ).toEqual(new Set([session.id, plain.id]))
+})
+
+test('a fork of a local session is local', async () => {
+  const parent = await openSession({ home, cwd, local: true })
+  const fork = await forkSession({ home, cwd, from: parent })
+  expect((await readMeta(fork.dir))?.local).toBe(true)
+  // A fork made by a --local process is local whatever its parent was.
+  const plain = await openSession({ home, cwd })
+  const made = await forkSession({ home, cwd, from: plain, local: true })
+  expect((await readMeta(made.dir))?.local).toBe(true)
+  const free = await forkSession({ home, cwd, from: plain })
+  expect((await readMeta(free.dir))?.local).toBeUndefined()
+})
+
+test('readSaved reads a session in use without touching its lock', async () => {
+  const session = await openSession({ home, cwd })
+  expect(await readSaved(session.dir)).toBeNull()
+  const state = { ...session.state, messages: [{ role: 'user', content: 'hi' }] }
+  await session.save(state)
+  const lock = `${session.dir}.lock`
+  const before = await readFile(lock, 'utf8')
+  expect(await readSaved(session.dir)).toEqual(state)
+  expect(await readFile(lock, 'utf8')).toBe(before)
+  await writeFile(join(session.dir, 'state.json'), '{')
+  await expect(readSaved(session.dir)).rejects.toThrow('Could not read')
+})

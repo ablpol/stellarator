@@ -13,8 +13,9 @@ import {
   statSync,
   writeSync,
 } from 'node:fs'
-import { join } from 'node:path'
+import { dirname, join } from 'node:path'
 import { stellaratorHome } from '../prompt.js'
+import { writableOf } from '../safety/programs.js'
 import { outsideEnv } from '../safety/sandbox.js'
 import { childEnv } from '../tools/env.js'
 
@@ -57,7 +58,7 @@ export function spawnRunner(timeoutMs = KEYCHAIN_TIMEOUT_MS): Runner {
       // Run outside the sandbox: no secret in its environment, and no PATH folder a sandboxed command can write.
       const child = spawn(cmd, args, {
         stdio: ['pipe', 'pipe', 'pipe'],
-        env: outsideEnv(childEnv(process.env), process.cwd()),
+        env: outsideEnv(childEnv(process.env), writableOf(process.cwd())),
       })
       const timer = setTimeout(() => {
         child.kill('SIGKILL')
@@ -76,6 +77,188 @@ export function spawnRunner(timeoutMs = KEYCHAIN_TIMEOUT_MS): Runner {
       child.stdin.on('error', () => {})
       child.stdin.end(stdin ?? '')
     })
+}
+
+/** What the keychain calls need: the platform, `secret-tool`'s path (Linux), and the runner. */
+interface Keychain {
+  platform: NodeJS.Platform
+  secretTool: string
+  run: Runner
+  /** Whether a keychain is tried at all (`STELLARATOR_KEYCHAIN=off`, or none on this system). */
+  on: boolean
+}
+
+function keychainOf(o: {
+  platform?: NodeJS.Platform
+  run?: Runner
+  env?: NodeJS.ProcessEnv
+  exists?: (path: string) => boolean
+}): Keychain {
+  const platform = o.platform ?? process.platform
+  const env = o.env ?? process.env
+  // The keychain helpers are taken from the system's own folders, never through PATH, which a
+  // planted program earlier on it would turn into a reader of every new token.
+  const secretTool =
+    platform === 'linux'
+      ? (['/usr/bin/secret-tool', '/bin/secret-tool'].find(o.exists ?? existsSync) ?? '')
+      : ''
+  return {
+    platform,
+    secretTool,
+    run: o.run ?? spawnRunner(),
+    on: env.STELLARATOR_KEYCHAIN !== 'off' && (platform === 'darwin' || secretTool !== ''),
+  }
+}
+
+/** A keychain command that fails, is missing or hangs is "no keychain", never an error. */
+const attempt = async (
+  k: Keychain,
+  cmd: string,
+  args: string[],
+  stdin?: string,
+): Promise<{ code: number; stdout: string; stderr?: string }> => {
+  try {
+    return await k.run(cmd, args, stdin)
+  } catch {
+    return { code: 1, stdout: '', stderr: 'the runner failed' }
+  }
+}
+
+/**
+ * Whether the keychain holds no entry for `acct`, after a lookup or clear (`r`) did not return
+ * one. `security` exits 44 for none. `secret-tool` exits 1 and says nothing both for none and for
+ * a locked item, so on Linux `search`, which lists a locked item without unlocking it, decides:
+ * printing nothing (exit 0), there is none; listing it, it is there, locked; failing itself (no
+ * D-Bus, no secret service, no program), there is no keychain to hold one. A timeout (124),
+ * likely an unlock prompt waiting, is never "none".
+ */
+const none = async (k: Keychain, acct: string, r: { code: number }) => {
+  if (k.platform === 'darwin') return r.code === 44
+  if (r.code === 124) return false
+  const s = await attempt(k, k.secretTool, ['search', 'service', 'stellarator', 'account', acct])
+  return s.code === 0 ? s.stdout.trim() === '' : s.code !== 124
+}
+const quote = (s: string) => `"${s.replace(/[\\"]/g, '\\$&').replace(/[\r\n]/g, ' ')}"`
+
+/** Writes one line of text under `acct`; it travels on stdin only. */
+const keychainPut = (k: Keychain, acct: string, label: string, text: string) =>
+  k.platform === 'darwin'
+    ? attempt(
+        k,
+        SECURITY,
+        ['-i'],
+        `add-generic-password -U -s stellarator -a ${quote(acct)} -w ${quote(text)}\n`,
+      )
+    : attempt(
+        k,
+        k.secretTool,
+        ['store', '--label', label, 'service', 'stellarator', 'account', acct],
+        text,
+      )
+
+/** The raw value under `acct`, null when there is none, `unreadable` when the keychain did not answer. */
+const keychainGet = async (k: Keychain, acct: string): Promise<string | null | 'unreadable'> => {
+  const r =
+    k.platform === 'darwin'
+      ? await attempt(k, SECURITY, ['find-generic-password', '-s', 'stellarator', '-a', acct, '-w'])
+      : await attempt(k, k.secretTool, ['lookup', 'service', 'stellarator', 'account', acct])
+  if (r.code === 0) return r.stdout.replace(/\r?\n$/, '')
+  return (await none(k, acct, r)) ? null : 'unreadable'
+}
+
+/** Whether the entry is gone: deleted, or there was none. */
+const keychainRemove = async (k: Keychain, acct: string): Promise<boolean> => {
+  if (k.platform === 'darwin') {
+    const r = await attempt(k, SECURITY, [
+      'delete-generic-password',
+      '-s',
+      'stellarator',
+      '-a',
+      acct,
+    ])
+    return r.code === 0 || (await none(k, acct, r))
+  }
+  // `clear` exits 0 or 1 whether or not it deleted anything: the entry is gone when none is found.
+  const r = await attempt(k, k.secretTool, ['clear', 'service', 'stellarator', 'account', acct])
+  return none(k, acct, r.code === 0 ? { code: 1, stdout: '' } : r)
+}
+
+/** The keychain holds the slot and cannot be read now (locked, or the unlock prompt left waiting). */
+export class SecretUnreadable extends Error {}
+
+/**
+ * One line of secret text kept as the sign-in token is: in the keychain under `account`, else in the
+ * 0600 `file`. `save` reads the keychain back and falls back to the file on any failure (a locked
+ * keychain, no secret service, a line it cut); it throws only when the file fails too. `load` reads
+ * the file first (it exists only when the keychain did not take the latest save), then the keychain.
+ */
+export function secretSlot(o: {
+  account: string
+  file: string
+  platform?: NodeJS.Platform
+  run?: Runner
+  env?: NodeJS.ProcessEnv
+  exists?: (path: string) => boolean
+  /** Whether the text in `file` is this slot's. Another slot's text is neither read, replaced nor removed. */
+  mine?: (text: string) => boolean
+}) {
+  const k = keychainOf(o)
+  const label = 'Stellarator'
+  const readFileText = (): string | undefined => {
+    try {
+      return readFileSync(o.file, 'utf8')
+    } catch (e) {
+      if ((e as NodeJS.ErrnoException).code === 'ENOENT') return undefined
+      throw e
+    }
+  }
+  const ours = (text: string | undefined) => text === undefined || (o.mine?.(text) ?? true)
+  const dropFile = () => {
+    if (ours(readFileText())) rmSync(o.file, { force: true })
+  }
+  return {
+    async load(): Promise<string | undefined> {
+      const text = readFileText()
+      if (text !== undefined && ours(text)) return text
+      if (!k.on) return undefined
+      const v = await keychainGet(k, o.account)
+      if (v === 'unreadable') throw new SecretUnreadable('the keychain cannot be read now')
+      return v || undefined
+    },
+    async save(text: string): Promise<void> {
+      if (k.on) {
+        const r = await keychainPut(k, o.account, label, text)
+        if (r.code === 0 && (await keychainGet(k, o.account)) === text) {
+          dropFile()
+          return
+        }
+      }
+      if (!ours(readFileText()))
+        throw new Error('the file holds another slot, which a save must not replace')
+      mkdirSync(dirname(o.file), { recursive: true, mode: 0o700 })
+      const tmp = `${o.file}.${process.pid}.tmp`
+      try {
+        const fd = openSync(tmp, 'wx', 0o600)
+        try {
+          writeSync(fd, text)
+          fsyncSync(fd)
+        } finally {
+          closeSync(fd)
+        }
+        renameSync(tmp, o.file)
+      } catch (e) {
+        rmSync(tmp, { force: true })
+        throw e
+      }
+      // An older keychain entry must not outlive the file; its failure is not this save's.
+      if (k.on) await keychainRemove(k, o.account)
+    },
+    async remove(): Promise<void> {
+      dropFile()
+      if (k.on && !(await keychainRemove(k, o.account)))
+        throw new Error('the keychain entry could not be removed')
+    },
+  }
 }
 
 const isCredential = (v: unknown): v is Credential => {
@@ -176,23 +359,17 @@ export function credentialStore(
     exists?: (path: string) => boolean
   } = {},
 ) {
-  const platform = o.platform ?? process.platform
-  const run = o.run ?? spawnRunner()
-  const env = o.env ?? process.env
-  // The keychain helpers are taken from the system's own folders, never through PATH, which a
-  // planted program earlier on it would turn into a reader of every new token.
-  const secretTool =
-    platform === 'linux'
-      ? (['/usr/bin/secret-tool', '/bin/secret-tool'].find(o.exists ?? existsSync) ?? '')
-      : ''
-  const keychain =
-    env.STELLARATOR_KEYCHAIN !== 'off' && (platform === 'darwin' || secretTool !== '')
+  const kc = keychainOf(o)
+  const platform = kc.platform
+  const secretTool = kc.secretTool
+  const keychain = kc.on
   const home = () => o.home ?? stellaratorHome()
   const file = () => join(home(), 'auth', 'credentials.json')
   const legacy = () => join(home(), 'credentials.json')
   const account = (server: string) => `polytrope:${server}`
+  const routeAccount = (id: string) => `route:${id}`
 
-  const parse = (path: string): Record<string, Credential> => {
+  const parse = (path: string): Record<string, unknown> => {
     try {
       const v = JSON.parse(readFileSync(path, 'utf8'))
       return typeof v === 'object' && v !== null && !Array.isArray(v) ? v : {}
@@ -208,7 +385,7 @@ export function credentialStore(
   const readFile = () => (existsSync(file()) ? parse(file()) : parse(legacy()))
   /** The temporary copies a crash left, in auth/ and by the old name in home, with what they hold. */
   const strays = () => {
-    const found: { path: string; held: Record<string, Credential> }[] = []
+    const found: { path: string; held: Record<string, unknown> }[] = []
     for (const d of [join(home(), 'auth'), home()]) {
       let names: string[] = []
       try {
@@ -232,7 +409,7 @@ export function credentialStore(
     return left
   }
   /** Writes every entry to auth/'s file, then deletes an old `<home>/credentials.json`, best effort. */
-  const writeFile = (all: Record<string, Credential>) => {
+  const writeFile = (all: Record<string, unknown>) => {
     const tmp = join(authFolder(home()), `credentials.json.${process.pid}.tmp`)
     try {
       const fd = openSync(tmp, 'wx', 0o600)
@@ -252,6 +429,20 @@ export function credentialStore(
       rmSync(legacy(), { force: true })
     } catch {}
   }
+  /** The route keys a file's entries hold, under `routes`. */
+  const routesOf = (held: Record<string, unknown>): Record<string, string> => {
+    const r = held.routes
+    if (typeof r !== 'object' || r === null || Array.isArray(r)) return {}
+    return Object.fromEntries(
+      Object.entries(r).filter((e): e is [string, string] => typeof e[1] === 'string'),
+    )
+  }
+  const dropRouteFromFile = (id: string) => {
+    const all = readFile()
+    const { [id]: _gone, ...rest } = routesOf(all)
+    if (!Object.hasOwn(routesOf(all), id) && !existsSync(legacy())) return
+    writeFile({ ...all, routes: rest })
+  }
   const dropFromFile = (server: string) => {
     const all = readFile()
     // An old file still there is moved (or deleted) by this write.
@@ -259,58 +450,10 @@ export function credentialStore(
     delete all[server]
     writeFile(all)
   }
-  /** A keychain command that fails, is missing or hangs is "no keychain", never an error. */
-  const attempt = async (
-    cmd: string,
-    args: string[],
-    stdin?: string,
-  ): Promise<{ code: number; stdout: string; stderr?: string }> => {
-    try {
-      return await run(cmd, args, stdin)
-    } catch {
-      return { code: 1, stdout: '', stderr: 'the runner failed' }
-    }
-  }
-  /**
-   * Whether the keychain holds no entry for `acct`, after a lookup or clear (`r`) did not return
-   * one. `security` exits 44 for none. `secret-tool` exits 1 and says nothing both for none and for
-   * a locked item, so on Linux `search`, which lists a locked item without unlocking it, decides:
-   * printing nothing (exit 0), there is none; listing it, it is there, locked; failing itself (no
-   * D-Bus, no secret service, no program), there is no keychain to hold one. A timeout (124),
-   * likely an unlock prompt waiting, is never "none".
-   */
-  const none = async (acct: string, r: { code: number }) => {
-    if (platform === 'darwin') return r.code === 44
-    if (r.code === 124) return false
-    const s = await attempt(secretTool, ['search', 'service', 'stellarator', 'account', acct])
-    return s.code === 0 ? s.stdout.trim() === '' : s.code !== 124
-  }
-  const quote = (s: string) => `"${s.replace(/[\\"]/g, '\\$&').replace(/[\r\n]/g, ' ')}"`
-
   const keychainSave = async (server: string, c: Credential): Promise<boolean> => {
     const value = encode(c)
     if (value === null) return false
-    const acct = account(server)
-    const r =
-      platform === 'darwin'
-        ? await attempt(
-            SECURITY,
-            ['-i'],
-            `add-generic-password -U -s stellarator -a ${quote(acct)} -w ${quote(value)}\n`,
-          )
-        : await attempt(
-            secretTool,
-            [
-              'store',
-              '--label',
-              'Stellarator (Polytrope)',
-              'service',
-              'stellarator',
-              'account',
-              acct,
-            ],
-            value,
-          )
+    const r = await keychainPut(kc, account(server), 'Stellarator (Polytrope)', value)
     if (r.code !== 0) return false
     // A write only counts once it reads back as the same credential (`security -i` can exit 0 on a failure).
     const back = await keychainLoad(server)
@@ -323,32 +466,9 @@ export function credentialStore(
   }
   /** The entry, null when there is none, `unreadable` when the keychain did not answer. */
   const keychainLoad = async (server: string): Promise<Credential | null | 'unreadable'> => {
-    const acct = account(server)
-    const r =
-      platform === 'darwin'
-        ? await attempt(SECURITY, ['find-generic-password', '-s', 'stellarator', '-a', acct, '-w'])
-        : await attempt(secretTool, ['lookup', 'service', 'stellarator', 'account', acct])
-    if (r.code === 0) return decode(r.stdout)
-    return (await none(acct, r)) ? null : 'unreadable'
+    const v = await keychainGet(kc, account(server))
+    return v === null || v === 'unreadable' ? v : decode(v)
   }
-  /** Whether the entry is gone: deleted, or there was none. */
-  const keychainRemove = async (server: string): Promise<boolean> => {
-    const acct = account(server)
-    if (platform === 'darwin') {
-      const r = await attempt(SECURITY, [
-        'delete-generic-password',
-        '-s',
-        'stellarator',
-        '-a',
-        acct,
-      ])
-      return r.code === 0 || (await none(acct, r))
-    }
-    // `clear` exits 0 or 1 whether or not it deleted anything: the entry is gone when none is found.
-    const r = await attempt(secretTool, ['clear', 'service', 'stellarator', 'account', acct])
-    return none(acct, r.code === 0 ? { code: 1, stdout: '' } : r)
-  }
-
   return {
     /** Where the credentials are kept when there is no keychain. */
     file,
@@ -411,7 +531,7 @@ export function credentialStore(
       }
       // The file first: if it cannot be written, the previous keychain entry is still there.
       writeFile({ ...readFile(), [server]: c })
-      if (keychain && !(await keychainRemove(server))) return 'file and keychain'
+      if (keychain && !(await keychainRemove(kc, account(server)))) return 'file and keychain'
       return 'file'
     },
     /**
@@ -421,7 +541,7 @@ export function credentialStore(
      */
     async remove(server: string, o: { keychain?: boolean } = {}): Promise<string[]> {
       const left: string[] = []
-      if (keychain && o.keychain !== false && !(await keychainRemove(server)))
+      if (keychain && o.keychain !== false && !(await keychainRemove(kc, account(server))))
         left.push('the keychain')
       try {
         dropFromFile(server)
@@ -435,5 +555,69 @@ export function credentialStore(
      * tokens are signed out; answers those it could not delete.
      */
     clearStrays,
+    /**
+     * The key kept for a route: the file's entry first (it exists only when the keychain did not hold
+     * the latest save), else the keychain's. `unreadable` when the keychain holds one it cannot read now.
+     */
+    async readRoute(id: string): Promise<string | null | 'unreadable'> {
+      const held = routesOf(readFile())
+      if (Object.hasOwn(held, id)) return held[id] as string
+      if (!keychain) return null
+      const v = await keychainGet(kc, routeAccount(id))
+      return v === null || v === 'unreadable' ? v : v || null
+    },
+    /**
+     * Keeps a route's key in the keychain, or in the 0600 file when there is no keychain. `locked`
+     * when the keychain answered but would not take it (a locked keyring, an unlock prompt left
+     * waiting): nothing is written anywhere.
+     */
+    async saveRoute(id: string, value: string): Promise<'keychain' | 'file' | 'locked'> {
+      if (keychain) {
+        const acct = routeAccount(id)
+        const r = await keychainPut(kc, acct, `Stellarator (${id})`, value)
+        if (r.code === 0 && (await keychainGet(kc, acct)) === value) {
+          dropRouteFromFile(id)
+          return 'keychain'
+        }
+        // `security` failing is the keychain refusing; `secret-tool` exits the same for a locked
+        // item, so its search (which lists a locked item) says whether a secret service answered.
+        const answered =
+          platform === 'darwin' ||
+          r.code === 124 ||
+          [0, 124].includes(
+            (await attempt(kc, secretTool, ['search', 'service', 'stellarator', 'account', acct]))
+              .code,
+          )
+        if (answered) {
+          // Nothing is kept on a refusal: take back an entry that was written but would not read back.
+          if (r.code === 0) await keychainRemove(kc, acct)
+          return 'locked'
+        }
+      }
+      const all = readFile()
+      writeFile({ ...all, routes: { ...routesOf(all), [id]: value } })
+      return 'file'
+    },
+    /**
+     * Forgets a route's key in the keychain and in the file. Answers where it could not be removed
+     * from (`the keychain`, the file's path); empty when it is gone.
+     */
+    async removeRoute(id: string): Promise<string[]> {
+      const left: string[] = []
+      if (keychain && !(await keychainRemove(kc, routeAccount(id)))) left.push('the keychain')
+      try {
+        dropRouteFromFile(id)
+      } catch {
+        left.push(file())
+      }
+      return left
+    },
+    /** Whether the file (not the keychain) holds this route's key. */
+    routeInFile: (id: string): boolean => Object.hasOwn(routesOf(readFile()), id),
+    /** Every route key the files hold, the legacy file and the temporary copies too, for redaction. */
+    routesInFiles: (): string[] =>
+      [parse(file()), parse(legacy()), ...strays().map((s) => s.held)].flatMap((held) =>
+        Object.values(routesOf(held)),
+      ),
   }
 }

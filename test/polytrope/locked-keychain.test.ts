@@ -1,3 +1,7 @@
+import { mkdtempSync, rmSync, writeFileSync } from 'node:fs'
+import { tmpdir } from 'node:os'
+import { join } from 'node:path'
+import { PassThrough } from 'node:stream'
 import { afterEach, beforeEach, expect, it, vi } from 'vitest'
 import { polytropeCommand } from '../../src/polytrope/commands'
 import type { Credential } from '../../src/polytrope/credentials'
@@ -7,6 +11,9 @@ import type { Credential } from '../../src/polytrope/credentials'
 const store = vi.hoisted(() => ({
   read: async (): Promise<unknown> => 'unreadable' as const,
   load: async (): Promise<unknown> => null,
+  readRoute: vi.fn(async (): Promise<unknown> => null),
+  saveRoute: vi.fn(async (): Promise<string> => 'file'),
+  removeRoute: vi.fn(async (): Promise<string[]> => []),
   found: vi.fn(
     async (): Promise<{ credentials: unknown[]; unreadable: boolean }> => ({
       credentials: [],
@@ -30,6 +37,9 @@ beforeEach(() => {
   store.remove.mockResolvedValue(['the keychain'])
   store.save.mockClear()
   store.found.mockReset()
+  store.readRoute.mockResolvedValue(null)
+  store.saveRoute.mockResolvedValue('file')
+  store.removeRoute.mockResolvedValue([])
   store.found.mockResolvedValue({ credentials: [], unreadable: true })
 })
 afterEach(() => vi.unstubAllGlobals())
@@ -169,4 +179,49 @@ it('logout that could not tell Polytrope and could not read the keychain says it
   expect(stderr).toBe(
     "Removed the token this machine could read without Polytrope being told, and kept the keychain's, which could not be read: unlock it and run stellarator logout again, or sign this device out in Settings, Devices.\n",
   )
+})
+
+it('logout names the keys the keychain did not answer for apart from those that are set up', async () => {
+  polytrope()
+  store.found.mockResolvedValue({ credentials: [], unreadable: false })
+  store.readRoute.mockResolvedValue('unreadable')
+  const { code, stderr } = await command(['logout'])
+  expect(code).toBe(0)
+  expect(stderr).toBe(
+    'Not signed in.\nThe keychain did not answer for Anthropic key, OpenAI key, OpenRouter key, Google Gemini key.\n',
+  )
+  expect(stderr).not.toContain('Still set up')
+  // One that answers is still set up, beside the ones that did not.
+  store.readRoute.mockImplementation(async (id: string) =>
+    id === 'openai' ? 'k'.repeat(20) : 'unreadable',
+  )
+  const mixed = await command(['logout'])
+  expect(mixed.stderr).toContain('Still set up: OpenAI key.\n')
+  expect(mixed.stderr).toContain('The keychain did not answer for Anthropic key, ')
+})
+
+it('login key says stellarator logout when the key could not be taken back out', async () => {
+  const dir = mkdtempSync(join(tmpdir(), 'stl-lock-'))
+  try {
+    writeFileSync(join(dir, 'config.json'), '{ broken')
+    store.removeRoute.mockResolvedValue(['the keychain'])
+    let stdout = ''
+    const code = await polytropeCommand(['login', 'key', 'anthropic'], {
+      env: { STELLARATOR_HOME: dir },
+      out: (t) => {
+        stdout += t
+      },
+      err: () => {},
+      stdin: Object.assign(new PassThrough(), {}).end(
+        `sk-ant-${'x'.repeat(30)}\n`,
+      ) as unknown as PassThrough,
+      fetch: (async () =>
+        Response.json({ data: [{ id: 'm' }], has_more: false })) as unknown as typeof fetch,
+    })
+    expect(code).toBe(1)
+    expect(stdout).toContain('It is still stored: run stellarator logout anthropic to remove it.')
+    expect(stdout).not.toContain('/logout anthropic to remove it before')
+  } finally {
+    rmSync(dir, { recursive: true, force: true })
+  }
 })

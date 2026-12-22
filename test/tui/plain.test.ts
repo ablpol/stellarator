@@ -7,10 +7,10 @@ import { PassThrough } from 'node:stream'
 import { expect, test, vi } from 'vitest'
 import { askWhileBusy, type Send } from '../../src/providers/shared.js'
 import type { AskRequest } from '../../src/safety/ask.js'
-import { openContainment } from '../../src/safety/containment.js'
+import { type Containment, openContainment } from '../../src/safety/containment.js'
 import { openSession } from '../../src/session/session.js'
 import { plainItem, runPlain } from '../../src/tui/plain.js'
-import { createStore, type Store } from '../../src/tui/store.js'
+import { createStore, type State, type Store } from '../../src/tui/store.js'
 import { call, home, reply, scripted, stores, waitFor, withTempFolders, work } from './helpers.js'
 
 // Plain mode driven by lines written into a stream, against a store whose provider streams
@@ -391,6 +391,38 @@ test('a line left ending in a backslash at the end of input is still sent', asyn
   expect(plain.out()).toContain('Got it.')
 })
 
+test('shows from iPhone on a remote message, and remote on while reachable', async () => {
+  const store = await makeStore(scripted([[reply('Done.')]]).send)
+  const plain = plainOn(store, true)
+  store.reachable(true)
+  expect(plain.out()).toContain('Remote on.')
+  expect(store.submitRemote('iPhone', 'hello there')).toBe(true)
+  await waitFor(store, (s) => !s.busy && s.items.some((i) => i.kind === 'receipt'))
+  expect(plain.out()).toContain('from iPhone: hello there')
+  expect(plain.out()).toContain('Done.')
+  store.reachable(true)
+  expect(plain.out().split('Remote on.')).toHaveLength(2)
+  store.reachable(false)
+  expect(plain.out()).toContain('Remote off.')
+  plain.input.end()
+  await plain.done
+})
+
+test('a line typed like a remote message is still printed back as from that device', async () => {
+  const { send } = scripted([[reply('One.')], [reply('Two.')]])
+  const store = await makeStore(send)
+  const plain = plainOn(store, true)
+  plain.input.write('same words\n')
+  await waitFor(store, (s) => s.items.some((i) => i.kind === 'receipt'))
+  store.submitRemote('iPhone', 'same words')
+  await waitFor(store, (s) => s.items.filter((i) => i.kind === 'receipt').length === 2)
+  // The typed line is on screen already; the one from afar is not, and is printed whole.
+  expect(plain.out()).not.toContain('you: same words')
+  expect(plain.out()).toContain('from iPhone: same words')
+  plain.input.end()
+  await plain.done
+})
+
 test('a card is a question answered on the next line; a wrong answer asks again', async () => {
   const store = await makeStore(scripted([]).send)
   const plain = plainOn(store)
@@ -497,8 +529,8 @@ test("the real agent's request asks in plain mode's own form: y writes outside t
   }
 })
 
-test('/sandbox is a numbered list of what is remembered; a number forgets it', async () => {
-  const held = { hosts: ['github.com:443'], commands: [], writes: [], reads: [] }
+test('/permissions is a numbered list, what is remembered after the mode, the folder and the sandbox; a number forgets it', async () => {
+  const held = { hosts: ['github.com:443'], commands: [], writes: [], reads: [], folders: [] }
   const forgotten: string[] = []
   const store = createStore({
     version: '0.1.0',
@@ -510,6 +542,9 @@ test('/sandbox is a numbered list of what is remembered; a number forgets it', a
     secrets: () => [],
     contain: async () => ({
       sandbox: { platform: 'bwrap' },
+      folder: {},
+      folders: () => [],
+      addFolder: async () => '',
       turn: () => {
         throw new Error('no turn in this test')
       },
@@ -522,13 +557,15 @@ test('/sandbox is a numbered list of what is remembered; a number forgets it', a
   })
   stores.push(store)
   const plain = plainOn(store, true)
-  plain.input.write('/sandbox\n')
+  plain.input.write('/permissions\n')
   await waitFor(store, (s) => s.picker)
-  expect(plain.out()).toContain('Enter forgets an answer. Sandbox on')
   expect(plain.out()).toContain(
-    'and the hosts below.\n1. network · github.com:443\nType a number, or nothing to close: ',
+    'Permissions · enter changes or forgets one\n1. Mode (ask · shift+tab switches · Full access: /permissions full)\n',
   )
-  plain.input.write('1\n')
+  expect(plain.out()).toContain(
+    '.git read-only)\n4. network ·  github.com:443\nType a number, or nothing to close: ',
+  )
+  plain.input.write('4\n')
   await waitFor(store, (s) =>
     s.items.some((i) => i.kind === 'notice' && i.text.startsWith('Forgot')),
   )
@@ -548,6 +585,38 @@ test('a picker is numbered rows answered with a number', async () => {
   )
   plain.input.write('2\n')
   await waitFor(store, (s) => s.theme === 'day')
+  plain.input.end()
+  await plain.done
+})
+
+test('a row’s detail of more than one line is printed indented under its row', async () => {
+  // A sandbox that runs, so /config's Mode at start offers Auto, whose detail has two lines.
+  const store = createStore({
+    version: '0.1.0',
+    home,
+    cwd: work,
+    session: await openSession({ home, cwd: work }),
+    model: 'anthropic/claude-haiku-5-5',
+    sendFor: () => scripted([]).send,
+    secrets: () => [],
+    contain: async () =>
+      ({
+        sandbox: { platform: 'bwrap' },
+        folder: {},
+        folders: () => [],
+        close: async () => {},
+      }) as unknown as Containment,
+  })
+  stores.push(store)
+  const plain = plainOn(store)
+  plain.input.write('/config\n')
+  await waitFor(store, (s) => s.picker?.kind === 'config')
+  plain.input.write('4\n')
+  await waitFor(store, (s) => s.picker?.kind === 'mode')
+  await new Promise((resolve) => setTimeout(resolve, 20))
+  expect(plain.out()).toContain(
+    "How much may it do without asking?\n1. Ask (Work inside this folder runs. Anything that steps outside asks first.)\n2. Auto (Nothing asks. It reaches any site and reads this folder's .env files.\n   It never leaves the sandbox: what would is refused and shown to you.)\nType a number, or nothing to close: ",
+  )
   plain.input.end()
   await plain.done
 })
@@ -740,4 +809,190 @@ test('piped /review at the end of the input still runs: the git it runs first is
   await plain.done
   expect(JSON.stringify(bodies[0]?.input)).toContain('a.txt')
   expect(plain.out()).toContain('No findings.')
+})
+
+test('plain mode never reads a key into a picker: it prints the line and closes the picker', async () => {
+  const real = await makeStore(scripted([]).send)
+  const handler = vi.fn(async () => {})
+  // A picker with a field, as a later command will open it, on the real store's own ctx-less path.
+  const listeners = new Set<() => void>()
+  let picker: State['picker'] = null
+  const store: Store = {
+    ...real,
+    get: () => ({ ...real.get(), picker }),
+    subscribe: (listener) => {
+      listeners.add(listener)
+      const stop = real.subscribe(listener)
+      return () => {
+        listeners.delete(listener)
+        stop()
+      }
+    },
+    pick: (id) => {
+      picker = null
+      for (const listener of listeners) listener()
+      if (id !== null) void handler()
+    },
+  }
+  const plain = plainOn(store)
+  picker = { kind: 'key', title: 'Your key', input: 'masked', rows: [] }
+  for (const listener of listeners) listener()
+  await new Promise((resolve) => setTimeout(resolve, 20))
+  expect(plain.out()).toContain(
+    'Your key\nA key cannot be typed here, where it would show. Run: stellarator login key <provider>\n',
+  )
+  expect(store.get().picker).toBeNull()
+  // What is typed next is a chat line, never taken as a key.
+  plain.input.write('zq9-head-0123456789-4f2a\n')
+  await new Promise((resolve) => setTimeout(resolve, 20))
+  expect(handler).not.toHaveBeenCalled()
+  plain.input.write('/exit\n')
+  await plain.done
+})
+
+test('a picker’s body is printed under its title in plain mode', async () => {
+  // The trust question, as a store at a terminal opens it.
+  const asking = createStore({
+    version: '0.1.0',
+    home,
+    cwd: work,
+    session: await openSession({ home, cwd: work }),
+    model: 'anthropic/claude-haiku-5-5',
+    sendFor: () => scripted([]).send,
+    secrets: () => [],
+    trust: { now: undefined, set: async () => {} },
+  })
+  stores.push(asking)
+  const shown = plainOn(asking, true)
+  void asking.askTrust()
+  await waitFor(asking, (s) => s.picker)
+  await new Promise((resolve) => setTimeout(resolve, 20))
+  expect(shown.out()).toContain(
+    'Stellarator reads AGENTS.md and the files here, and the agent acts on what they say.\n1. Yes, I trust it (remembered for this folder)\n2. No (open it in Ask, without its instruction files)\n',
+  )
+  expect(shown.out()).toMatch(/Do you trust this folder\? {3}.*\nStellarator reads/)
+  shown.input.end('/exit\n')
+  await shown.done
+})
+
+test('with piped input nothing is asked, and an absent answer loads the files as -p does', async () => {
+  await writeFile(join(work, 'AGENTS.md'), 'Rule one.')
+  const { send, bodies } = scripted([[reply('Done.')]])
+  const set = vi.fn(async () => {})
+  const store = createStore({
+    version: '0.1.0',
+    home,
+    cwd: work,
+    session: await openSession({ home, cwd: work }),
+    model: 'anthropic/claude-haiku-5-5',
+    sendFor: () => send,
+    secrets: () => [],
+    piped: true,
+    trust: { now: undefined, set },
+  })
+  stores.push(store)
+  expect(store.get().folder.trusted).toBe(true)
+  await store.askTrust()
+  expect(store.get().picker).toBeNull()
+  const plain = plainOn(store)
+  plain.input.end('read the rules\n')
+  await plain.done
+  expect(String(bodies[0]?.instructions)).toContain('Rule one.')
+  expect(set).not.toHaveBeenCalled()
+  // A recorded No stays No.
+  const no = createStore({
+    version: '0.1.0',
+    home,
+    cwd: work,
+    session: await openSession({ home, cwd: work }),
+    model: 'anthropic/claude-haiku-5-5',
+    sendFor: () => send,
+    secrets: () => [],
+    piped: true,
+    trust: { now: false, set },
+  })
+  stores.push(no)
+  expect(no.get().folder.trusted).toBe(false)
+})
+
+test('an Auto entry prints as its lines, in plain mode too', () => {
+  expect(plainItem({ kind: 'auto', ok: true, title: 'reach api.github.com:443', lines: [] })).toBe(
+    '✓ auto · reach api.github.com:443',
+  )
+  expect(
+    plainItem({
+      kind: 'auto',
+      ok: false,
+      title: 'write /etc/x',
+      lines: [
+        'It is outside this folder and the folders you added.',
+        'shift+tab for Ask and it will ask',
+      ],
+    }),
+  ).toBe(
+    '▲ auto refused · write /etc/x\n  It is outside this folder and the folders you added.\n  shift+tab for Ask and it will ask',
+  )
+})
+
+// ---- Full access's card ----
+
+const FULL_BODY = [
+  'The sandbox goes off. Commands run with your rights: they can read your keys',
+  'and password stores, change or delete any file you can, and reach any address.',
+  'Nothing asks. It lasts until you switch back or leave, and is never remembered.',
+]
+
+test('piped input does not answer the card', async () => {
+  // The store takes its input as a terminal's; only plain mode sees the pipe, as a second guard.
+  const store = await makeStore(scripted([[reply('a message, not an answer')]]).send)
+  const plain = plainOn(store)
+  store.setMode('full', 'local')
+  await waitFor(store, (s) => s.items.some((i) => i.kind === 'card'))
+  plain.input.end('y\n')
+  await plain.done
+  expect(plain.out()).toContain(
+    'Needs you: Turn on Full access?\nFull access is not turned on from piped input. Start with --mode full.\n',
+  )
+  expect(plain.out()).toContain('Answered: confirm: Turn on Full access?: no')
+  expect(store.get().status.full).toBe(false)
+  expect(plain.out()).toContain('a message, not an answer')
+})
+
+test('at a terminal plain mode prints the card and takes a typed y or n', async () => {
+  const store = await makeStore(scripted([]).send)
+  const plain = plainOn(store, true)
+  store.setMode('full', 'local')
+  await waitFor(store, (s) => s.card?.kind === 'confirm')
+  expect(plain.out()).toContain(
+    `Needs you: Turn on Full access?\n${FULL_BODY.join('\n')}\ny turn it on · n stay in ask: `,
+  )
+  await pastCardWait()
+  // A note is not an answer here: the card asks again.
+  plain.input.write('n not now\n')
+  const asked = () => plain.out().split('Needs you: Turn on Full access?').length - 1
+  while (asked() < 2) await new Promise((resolve) => setImmediate(resolve))
+  expect(store.get().card?.kind).toBe('confirm')
+  plain.input.write('n\n')
+  await waitFor(store, (s) => s.card === null)
+  expect(store.get().status.full).toBe(false)
+  store.setMode('full', 'local')
+  await waitFor(store, (s) => s.card?.kind === 'confirm')
+  await pastCardWait()
+  plain.input.write('y\n')
+  await waitFor(store, (s) => s.status.full)
+  expect(plain.out()).toContain('Answered: confirm: Turn on Full access?: yes')
+  plain.input.end()
+  await plain.done
+})
+
+test("piped input makes no folder for /add-dir: the card's line says so", async () => {
+  const notes = `${work}-notes`
+  const store = await makeStore(scripted([]).send, [], { contain: true })
+  const plain = plainOn(store)
+  plain.input.end(`/add-dir ${notes}\n`)
+  await plain.done
+  expect(plain.out()).toContain(
+    `Needs you: ${notes} is not there. Make it and add it?\nNothing was made: make the folder first.\n`,
+  )
+  expect(existsSync(notes)).toBe(false)
 })

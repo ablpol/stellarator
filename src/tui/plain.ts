@@ -3,7 +3,7 @@
 // question answered on the next line.
 
 import { createInterface } from 'node:readline'
-import type { AskAnswer } from '../safety/ask.js'
+import { type AskAnswer, autoText } from '../safety/ask.js'
 import { isCommand, unknownCommand } from './commands.js'
 import type { DiffLine } from './diff.js'
 import { renderMarkdown } from './markdown.js'
@@ -46,10 +46,14 @@ export const KIND_LABEL: Record<CardRequest['kind'], string> = {
   person_files: 'your files',
   git_repo: 'git',
   agent: 'agent',
+  confirm: 'confirm',
 }
 
 /** What a hosted agent's answered card says was sent to Polytrope: it approves or denies, not allows. */
 export const agentAnswer = (answer: AskAnswer) => (answer === 'no' ? 'denied' : 'approved')
+
+/** The store's own question was answered yes or no, not allowed. */
+export const confirmAnswer = (answer: AskAnswer) => (answer === 'no' ? 'no' : 'yes')
 
 /** A diff line with its sign; a gap says how many unchanged lines it leaves out (never one). */
 const diffLine = (l: DiffLine) =>
@@ -69,8 +73,10 @@ function capped(lines: string[], limit: number): string[] {
 /** An item as plain lines, or null when it is not printed (the person's own line, already on screen). */
 export function plainItem(item: Item): string | null {
   switch (item.kind) {
-    case 'user':
-      return `${item.steered ? 'steer' : 'you'}: ${inert(item.text)}`
+    case 'user': {
+      const who = item.from === undefined ? 'you' : `from ${inert(item.from)}`
+      return `${item.steered ? (item.from === undefined ? 'steer' : `steer ${who}`) : who}: ${inert(item.text)}`
+    }
     case 'text':
       return plainText(item.markdown)
     case 'step': {
@@ -123,13 +129,30 @@ export function plainItem(item: Item): string | null {
       return `(thought for ${seconds(item.ms)})`
     case 'aside':
       return `btw: ${inert(item.question)}\n${plainText(item.text)}`
-    case 'card':
-      return `Answered: ${KIND_LABEL[item.request.kind]}: ${inert(item.request.target ?? item.request.title)}: ${item.request.kind === 'agent' ? agentAnswer(item.answer) : item.answer}${item.note ? `, saying: ${inert(item.note)}` : ''}`
+    case 'auto':
+      return autoText(item)
+    case 'card': {
+      const { kind } = item.request
+      const answer =
+        kind === 'agent'
+          ? agentAnswer(item.answer)
+          : kind === 'confirm'
+            ? confirmAnswer(item.answer)
+            : item.answer
+      return `Answered: ${KIND_LABEL[kind]}: ${inert(item.request.target ?? item.request.title)}: ${answer}${item.note ? `, saying: ${inert(item.note)}` : ''}`
+    }
   }
 }
 
 /** The card's question, ending with the answers offered. */
 function cardText(card: NonNullable<State['card']>): string {
+  // The store's own question: its lines and its keys, and no words after n.
+  if (card.kind === 'confirm')
+    return [
+      `Needs you: ${inert(card.title)}`,
+      ...cardRows(card).map(inert),
+      `${inert(card.keys)}: `,
+    ].join('\n')
   const lines = [
     `Needs you: ${KIND_LABEL[card.kind]}: ${inert(card.title)}`,
     ...cardRows(card).map(inert),
@@ -147,7 +170,7 @@ function cardText(card: NonNullable<State['card']>): string {
 }
 
 /** Resolves once the store's state passes `test`. */
-function until(store: Store, test: (state: State) => boolean): Promise<void> {
+export function until(store: Store, test: (state: State) => boolean): Promise<void> {
   return new Promise((done) => {
     const check = () => {
       if (!test(store.get())) return
@@ -165,6 +188,10 @@ export async function runPlain(
 ): Promise<void> {
   let printed = 0
   let card: State['card'] = null
+  /** The showing of the card printed (`State.cardSeq`): an answer typed for it answers only it. */
+  let cardSeq = 0
+  /** Whether the session could be reached from another device when last printed. */
+  let remote = false
   let picker: State['picker'] = null
   let waiting: State['waiting'] = null
   let wasBusy = false
@@ -199,7 +226,8 @@ export async function runPlain(
     const state = store.get()
     for (; printed < state.items.length; printed++) {
       const item = state.items[printed] as Item
-      if (item.kind === 'user' && !item.steered) {
+      // A message from another device is never one typed here.
+      if (item.kind === 'user' && !item.steered && item.from === undefined) {
         const at = typed.indexOf(item.text)
         if (at >= 0) {
           typed.splice(at, 1)
@@ -214,8 +242,18 @@ export async function runPlain(
       write(`Waiting: ${inert(waitLine(state.waiting, Date.now()))}\n`)
     }
     waiting = state.waiting
+    if ((state.status.remote === true) !== remote) {
+      remote = state.status.remote === true
+      write(remote ? 'Remote on.\n' : 'Remote off.\n')
+    }
     if (state.card && state.card !== card) {
-      if (piped && state.card.kind === 'agent') {
+      const seq = state.cardSeq
+      cardSeq = seq
+      if (piped && state.card.kind === 'confirm') {
+        // Answered only by a key in a terminal: piped input was written before the card existed. It is a no.
+        write(`Needs you: ${inert(state.card.title)}\n${inert(state.card.piped)}\n`)
+        queueMicrotask(() => store.answer('no', undefined, seq))
+      } else if (piped && state.card.kind === 'agent') {
         // A hosted agent's send or post is approved only by a deliberate y in a terminal: piped
         // input was written before the card existed. Nothing is decided; following stops, and the
         // card waits in Polytrope.
@@ -229,12 +267,28 @@ export async function runPlain(
       }
     }
     card = state.card
-    if (state.picker && state.picker !== picker) {
-      const rows = state.picker.rows.map(
-        (row, i) => `${i + 1}. ${inert(row.label)}${row.detail ? ` (${inert(row.detail)})` : ''}`,
-      )
+    if (state.picker?.input) {
+      // Typing cannot be hidden here: the picker is closed unread.
+      if (state.picker !== picker) {
+        write(
+          `${inert(state.picker.title)}\nA key cannot be typed here, where it would show. Run: stellarator login key <provider>\n`,
+        )
+        queueMicrotask(() => {
+          store.pick(null)
+          const now = store.get()
+          if (!now.busy && !now.card && !now.picker && !now.exited) prompt()
+        })
+      }
+    } else if (state.picker && state.picker !== picker) {
+      // A detail of more than one line: the lines after the first are indented under the row.
+      const rows = state.picker.rows.map((row, i) => {
+        const at = `${i + 1}. `
+        const detail = inert(row.detail).replaceAll('\n', `\n${' '.repeat(at.length)}`)
+        return `${at}${inert(row.label)}${row.detail ? ` (${detail})` : ''}`
+      })
+      const body = (state.picker.body ?? []).map((line) => `${inert(line)}\n`).join('')
       write(
-        `${inert(state.picker.title)}\n${rows.join('\n')}\nType a number, or nothing to close: `,
+        `${inert(state.picker.title)}\n${body}${rows.join('\n')}\nType a number, or nothing to close: `,
       )
     }
     picker = state.picker
@@ -297,9 +351,9 @@ export async function runPlain(
       const [word = '', ...rest] = raw.trim().split(/\s+/)
       const answer = KEYS[word.toLowerCase()]
       const note = rest.join(' ')
-      const noted = answer === 'no' && state.card.kind !== 'agent'
+      const noted = answer === 'no' && state.card.kind !== 'agent' && state.card.kind !== 'confirm'
       if (answer && state.card.options.includes(answer) && (!note || noted)) {
-        store.answer(answer, note ? raw.trim().slice(word.length).trim() : undefined)
+        store.answer(answer, note ? raw.trim().slice(word.length).trim() : undefined, cardSeq)
       } else write(cardText(state.card))
       return
     }
@@ -361,7 +415,7 @@ export async function runPlain(
     const refuse = () => {
       const left = store.get().card
       if (left?.kind === 'agent') store.interrupt(false)
-      else if (left) store.answer('no')
+      else if (left) store.answer('no', undefined, store.get().cardSeq)
     }
     const stopRefusing = store.subscribe(refuse)
     refuse()

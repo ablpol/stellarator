@@ -1,6 +1,6 @@
 {
   "name": "stellarator",
-  "version": "0.1.1",
+  "version": "0.1.2",
   "private": false,
   "license": "Apache-2.0",
   "type": "module",
@@ -15,6 +15,10 @@
     "./engine/*": {
       "types": "./dist/engine/*.d.ts",
       "default": "./dist/engine/*.js"
+    },
+    "./machines": {
+      "types": "./dist/machines/index.d.ts",
+      "default": "./dist/machines/index.js"
     }
   },
   "files": [
@@ -24,11 +28,15 @@
     "build": "tsc -p tsconfig.json",
     "typecheck": "tsc --noEmit -p tsconfig.json",
     "test": "vitest run",
+    "test:vectors": "bun test/machines/vectors.bun.ts",
     "test:binary": "vitest run --config vitest.binary.config.ts",
     "binary": "bun build --compile --bytecode --format=esm --no-compile-autoload-dotenv --no-compile-autoload-bunfig src/cli.ts --outfile dist/stellarator"
   },
   "dependencies": {
     "@anthropic-ai/sdk": "1.10.0",
+    "@noble/ciphers": "2.5.0",
+    "@noble/curves": "2.5.0",
+    "@noble/hashes": "2.5.0",
     "ink": "8.0.0",
     "react": "19.3.1",
     "zod": "^4.6.7"

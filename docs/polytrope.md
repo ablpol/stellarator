@@ -3,8 +3,8 @@
 Stellarator works with any model you have a key for. Signed in to a [Polytrope](https://polytrope.ai)
 account it can also run on that account's balance, and talk to the agents you host there.
 
-`stellarator login` (or `/login` in the interface, which a first start with no key and no sign-in
-opens by itself) signs this machine in to a Polytrope account with a code you enter in the app. It
+`stellarator login` (or `/login` in the interface; the first start offers it as one of its ways to
+run models) signs this machine in to a Polytrope account with a code you enter in the app. It
 opens the code's page in your browser where one can show it (an https address, not over ssh, and on
 Linux with a display); the code is still typed by hand. Once signed in it names the account's email
 and the machine (on macOS its computer name). With no `ANTHROPIC_API_KEY` set, the default model is
@@ -47,10 +47,11 @@ Usage page shows an upper bound until that is known, usually within minutes), an
 mid-stream is billed too, whatever its error; neither `--budget` nor the receipt counts them.
 
 The sandbox hides `~/.stellarator/auth` (and the older `credentials.json`) from the agent's commands
-as a whole; when that folder cannot be made, the sandbox does not run. **With `--no-sandbox`, or for a
-command you let run outside the sandbox, a command can read the token**, and use it to spend your
+as a whole; when that folder cannot be made, the sandbox does not run. **In Full access (`/permissions full`,
+`--mode full`, or the older `--no-sandbox`), or for a command you let run outside the sandbox, a command can read
+the token**, and use it to spend your
 balance or approve your agents' pending cards. Sign out with `stellarator logout` when you are not
-using it. Commands an agent runs (sandboxed, outside or with `--no-sandbox`) get `STELLARATOR_SESSION=1`,
+using it. Commands an agent runs (sandboxed, outside or in Full access) get `STELLARATOR_SESSION=1`,
 under which every Polytrope command and the polytrope model refuse to run: a guard against accidents and naive prompt injections, not
 security, since a command can unset it.
 

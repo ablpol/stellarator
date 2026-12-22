@@ -9,8 +9,10 @@ import { afterEach, beforeEach, expect, test, vi } from 'vitest'
 import { LOST_TOOL_OUTPUT } from '../../src/engine/saved-items.js'
 import type { Send } from '../../src/providers/shared.js'
 import type { AskAnswer, Asker } from '../../src/safety/ask.js'
+import { reachedWithoutAsking } from '../../src/safety/containment.js'
+import { requestId } from '../../src/safety/policy.js'
 import { openSession } from '../../src/session/session.js'
-import { demoProject, demoSend } from '../../src/tui/demo.js'
+import { DEMO_CARD, demoProject, demoSend } from '../../src/tui/demo.js'
 import { createStore, type State, type Store } from '../../src/tui/store.js'
 
 // The demo's scripted model, driven through the real store and tools in its sample project, with
@@ -282,11 +284,25 @@ test('the fallback reply quotes the first line with words, and adds no second st
   expect(await replyTo([{ role: 'user', content: '\nhello' }])).toMatch(/^You wrote: hello\. /)
 })
 
+test('the demo card asks about a host real use asks about', () => {
+  const [host, port] = (DEMO_CARD.target as string).split(':')
+  expect(reachedWithoutAsking('registry.npmjs.org', 443)).toBe(true)
+  expect(reachedWithoutAsking(host as string, Number(port))).toBe(false)
+  expect(DEMO_CARD.kind).toBe('network_host')
+  expect(DEMO_CARD.id).toBe(requestId('network_host', DEMO_CARD.target as string))
+  expect(DEMO_CARD.title).toBe(`Let a command of this session reach ${DEMO_CARD.target}.`)
+  expect(DEMO_CARD.command).toContain(`https://${host}/`)
+})
+
 test('the card: the reply says what the person answered', async () => {
-  const input = [{ role: 'user', content: 'install zod' }]
-  expect(await replyTo(input, { answer: 'once' })).toMatch(/^Allowed once: /)
-  expect(await replyTo(input, { answer: 'always' })).toMatch(/^Allowed for this project: /)
-  expect(await replyTo(input, { answer: 'no' })).toBe('Left zod out: you said no.')
+  const input = [{ role: 'user', content: 'add a .gitignore for node' }]
+  expect(await replyTo(input, { answer: 'once' })).toBe(
+    'Allowed once: raw.githubusercontent.com:443 for this one command. The demo fetches nothing, so no file was written.',
+  )
+  expect(await replyTo(input, { answer: 'always' })).toBe(
+    'Allowed for this project: raw.githubusercontent.com:443 stays reachable for its commands. The demo fetches nothing, so no file was written.',
+  )
+  expect(await replyTo(input, { answer: 'no' })).toBe('Left the .gitignore out: you said no.')
 })
 
 test("a card refused with a note: the next request holds the note as the person's message, and the reply follows it", async () => {
@@ -311,7 +327,7 @@ test("a card refused with a note: the next request holds the note as the person'
     secrets: () => [],
   })
   store = s
-  s.submit('install zod')
+  s.submit('add a .gitignore for node')
   await waitFor(s, (state) => state.card)
   s.answer('no', 'use the local mirror')
   await waitFor(
@@ -321,7 +337,7 @@ test("a card refused with a note: the next request holds the note as the person'
   // The request after the refusal carries the note as what the person said.
   const after = inputs.at(-1) ?? []
   expect(after.at(-1)).toMatchObject({ role: 'user', content: 'use the local mirror' })
-  expect(JSON.stringify(after)).toContain('Left zod out: you said no.')
+  expect(JSON.stringify(after)).toContain('Left the .gitignore out: you said no.')
   const said = s.get().items.flatMap((i) => (i.kind === 'text' ? [i.markdown] : []))
   expect(said.at(-1)).toBe(
     'Going on as you said instead: use the local mirror. The demo changes nothing, so nothing ran.',

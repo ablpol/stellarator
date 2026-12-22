@@ -30,13 +30,14 @@ function binary() {
 }
 
 const path = binary()
-const child = spawn(path, process.argv.slice(2), { stdio: 'inherit' })
 // SIGTERM and SIGHUP can be sent to the launcher alone: pass them on. A terminal's ^C and ^\ reach
 // the whole foreground group, the binary included: the launcher only stays alive for them.
 const forward = (signal) => child.kill(signal)
 const ignore = () => {}
 const handlers = { SIGTERM: forward, SIGHUP: forward, SIGINT: ignore, SIGQUIT: ignore }
+// Before the binary starts, so that a signal sent as soon as it speaks finds them.
 for (const [signal, handler] of Object.entries(handlers)) process.on(signal, handler)
+const child = spawn(path, process.argv.slice(2), { stdio: 'inherit' })
 
 child.on('error', (error) => {
   if (error.code === 'EACCES') fail(`${path} is not executable (chmod +x it, or reinstall).`)

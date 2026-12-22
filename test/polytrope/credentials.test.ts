@@ -16,6 +16,8 @@ import {
   authFolder,
   type Credential,
   credentialStore,
+  SecretUnreadable,
+  secretSlot,
   secretsOf,
   spawnRunner,
 } from '../../src/polytrope/credentials'
@@ -697,5 +699,250 @@ describe('a keychain that does not answer at all (no D-Bus, no secret service)',
     })
     expect(await s.read(S)).toBe('unreadable')
     expect(await s.remove(S)).toEqual(['the keychain'])
+  })
+})
+
+describe('route keys', () => {
+  const SENTINEL = `sk-ant-sentinel-${'Z9'.repeat(20)}4f2a`
+  const HEAD = SENTINEL.slice(0, -4)
+  const off = { STELLARATOR_KEYCHAIN: 'off' }
+  const linux = (home: string, f: { run: ReturnType<typeof fake>['run'] }) =>
+    credentialStore({ home, platform: 'linux', exists: usrBin, run: f.run, env: {} })
+  const darwin = (home: string, f: { run: ReturnType<typeof fake>['run'] }) =>
+    credentialStore({ home, platform: 'darwin', run: f.run, env: {} })
+
+  it('saves a route key to the keychain: on stdin, never in argv', async () => {
+    for (const make of [linux, darwin]) {
+      const f = memory()
+      const s = make(tmpHome(), f)
+      expect(await s.saveRoute('anthropic', SENTINEL)).toBe('keychain')
+      expect(f.calls.every((c) => !c.args.join(' ').includes(HEAD))).toBe(true)
+      expect(f.calls.some((c) => c.stdin?.includes(SENTINEL))).toBe(true)
+      expect(
+        f.calls.some(
+          (c) => c.args.includes('route:anthropic') || c.stdin?.includes('route:anthropic'),
+        ),
+      ).toBe(true)
+      expect(await s.readRoute('anthropic')).toBe(SENTINEL)
+      expect(existsSync(s.file())).toBe(false)
+    }
+  })
+  it('saves to the file where there is no keychain: 0600 in 0700', async () => {
+    const home = tmpHome()
+    const s = credentialStore({ home, env: off })
+    expect(await s.saveRoute('anthropic', SENTINEL)).toBe('file')
+    expect(mode(s.file())).toBe(0o600)
+    expect(mode(join(home, 'auth'))).toBe(0o700)
+    expect(await s.readRoute('anthropic')).toBe(SENTINEL)
+    expect(await s.readRoute('openai')).toBeNull()
+  })
+  it('darwin: security exits 51 on the write -> locked, nothing written', async () => {
+    const f = fake((c) =>
+      c.args[0] === '-i' ? { code: 51, stdout: '' } : { code: 44, stdout: '' },
+    )
+    const s = darwin(tmpHome(), f)
+    expect(await s.saveRoute('anthropic', SENTINEL)).toBe('locked')
+    expect(existsSync(s.file())).toBe(false)
+  })
+  it('linux: store exits 1 and search exits 0 with nothing -> locked, nothing written', async () => {
+    const f = fake((c) => searchNone(c) ?? { code: 1, stdout: '' })
+    const s = linux(tmpHome(), f)
+    expect(await s.saveRoute('anthropic', SENTINEL)).toBe('locked')
+    expect(existsSync(s.file())).toBe(false)
+  })
+  it('linux: a call that timed out (124) -> locked', async () => {
+    const f = fake((c) =>
+      c.args[0] === 'store' ? { code: 124, stdout: '' } : { code: 1, stdout: '' },
+    )
+    const s = linux(tmpHome(), f)
+    expect(await s.saveRoute('anthropic', SENTINEL)).toBe('locked')
+    expect(existsSync(s.file())).toBe(false)
+  })
+  it('linux: the search itself fails (no secret service) -> file', async () => {
+    const s = linux(
+      tmpHome(),
+      fake(() => ({ code: 1, stdout: '' })),
+    )
+    expect(await s.saveRoute('anthropic', SENTINEL)).toBe('file')
+    expect(JSON.parse(readFileSync(s.file(), 'utf8')).routes).toEqual({ anthropic: SENTINEL })
+    expect(s.routeInFile('anthropic')).toBe(true)
+  })
+  it('reads a locked entry as unreadable, not as none', async () => {
+    const f = fake((c) =>
+      c.args[0] === 'search' ? { code: 0, stdout: '[/1]\n' } : { code: 1, stdout: '' },
+    )
+    expect(await linux(tmpHome(), f).readRoute('anthropic')).toBe('unreadable')
+  })
+  it('the file wins over an older keychain entry', async () => {
+    const home = tmpHome()
+    await linux(home, memory()).saveRoute('anthropic', 'sk-ant-old-0000')
+    const f = memory()
+    await linux(home, f).saveRoute('anthropic', 'sk-ant-old-0000')
+    expect(await credentialStore({ home, env: off }).saveRoute('anthropic', SENTINEL)).toBe('file')
+    // A store that has the keychain too reads the file's entry first.
+    const s = linux(home, f)
+    expect(await s.readRoute('anthropic')).toBe(SENTINEL)
+  })
+  it('a keychain save drops the file entry', async () => {
+    const home = tmpHome()
+    await credentialStore({ home, env: off }).saveRoute('anthropic', 'sk-ant-old-0000')
+    const s = linux(home, memory())
+    expect(await s.saveRoute('anthropic', SENTINEL)).toBe('keychain')
+    expect(s.routeInFile('anthropic')).toBe(false)
+    expect(await s.readRoute('anthropic')).toBe(SENTINEL)
+  })
+  it('removes a route and leaves the Polytrope sign-in', async () => {
+    const home = tmpHome()
+    const mem = memory()
+    let cleared = false
+    const f = {
+      calls: mem.calls,
+      run: async (cmd: string, args: string[], stdin?: string) => {
+        if (args[0] === 'clear') cleared = true
+        // The value is gone once cleared: a lookup finds nothing, and so does a search.
+        if (cleared && args[0] === 'lookup') return { code: 1, stdout: '' }
+        if (cleared && args[0] === 'search') return { code: 0, stdout: '' }
+        return mem.run(cmd, args, stdin)
+      },
+    }
+    const s = linux(home, f)
+    await credentialStore({ home, env: off }).save(S, cred)
+    await s.saveRoute('anthropic', SENTINEL)
+    await credentialStore({ home, env: off }).saveRoute('openai', 'sk-fake-1111')
+    await s.removeRoute('anthropic')
+    await s.removeRoute('openai')
+    expect(cleared).toBe(true)
+    expect(f.calls.some((c) => c.args[0] === 'clear' && c.args.includes('route:anthropic'))).toBe(
+      true,
+    )
+    expect(await s.readRoute('anthropic')).toBeNull()
+    expect(await s.readRoute('openai')).toBeNull()
+    expect(s.routeInFile('openai')).toBe(false)
+    expect(await credentialStore({ home, env: off }).load(S)).toEqual(cred)
+  })
+  it('removing with a locked keychain says so; a full removal answers nothing left', async () => {
+    const home = tmpHome()
+    const locked = fake((c) =>
+      c.args[0] === 'search' ? { code: 0, stdout: '[/1]\n' } : { code: 1, stdout: '' },
+    )
+    const s = linux(home, locked)
+    await credentialStore({ home, env: off }).saveRoute('anthropic', SENTINEL)
+    expect(await s.removeRoute('anthropic')).toEqual(['the keychain'])
+    expect(s.routeInFile('anthropic')).toBe(false)
+    const gone = fake((c) =>
+      c.args[0] === 'search' ? { code: 0, stdout: '' } : { code: 0, stdout: '' },
+    )
+    expect(await linux(home, gone).removeRoute('anthropic')).toEqual([])
+    expect(await credentialStore({ home, env: off }).removeRoute('anthropic')).toEqual([])
+  })
+  it('a write that succeeds but reads back locked leaves no entry behind', async () => {
+    const f = fake((c) =>
+      c.args[0] === 'store' ? { code: 0, stdout: '' } : (searchNone(c) ?? { code: 1, stdout: '' }),
+    )
+    const s = linux(tmpHome(), f)
+    expect(await s.saveRoute('anthropic', SENTINEL)).toBe('locked')
+    expect(f.calls.some((c) => c.args[0] === 'clear' && c.args.includes('route:anthropic'))).toBe(
+      true,
+    )
+    expect(existsSync(s.file())).toBe(false)
+  })
+  it('routeInFile tells a key the file holds from one the keychain holds', async () => {
+    const home = tmpHome()
+    const s = linux(home, memory())
+    await s.saveRoute('anthropic', SENTINEL)
+    expect(s.routeInFile('anthropic')).toBe(false)
+    const file = credentialStore({ home: tmpHome(), env: off })
+    await file.saveRoute('anthropic', SENTINEL)
+    expect(file.routeInFile('anthropic')).toBe(true)
+    expect(file.routeInFile('constructor')).toBe(false)
+    await file.removeRoute('anthropic')
+    expect(file.routeInFile('anthropic')).toBe(false)
+  })
+  it('keeps the Polytrope entries of a file when a route is added', async () => {
+    const s = credentialStore({ home: tmpHome(), env: off })
+    await s.save(S, cred)
+    await s.saveRoute('anthropic', SENTINEL)
+    expect(await s.load(S)).toEqual(cred)
+    expect(s.inFiles()).toEqual([cred])
+    await s.remove(S)
+    expect(await s.readRoute('anthropic')).toBe(SENTINEL)
+  })
+  it('lists the route values of the file, the legacy file and a stray copy', async () => {
+    const home = tmpHome()
+    const s = credentialStore({ home, env: off })
+    await s.saveRoute('anthropic', SENTINEL)
+    mkdirSync(home, { recursive: true })
+    writeFileSync(
+      join(home, 'credentials.json'),
+      JSON.stringify({ routes: { openai: 'sk-fake-legacy' } }),
+    )
+    const stray = join(home, 'auth', `credentials.json.${DEAD}.tmp`)
+    writeFileSync(stray, JSON.stringify({ routes: { gemini: 'sk-fake-stray' } }))
+    expect(s.routesInFiles().sort()).toEqual([SENTINEL, 'sk-fake-legacy', 'sk-fake-stray'].sort())
+  })
+})
+
+describe('secretSlot', () => {
+  const slotOf = (home: string, k: ReturnType<typeof fake>, extra = {}) =>
+    secretSlot({
+      account: 'thing:x',
+      file: join(home, 'machine', 'thing.txt'),
+      platform: 'linux',
+      run: k.run,
+      env: {},
+      exists: usrBin,
+      ...extra,
+    })
+
+  it('keeps one line in the keychain, reads it back, and leaves no file', async () => {
+    const home = tmpHome()
+    let held = ''
+    const k = fake((c) => {
+      if (c.args[0] === 'store') held = c.stdin ?? ''
+      else if (c.args[0] === 'clear') held = ''
+      else if (c.args[0] === 'lookup') return { code: 0, stdout: held }
+      else if (c.args[0] === 'search') return { code: 0, stdout: held ? '[/1]\n' : '' }
+      return { code: 0, stdout: '' }
+    })
+    const s = slotOf(home, k)
+    expect(await s.load()).toBeUndefined()
+    await s.save('one line')
+    expect(await s.load()).toBe('one line')
+    expect(k.calls.find((c) => c.args[0] === 'store')?.stdin).toBe('one line')
+    expect(existsSync(join(home, 'machine', 'thing.txt'))).toBe(false)
+    await s.remove()
+    expect(await s.load()).toBeUndefined()
+  })
+
+  it('writes a 0600 file when there is no keychain, and remove clears it', async () => {
+    const home = tmpHome()
+    const s = secretSlot({
+      account: 'thing:x',
+      file: join(home, 'machine', 'thing.txt'),
+      env: { STELLARATOR_KEYCHAIN: 'off' },
+    })
+    await s.save('one line')
+    expect(mode(join(home, 'machine', 'thing.txt'))).toBe(0o600)
+    expect(await s.load()).toBe('one line')
+    await s.remove()
+    expect(await s.load()).toBeUndefined()
+  })
+
+  it('falls back to the file when the keychain refuses, and throws when the file fails too', async () => {
+    const home = tmpHome()
+    const refuse = fake(() => ({ code: 1, stdout: '' }))
+    const s = slotOf(home, refuse as never)
+    await s.save('one line')
+    expect(await s.load()).toBe('one line')
+    const bad = join(home, 'blocked')
+    mkdirSync(bad, { recursive: true })
+    await expect(slotOf(home, refuse as never, { file: bad }).save('x')).rejects.toThrow()
+  })
+
+  it('a keychain that cannot be read now is unreadable, not empty', async () => {
+    const locked = fake((c) =>
+      c.args[0] === 'search' ? { code: 0, stdout: '[/1]\nlabel = x\n' } : { code: 1, stdout: '' },
+    )
+    await expect(slotOf(tmpHome(), locked as never).load()).rejects.toBeInstanceOf(SecretUnreadable)
   })
 })

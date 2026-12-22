@@ -55,9 +55,11 @@ export function openTerminal(
     onOutput?(text: string): void
     /**
      * Answers the kitty keyboard protocol's query (`CSI ? u`) as a terminal that speaks it does, which
-     * xterm does not; the keys a test types are still the bytes it writes.
+     * xterm does not; the keys a test types are still the bytes it writes. `'first'` answers only a
+     * query that is the first thing the command writes; one made later gets no answer, which is what
+     * a program sees when the answer comes after it stopped waiting.
      */
-    kitty?: boolean
+    kitty?: boolean | 'first'
   } = {},
 ): Terminal {
   const cols = o.cols ?? 100
@@ -80,7 +82,9 @@ export function openTerminal(
   child.stdout.on('data', (text: string) => {
     bytes += text
     o.onOutput?.(text)
-    if (o.kitty && text.includes('\x1b[?u')) child.stdin.write('\x1b[?0u')
+    // A query can come in two chunks: the three bytes before this chunk are read with it.
+    const asked = o.kitty ? bytes.indexOf('\x1b[?u', bytes.length - text.length - 3) : -1
+    if (asked === 0 || (asked > 0 && o.kitty === true)) child.stdin.write('\x1b[?0u')
     written += 1
     term.write(text, () => {
       parsed += 1

@@ -111,9 +111,12 @@ sys.exit(os.waitstatus_to_exitcode(status))
 test('forwards SIGTERM to the binary while it runs', async () => {
   const child = spawn(process.execPath, [good, 'wait'], { env })
   let out = ''
+  let sent = false
   child.stdout.on('data', (chunk) => {
     out += chunk
-    if (out.includes('ready')) child.kill('SIGTERM')
+    if (sent || !out.includes('ready')) return
+    sent = true
+    child.kill('SIGTERM')
   })
   const [code] = await new Promise((resolve) => child.on('exit', (...a) => resolve(a)))
   assert.equal(code, 3)

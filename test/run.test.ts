@@ -16,6 +16,7 @@ import { join } from 'node:path'
 import { afterEach, beforeEach, expect, test, vi } from 'vitest'
 import { JOB_FINISH_CHECK, JOB_VERDICT_REQUEST, jobNote } from '../src/engine/index.js'
 import { polytropeCommand } from '../src/polytrope/commands.js'
+import { instructionFiles, projectInstructions, systemPrompt } from '../src/prompt.js'
 import type { Send } from '../src/providers/shared.js'
 import {
   compactAt,
@@ -120,6 +121,7 @@ const inOrder = (answers: Json[][]) => (_body: Json, n: number) => {
   return answer
 }
 
+// A turn in a folder the person trusts, unless `extra` says otherwise.
 const turn = async (
   send: Send,
   extra: Partial<Parameters<typeof runTurn>[0]> = {},
@@ -133,6 +135,7 @@ const turn = async (
     home,
     cwd: work,
     signal: new AbortController().signal,
+    folderFiles: true,
     ...extra,
   })
 
@@ -489,7 +492,7 @@ test('the receipt reads its numbers back', () => {
     'deepseek-chat · 1 step · 41.8k in, 88% cached · 1.2k out · cost unknown · 19 s',
   )
   // A router's model keeps its own vendor: only stellarator's provider names are taken off.
-  expect(receipt(result, 'openai/gpt-5').split(' · ')[0]).toBe('openai/gpt-5')
+  expect(receipt(result, 'openai-chat/openai/gpt-5').split(' · ')[0]).toBe('openai/gpt-5')
   expect(receipt(result, 'anthropic/claude-haiku-5-5').split(' · ')[0]).toBe('haiku-5.5')
 })
 
@@ -954,4 +957,71 @@ test('plan mode without the sandbox (--no-sandbox): no command runs either, so b
   await turn(send, { readOnly: true, containment: null })
   expect(toolNames(bodies[0])).toEqual(['bash_output', 'read'])
   expect(JSON.stringify(bodies[0]?.input)).toContain('no command runs')
+})
+
+test('a turn in a folder not trusted loads no instruction file of the folder', async () => {
+  await writeFile(join(home, 'AGENTS.md'), 'Home rule.')
+  await writeFile(join(work, 'AGENTS.md'), 'Rule one.')
+  const { send, bodies } = scripted(inOrder([[reply('one')], [reply('two')]]))
+  await turn(send, { folderFiles: false })
+  expect(bodies[0]?.instructions).toContain('Home rule.')
+  expect(bodies[0]?.instructions).not.toContain('Rule one.')
+  // A call that leaves the answer out is the safe side: no file of the folder.
+  const { folderFiles: _, ...bare } = {
+    prompt: 'again',
+    model: 'claude-haiku-5-5',
+    send,
+    session: await openSession({ home, cwd: work }),
+    home,
+    cwd: work,
+    signal: new AbortController().signal,
+    folderFiles: true,
+  }
+  await runTurn(bare as Parameters<typeof runTurn>[0])
+  expect(bodies[1]?.instructions).toContain('Home rule.')
+  expect(bodies[1]?.instructions).not.toContain('Rule one.')
+})
+
+test('stored instructions that hold a folder file are built again when the folder is not trusted', async () => {
+  await writeFile(join(home, 'AGENTS.md'), 'Home rule.')
+  await writeFile(join(work, 'AGENTS.md'), 'Rule one.')
+  const session = await openSession({ home, cwd: work })
+  const stored = systemPrompt({
+    cwd: work,
+    facts: '',
+    projectInstructions: await projectInstructions(home, work),
+  })
+  await session.setInstructions(stored)
+  const { send, bodies } = scripted(inOrder([[reply('one')]]))
+  await turn(send, { folderFiles: false }, session)
+  expect(bodies[0]?.instructions).toContain('Home rule.')
+  expect(bodies[0]?.instructions).not.toContain('Rule one.')
+  const file = await readFile(join(session.dir, 'instructions.txt'), 'utf8')
+  expect(instructionFiles(file).map((f) => f.path)).toEqual([join(home, 'AGENTS.md')])
+  expect(session.instructions).toBe(file)
+})
+
+test('instructions without a folder file are kept once the folder is trusted', async () => {
+  await writeFile(join(home, 'AGENTS.md'), 'Home rule.')
+  await writeFile(join(work, 'AGENTS.md'), 'Rule one.')
+  const { send, bodies } = scripted(inOrder([[reply('one')], [reply('two')]]))
+  const session = await openSession({ home, cwd: work })
+  await turn(send, { folderFiles: false }, session)
+  await turn(send, { folderFiles: true }, session)
+  expect(bodies[1]?.instructions).toBe(bodies[0]?.instructions)
+  expect(bodies[1]?.instructions).not.toContain('Rule one.')
+})
+
+test('a session a headless run made before the answer loses the folder’s files after a No', async () => {
+  await writeFile(join(work, 'AGENTS.md'), 'Rule one.')
+  const { send, bodies } = scripted(inOrder([[reply('one')], [reply('two')]]))
+  const first = await openSession({ home, cwd: work })
+  await turn(send, { prompt: 'first question', folderFiles: true }, first)
+  await first.close()
+  const again = await openSession({ home, cwd: work, resume: first.id })
+  await turn(send, { prompt: 'second question', folderFiles: false }, again)
+  expect(bodies[0]?.instructions).toContain('Rule one.')
+  expect(bodies[1]?.instructions).not.toContain('Rule one.')
+  // The conversation itself goes on.
+  expect(JSON.stringify(bodies[1]?.input)).toContain('first question')
 })

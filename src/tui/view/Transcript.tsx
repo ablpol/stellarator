@@ -6,7 +6,7 @@ import { Static } from 'ink'
 import { memo, useMemo } from 'react'
 import type { AskAnswer } from '../../safety/ask.js'
 import { renderMarkdown } from '../markdown.js'
-import { agentAnswer, KIND_LABEL } from '../plain.js'
+import { agentAnswer, confirmAnswer, KIND_LABEL } from '../plain.js'
 import type { CardRequest, Item, StepView } from '../store.js'
 import { hardWrap, inert, truncate, width, wrap } from '../text.js'
 import type { Theme, Tone } from '../theme.js'
@@ -243,8 +243,13 @@ function answeredRows(request: CardRequest, answer: AskAnswer, w: number, note?:
   }
   // The answer is what the record is for: the target gives way to it, then moves it to a row of
   // its own when the line cannot hold both.
-  // A hosted agent's card is approved or denied in Polytrope, not allowed here.
-  const shown = request.kind === 'agent' ? agentAnswer(answer) : ANSWERED[answer]
+  // A hosted agent's card is approved or denied in Polytrope, not allowed here; the store's own question is yes or no.
+  const shown =
+    request.kind === 'agent'
+      ? agentAnswer(answer)
+      : request.kind === 'confirm'
+        ? confirmAnswer(answer)
+        : ANSWERED[answer]
   const said = ` · ${shown}`
   const room = w - 2 - labelCol - width(said)
   if (room >= 8) {
@@ -257,7 +262,10 @@ function answeredRows(request: CardRequest, answer: AskAnswer, w: number, note?:
 }
 
 const stepLike = (item: Item | undefined) =>
-  item?.kind === 'step' || item?.kind === 'card' || item?.kind === 'thought'
+  item?.kind === 'step' ||
+  item?.kind === 'card' ||
+  item?.kind === 'thought' ||
+  item?.kind === 'auto'
 
 /** Whether a blank row goes before `item`: always, except between steps (and answered cards). */
 export const spaced = (prev: Item | undefined, item: Item) => !(stepLike(prev) && stepLike(item))
@@ -285,6 +293,10 @@ export function itemLines(item: Item, prev: Item | undefined, cols: number): Lin
       }
       if (item.images > 0 && !item.text.includes('[image ')) {
         rows.push([MARGIN, { text: plural(item.images, 'image'), tone: 'text3' }])
+      }
+      // Sent from another device: which one.
+      if (item.from !== undefined) {
+        rows.push([MARGIN, { text: truncate(`from ${inert(item.from)}`, w), tone: 'text3' }])
       }
       break
     }
@@ -350,6 +362,19 @@ export function itemLines(item: Item, prev: Item | undefined, cols: number): Lin
     case 'card':
       rows.push(...answeredRows(item.request, item.answer, w, item.note))
       break
+    case 'auto': {
+      // The entry's lines: ✓ in the ok tone for what Auto allowed, ▲ in the warning tone for what it refused,
+      // marked `auto` so the scrollback tells them from the person's answers.
+      const glyph: Span = item.ok ? { text: '✓', tone: 'ok' } : { text: '▲', tone: 'warn' }
+      const title = `${item.ok ? 'auto' : 'auto refused'} · ${inert(item.title)}`
+      wrapIndented(title, Math.max(1, w - 2)).forEach((row, i) => {
+        rows.push([MARGIN, i === 0 ? glyph : gap(1), gap(1), { text: row }])
+      })
+      for (const line of item.lines)
+        for (const row of wrapIndented(inert(line), Math.max(1, w - 2)))
+          rows.push([MARGIN, gap(2), { text: row, tone: 'text2' }])
+      break
+    }
     case 'aside':
       // Dim throughout: an aside, not part of the conversation.
       for (const row of wrapIndented(`btw · ${item.question}`, w))

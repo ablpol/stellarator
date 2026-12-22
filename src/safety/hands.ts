@@ -6,8 +6,8 @@ import { homedir } from 'node:os'
 import { basename, dirname, join, relative, resolve, sep } from 'node:path'
 import { openPermissions, type RepoTrust } from '../session/permissions.js'
 import { jobsNear } from '../session/session.js'
-import { outsideRun, SAFE_GIT } from './programs.js'
-import { SYSTEM_DIRS, systemProgram, writableTmp } from './sandbox.js'
+import { outsideRun, SAFE_GIT, writableOf } from './programs.js'
+import { SYSTEM_DIRS, systemProgram, type Writable, wideOf, writableTmp } from './sandbox.js'
 
 /**
  * Which files hold the person's own uncommitted work: what `git status` lists as changed or untracked, minus
@@ -75,7 +75,8 @@ const CAP = 500
 const SLACK_MS = 10
 
 const sha = (bytes: Buffer) => createHash('sha256').update(bytes).digest('hex')
-const under = (dir: string, path: string) => path === dir || path.startsWith(dir + sep)
+/** Whether `dir` is or holds `path`. (sandbox.ts' `under` takes the two the other way round.) */
+const holds = (dir: string, path: string) => path === dir || path.startsWith(dir + sep)
 
 /** How long a git Stellarator runs outside the sandbox may take: past it, it is stopped. */
 export const GIT_MS = 5_000
@@ -90,9 +91,9 @@ export const GIT_MS = 5_000
 function runGit(
   cwd: string,
   args: string[],
-  o: { timeout: number; cap: number },
+  o: { timeout: number; cap: number; writable?: Writable },
 ): Promise<{ code: number | null; out: Buffer; cut: boolean }> {
-  const git = outsideRun('git', cwd)
+  const git = outsideRun('git', cwd, o.writable && { writable: o.writable })
   if (!git) return Promise.reject(new Error(`git is not in ${SYSTEM_DIRS.join(', ')}`))
   return new Promise((resolve, reject) => {
     const child = spawn(git.file, [...SAFE_GIT, ...args], {
@@ -129,7 +130,7 @@ export async function gitOn(
   o: { timeout: number; cap: number; dirArgs?: string[] },
 ): Promise<{ code: number | null; out: Buffer; cut: boolean }> {
   const dirArgs = o.dirArgs ?? (await gitDirArgs(repo))
-  return runGit(cwd, [...dirArgs, ...args], o)
+  return runGit(cwd, [...dirArgs, ...args], { ...o, writable: repo.writable })
 }
 
 /**
@@ -216,8 +217,8 @@ export interface Repo {
   untrusted?: string
   /** The person said no to trusting `untrusted` in this session: not asked again. */
   declined?: true
-  /** The project it was trusted for, and Stellarator's folder: where commands can write (`configOff`). */
-  project?: string
+  /** Where commands can write (`writableOf`), and Stellarator's folder: judged by `configOff`. Never written to repo.json, nor read back from it. */
+  writable?: Writable
   home?: string
 }
 
@@ -244,7 +245,7 @@ async function identity(path: string): Promise<RepoTrust | undefined> {
     return undefined
   }
 }
-const same = (a: RepoTrust | null | undefined, b: RepoTrust | undefined) =>
+export const same = (a: RepoTrust | null | undefined, b: RepoTrust | undefined) =>
   !!a &&
   !!b &&
   a.path === b.path &&
@@ -264,7 +265,7 @@ const still = async (git: RepoTrust) => {
 /**
  * The nearest `.git` at or above `project` (a real path), as git would find it; undefined when there is none.
  */
-async function nearestGit(project: string): Promise<RepoTrust | undefined> {
+export async function nearestGit(project: string): Promise<RepoTrust | undefined> {
   for (let dir = project; ; dir = dirname(dir)) {
     const found = await identity(join(dir, '.git'))
     if (found) return found
@@ -280,7 +281,7 @@ async function nearestGit(project: string): Promise<RepoTrust | undefined> {
  */
 async function madeAbove(project: string, home: string, git: RepoTrust): Promise<boolean> {
   for (let dir = dirname(project); dirname(dir) !== dir; dir = dirname(dir)) {
-    if (!under(dir, lies(git))) continue
+    if (!holds(dir, lies(git))) continue
     let recorded: RepoTrust | null | undefined
     try {
       recorded = (await openPermissions(home, dir)).repo
@@ -338,11 +339,59 @@ const PROGRAMS_OFF = [
  * replaced, when its config cannot be read, or when a config file git reads lies where commands can write.
  */
 export async function gitDirArgs(repo: Trusted): Promise<string[]> {
+  return (await gitSettings(repo)).args
+}
+
+/** What one read of the trusted repo's config gives: the flags for git (`gitDirArgs`), and its hooks folder if set. */
+export interface GitSettings {
+  args: string[]
+  /** The last `core.hooksPath` a config file sets (a real path as git reads it), not the one on a command line. */
+  hooksPath?: string
+}
+
+/** `gitDirArgs`, and the hooks folder the config names (`hooksHeld`), from the one git call. */
+export async function gitSettings(repo: Trusted): Promise<GitSettings> {
   if (!(await still(repo.git))) {
     throw new Error(`${repo.git.path} is no longer the repository Stellarator trusted`)
   }
   const dirArgs = [`--git-dir=${repo.git.path}`, `--work-tree=${repo.top}`, ...PROGRAMS_OFF]
-  return [...dirArgs, ...(await configOff(repo, dirArgs))]
+  const read = await configOff(repo, dirArgs)
+  return {
+    args: [...dirArgs, ...read.off],
+    ...(read.hooksPath !== undefined && { hooksPath: read.hooksPath }),
+  }
+}
+
+/**
+ * The folder git runs hooks from: the config's `core.hooksPath` (`~` expanded, a relative one from the work tree's
+ * top), else `hooks` in the common git folder (a worktree's pointer file names its own, which names the common one).
+ */
+async function hooksFolder(repo: Trusted, hooksPath: string | undefined): Promise<string> {
+  if (hooksPath !== undefined) return hooksPath
+  let gitDir = repo.git.path
+  try {
+    const pointer = /^gitdir: (.+)$/m.exec(await readFile(gitDir, 'utf8'))
+    if (pointer?.[1]) gitDir = resolve(dirname(gitDir), pointer[1].trim())
+    const common = (await readFile(join(gitDir, 'commondir'), 'utf8')).trim()
+    gitDir = resolve(gitDir, common)
+  } catch {
+    // A plain git folder: no pointer, no commondir.
+  }
+  return join(gitDir, 'hooks')
+}
+
+/**
+ * True when git's hooks folder is where commands cannot write (`writableByCommands`); else the path as the person
+ * reads it (`.husky`), for the card. `read` is the config as `gitSettings` read it, to not read it twice.
+ */
+export async function hooksHeld(repo: Trusted, read: GitSettings): Promise<true | string> {
+  const folder = await hooksFolder(repo, read.hooksPath)
+  const reach = await writableByCommands(
+    repo.writable ?? writableOf(repo.top, repo.home),
+    repo.home,
+  )
+  if (!(await reach(folder))) return true
+  return (holds(repo.top, folder) ? relative(repo.top, folder) : folder) || '.'
 }
 
 /**
@@ -353,8 +402,8 @@ export async function gitDirArgs(repo: Trusted): Promise<string[]> {
  * A path not there yet is judged by its nearest folder that is, with that folder's links followed. Each path is
  * looked at once per checker.
  */
-async function writableByCommands(
-  project: string,
+export async function writableByCommands(
+  writable: Writable,
   home: string | undefined,
 ): Promise<(path: string) => Promise<boolean>> {
   // The temporary folder only where a command or this project's write tool writes it without asking: this
@@ -362,8 +411,13 @@ async function writableByCommands(
   // so does the sandbox of every project that lies elsewhere. The Linux sandbox binds /tmp alone, wherever
   // TMPDIR points. Another project's write tool does write there without asking, on every system: it refuses any
   // .git folder, so a repo's own files are safe from it, but not the other files of a project kept there.
-  const tmp = writableTmp(project) ?? (process.platform === 'darwin' ? writableTmp('/') : undefined)
-  const writable = await Promise.all(
+  const tmps = (writable.length > 0 ? writable : [homedir()]).map((w) => writableTmp(w))
+  const tmp = tmps.every((t) => t !== undefined)
+    ? tmps[0]
+    : process.platform === 'darwin'
+      ? writableTmp('/')
+      : undefined
+  const shared = await Promise.all(
     ['/tmp', ...(tmp ? [tmp] : []), ...(home === undefined ? [] : [home])].map(realOr),
   )
   const seen = new Map<string, Promise<boolean>>()
@@ -381,8 +435,8 @@ async function writableByCommands(
     }
     // The shared places first: there another project's command can write this project's own .git too.
     return (
-      writable.some((w) => under(w, real)) ||
-      (under(project, real) && !under(join(project, '.git'), real))
+      shared.some((w) => holds(w, real)) ||
+      writable.some((w) => holds(w, real) && !holds(join(w, '.git'), real))
     )
   }
   return (path) => {
@@ -402,19 +456,27 @@ async function writableByCommands(
  * holds could change after this look. Those places: the project but its own `.git`, /tmp, the temporary directory
  * and Stellarator's folder.
  */
-async function configOff(repo: Trusted, dirArgs: string[]): Promise<string[]> {
+async function configOff(
+  repo: Trusted,
+  dirArgs: string[],
+): Promise<{ off: string[]; hooksPath?: string }> {
   const listed = await runGit(repo.top, [...dirArgs, 'config', '-z', '--list', '--show-origin'], {
     timeout: GIT_MS,
     cap: 1 << 22,
+    ...(repo.writable && { writable: repo.writable }),
   })
   if (listed.code !== 0 || listed.cut) {
     throw new Error(
       `git config failed: ${listed.code === null ? `no answer within ${GIT_MS / 1000} s` : listed.cut ? 'too long' : `exit code ${listed.code}`}`,
     )
   }
-  const reachable = await writableByCommands(repo.project ?? repo.top, repo.home)
+  const reachable = await writableByCommands(
+    repo.writable ?? writableOf(repo.top, repo.home),
+    repo.home,
+  )
   const filters = new Set<string>()
   const diffs = new Set<string>()
+  let hooksPath: string | undefined
   // Each entry is its origin, then its key and value.
   const parts = listed.out.toString().split('\0')
   for (let i = 0; i + 1 < parts.length; i += 2) {
@@ -434,6 +496,13 @@ async function configOff(repo: Trusted, dirArgs: string[]): Promise<string[]> {
         throw new Error(`git's config includes ${named}, which lies where commands can write`)
       }
     }
+    if (lower === 'core.hookspath' && file) {
+      const value = rest.join('\n')
+      hooksPath =
+        value === '~' || value.startsWith('~/')
+          ? join(homedir(), value.slice(1))
+          : resolve(repo.top, value)
+    }
     const last = key.lastIndexOf('.')
     if (lower.startsWith('filter.') && last > 'filter'.length) filters.add(key.slice(7, last))
     if (lower.startsWith('diff.') && last > 'diff'.length) diffs.add(key.slice(5, last))
@@ -448,10 +517,13 @@ async function configOff(repo: Trusted, dirArgs: string[]): Promise<string[]> {
       }
       return keys.flatMap((k) => ['-c', `${section}.${name}.${k}`])
     })
-  return [
-    ...off('filter', filters, ['clean=', 'smudge=', 'process=', 'required=false']),
-    ...off('diff', diffs, ['textconv=', 'command=']),
-  ]
+  return {
+    off: [
+      ...off('filter', filters, ['clean=', 'smudge=', 'process=', 'required=false']),
+      ...off('diff', diffs, ['textconv=', 'command=']),
+    ],
+    ...(hooksPath !== undefined && { hooksPath }),
+  }
 }
 
 /**
@@ -470,11 +542,19 @@ export async function repoOf(
   stateDir: string,
   home: string,
   accept?: { git: RepoTrust; always: boolean },
+  start: string = project,
 ): Promise<Repo> {
+  // Where commands can write is worked out here each time, never read from repo.json (a command could have edited it).
+  const writable = writableOf(start, home)
+  // A wide folder (`wideOf`) has no first look: nothing is read or recorded for it,
+  // so a project below it is judged as if no session had been there (`madeAbove`).
+  if (wideOf(project, homedir(), home) !== undefined) {
+    return { top: null, off: 'not a git project', writable }
+  }
   const repoFile = join(stateDir, 'repo.json')
   if (!accept) {
     try {
-      const saved = JSON.parse(await readFile(repoFile, 'utf8')) as Repo
+      const { writable: _planted, ...saved } = JSON.parse(await readFile(repoFile, 'utf8')) as Repo
       // The entry trusted is checked each time: one deleted and made again is not it.
       if (saved.top !== null && saved.git && !(await still(saved.git))) {
         // Nothing can be listed now. A .git that is there instead is named, for the person to trust.
@@ -483,16 +563,17 @@ export async function repoOf(
           top: null,
           off: `the git repository at ${lies(saved.git)} has changed since it was trusted`,
           ...(near && { untrusted: lies(near) }),
+          writable,
         }
       }
-      return saved
+      return { ...saved, writable }
     } catch {
       // Not looked for yet.
     }
   }
   if (!systemProgram('git')) {
     if (await nearestGit(project)) throw new Error(`git is not in ${SYSTEM_DIRS.join(', ')}`)
-    return { top: null, off: 'not a git project' }
+    return { top: null, off: 'not a git project', writable }
   }
   const permissions = await openPermissions(home, project)
   let recorded = permissions.repo
@@ -507,7 +588,7 @@ export async function repoOf(
     const planted = near !== undefined && (await madeAbove(project, home, near))
     recorded = await permissions.setRepo(planted ? null : (near ?? null), { first: true })
     git = same(recorded, near) ? near : undefined
-  } else if (recorded !== null && under(dirname(lies(recorded)), project)) {
+  } else if (recorded !== null && holds(dirname(lies(recorded)), project)) {
     // The trusted one, wherever a nearer .git may have appeared since: git is never let look for one.
     git = (await still(recorded)) ? recorded : undefined
   }
@@ -524,10 +605,11 @@ export async function repoOf(
     found = near
       ? { top: null, off: notTrusted(lies(near)), ...untrusted }
       : { top: null, off: 'not a git project' }
+    found.writable = writable
   } else {
     const top = dirname(lies(git))
     // The common dir comes back relative to the top (--path-format needs git 2.31).
-    const parsed = await safeGit({ top, git, project, home }, top, [
+    const parsed = await safeGit({ top, git, writable, home }, top, [
       'rev-parse',
       '--absolute-git-dir',
       '--git-common-dir',
@@ -541,18 +623,25 @@ export async function repoOf(
       top: null,
       off: parsed instanceof Error ? parsed.message : 'not a git project',
       ...untrusted,
+      writable,
     }
     if (paths.length === 2) {
       const gitDirs = await Promise.all(paths.map((p) => realOr(resolve(top, p))))
-      const writable = await writableByCommands(project, home)
-      const reached = await Promise.all([git.path, ...gitDirs].map(writable))
+      const reach = await writableByCommands(writable, home)
+      const reached = await Promise.all([git.path, ...gitDirs].map(reach))
       found = !reached.includes(true)
-        ? { top, git, project, home, ...untrusted }
-        : { top: null, off: 'the repo’s .git lies where commands can write', ...untrusted }
+        ? { top, git, writable, home, ...untrusted }
+        : {
+            top: null,
+            off: 'the repo’s .git lies where commands can write',
+            ...untrusted,
+            writable,
+          }
     }
   }
   await mkdir(stateDir, { recursive: true, mode: 0o700 })
-  await writeFile(repoFile, JSON.stringify(found), { mode: 0o600 })
+  // `writable` is worked out at each look, never stored (JSON leaves an undefined field out).
+  await writeFile(repoFile, JSON.stringify({ ...found, writable: undefined }), { mode: 0o600 })
   return found
 }
 
@@ -571,6 +660,33 @@ export async function trustedGit(
   // The repo of a folder above only holds the person's files meanwhile: it is not the one this folder is in.
   if (repo.untrusted) return { off: notTrusted(repo.untrusted) }
   return { repo: repo as Trusted, dirArgs: await gitDirArgs(repo as Trusted) }
+}
+
+/** Where the records of the folder `dir`, added to a session, are kept: its own state folder in the session's shell folder. */
+export const folderState = (sessionDir: string, dir: string) =>
+  join(sessionDir, 'shell', 'folders', sha(Buffer.from(dir)).slice(0, 16))
+
+/**
+ * The repository recorded for the folder `dir` lies in: the start folder's (the session's shell folder), or an added
+ * folder's, from its own state folder (`folderState`): the entry trusted at its first look, still the same. Its
+ * `writable` is the start folder's set. `{ top: null }` when `dir` lies in none of them.
+ */
+export async function repoFor(
+  dir: string,
+  o: { start: string; folders: readonly string[]; sessionDir: string; home: string },
+): Promise<Repo> {
+  const real = await realOr(dir)
+  const start = await realOr(o.start)
+  // A wide start folder holds nothing: a path below it is inside only through a folder added.
+  const holder =
+    holds(start, real) && wideOf(start, homedir(), o.home) === undefined
+      ? start
+      : (await Promise.all(o.folders.map(realOr))).find((f) => holds(f, real))
+  if (holder === undefined) {
+    return { top: null, off: 'not a git project', writable: writableOf(start, o.home) }
+  }
+  const state = holder === start ? join(o.sessionDir, 'shell') : folderState(o.sessionDir, holder)
+  return repoOf(holder, state, o.home, undefined, start)
 }
 
 interface Window {
@@ -756,7 +872,7 @@ export function hands(o: {
       // ahead of the rest. One git tracks and no longer lists was committed or put back by the person.
       const last = await lastHeld()
       const listed = new Set([...tracked, ...untracked].map((b) => join(top, b.toString())))
-      const dropped = last.filter((abs) => !listed.has(abs) && under(top, abs))
+      const dropped = last.filter((abs) => !listed.has(abs) && holds(top, abs))
       let kept: Buffer[] = []
       if (dropped.length > 0) {
         const known = await git(top, [
@@ -789,7 +905,7 @@ export function hands(o: {
         } catch {
           continue
         }
-        if (!under(project, abs) || under(o.home, abs)) continue
+        if (!holds(project, abs) || holds(o.home, abs)) continue
         // The old side of a rename can be listed again as an untracked file.
         if (seen.has(abs)) continue
         seen.add(abs)
@@ -869,7 +985,7 @@ export function hands(o: {
       if (answer === 'no') {
         await writeFile(
           join(o.stateDir, 'repo.json'),
-          JSON.stringify({ ...looked, declined: true }),
+          JSON.stringify({ ...looked, writable: undefined, declined: true }),
           {
             mode: 0o600,
           },

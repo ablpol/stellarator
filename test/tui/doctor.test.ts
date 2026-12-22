@@ -14,12 +14,15 @@ const failing: Facts = {
   baseUrl: undefined,
   sandbox: { unavailable: 'bubblewrap (bwrap) is not installed' },
   polytrope: { signedOut: 'https://polytrope.ai' },
+  routes: [],
   sessions: { path: '/home/me/.stellarator/sessions/abc', mode: 0o40755 },
   onPath: () => false,
   system: () => false,
   inRepo: null,
   depth: '16',
   background: false,
+  mode: 'ask',
+  folder: { trusted: undefined, wide: false },
 }
 
 test('each check stubbed to fail shows a ▲ line with its fix', () => {
@@ -45,7 +48,7 @@ test('each check stubbed to fail shows a ▲ line with its fix', () => {
   expect(text).not.toContain(OPENAI)
 })
 
-test('openai-chat without an address, a polytrope model without a sign-in, and --no-sandbox each say what to do', () => {
+test('openai-chat without an address, a polytrope model without a sign-in, and Full access each say what to do', () => {
   const text = doctorText([
     ...checks({ ...failing, model: 'openai-chat/local', sandbox: 'off' }),
     ...checks({
@@ -55,7 +58,7 @@ test('openai-chat without an address, a polytrope model without a sign-in, and -
     }),
   ])
   expect(text).toContain(
-    '▲ Sandbox off (--no-sandbox): commands run unprotected · fix: start without --no-sandbox',
+    '▲ Sandbox off (Full access): commands run unprotected · fix: start without --mode full, except in a throwaway container or CI',
   )
   expect(text).toContain('✓ openai-chat/local: OPENAI_API_KEY is set')
   expect(text).toContain('▲ openai-chat has no address · fix: start with --base-url <address>')
@@ -121,4 +124,86 @@ test('a line from the environment or the model is drawn inert', () => {
   )
   expect(text).not.toContain('\x1b')
   expect(text).not.toContain('\x07')
+})
+
+test('a route’s own variable is the one the doctor looks for', () => {
+  const facts = { ...failing, model: 'openrouter/x/y', env: { OPENROUTER_API_KEY: 'k' } }
+  expect(doctorText(checks(facts))).toContain('✓ openrouter/x/y: OPENROUTER_API_KEY is set')
+  expect(doctorText(checks({ ...facts, env: {} }))).toContain(
+    '▲ openrouter/x/y: OPENROUTER_API_KEY is not set',
+  )
+})
+
+test('the model’s key as a run finds it: a stored one is ✓, one the keychain did not answer for is needed', () => {
+  const at = (modelKey: Facts['modelKey']) =>
+    checks({ ...failing, model: 'openrouter/x/y', env: {}, modelKey })
+  expect(doctorText(at('keychain'))).toContain('✓ openrouter/x/y: its key is in the keychain')
+  expect(doctorText(at('file'))).toContain('✓ openrouter/x/y: its key is in ~/.stellarator/auth')
+  expect(at('unreadable').find((c) => c.line.startsWith('openrouter/x/y'))).toEqual({
+    ok: false,
+    needed: true,
+    line: 'openrouter/x/y: the keychain did not answer',
+    fix: 'unlock the keychain, then try again',
+  })
+})
+
+test('a line per route set up says where its key is, and never a value', () => {
+  const lines = doctorText(
+    checks({
+      ...failing,
+      routes: [
+        { label: 'Anthropic', from: 'keychain' },
+        { label: 'OpenAI', from: 'env', variable: 'OPENAI_API_KEY' },
+        { label: 'OpenRouter', from: 'file' },
+      ],
+    }),
+  ).split('\n')
+  expect(lines).toContain('✓ Anthropic key: in the keychain')
+  expect(lines).toContain('✓ OpenAI key: OPENAI_API_KEY in your environment')
+  expect(lines).toContain('✓ OpenRouter key: in ~/.stellarator/auth')
+})
+
+test('a key the keychain did not answer for is a not-ok line with its fix', () => {
+  const list = checks({ ...failing, routes: [{ label: 'Anthropic', from: 'unreadable' }] })
+  expect(doctorText(list)).toContain(
+    '▲ Anthropic key: the keychain did not answer · fix: unlock the keychain, or run stellarator login key anthropic',
+  )
+  // Exit codes are unchanged: this line alone never makes the doctor fail.
+  expect(list.find((c) => c.line.startsWith('Anthropic key'))?.needed).toBeUndefined()
+})
+
+test('no route set up, no line', () => {
+  expect(doctorText(checks(failing))).not.toMatch(/ key: /)
+})
+
+test('the mode at start, and whether the folder is trusted and wide', () => {
+  const lines = (facts: Partial<Facts>) => doctorText(checks({ ...failing, ...facts })).split('\n')
+  expect(lines({})).toContain('✓ Mode at start: ask')
+  expect(lines({})).toContain('✓ This folder: not answered yet')
+  expect(lines({ mode: 'auto', folder: { trusted: true, wide: false } })).toEqual(
+    expect.arrayContaining(['✓ Mode at start: auto', '✓ This folder: trusted']),
+  )
+  expect(lines({ mode: 'full', folder: { trusted: false, wide: true } })).toEqual(
+    expect.arrayContaining([
+      '✓ Mode at start: full access (--mode full)',
+      '✓ This folder: not trusted, wide',
+    ]),
+  )
+  // Read-only to commands only where the sandbox line is ✓: Full access in use shows the sandbox off.
+  expect(
+    lines({ sandbox: { platform: 'bwrap' }, folder: { trusted: true, wide: true } }),
+  ).toContain('✓ This folder: trusted, wide: read-only to commands')
+  expect(lines({ folder: { trusted: true, wide: true } })).toContain('✓ This folder: trusted, wide')
+  expect(lines({ sandbox: 'off', mode: 'full', folder: { trusted: true, wide: true } })).toContain(
+    '✓ This folder: trusted, wide',
+  )
+  // Started with --mode full, then back to Ask: the sandbox is on and holds the folder.
+  expect(
+    lines({ sandbox: { platform: 'bwrap' }, mode: 'full', folder: { trusted: true, wide: true } }),
+  ).toContain('✓ This folder: trusted, wide: read-only to commands')
+  // Exit codes are unchanged: neither line makes the doctor fail.
+  const list = checks({ ...failing, folder: { trusted: false, wide: true } })
+  expect(list.filter((c) => /^(Mode at start|This folder)/.test(c.line)).every((c) => c.ok)).toBe(
+    true,
+  )
 })

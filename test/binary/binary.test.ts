@@ -8,6 +8,13 @@ import { join } from 'node:path'
 import { fileURLToPath } from 'node:url'
 import xterm from '@xterm/headless'
 import { afterEach, beforeAll, beforeEach, expect, test } from 'vitest'
+import { addFolder } from '../../src/machine-service/config.js'
+import { keyStore } from '../../src/machine-service/keys.js'
+import { type FromMachine, PROTOCOL_VERSION } from '../../src/machines/index.js'
+import { polytropeServer } from '../../src/polytrope/api.js'
+import { credentialStore } from '../../src/polytrope/credentials.js'
+import { messageStream } from '../fake-anthropic.js'
+import { fakeRelay, newDevicePairing } from '../machine-service/fake-relay.js'
 import { openTerminal, type Terminal } from '../tui/terminal.js'
 
 // The compiled binary, as a person runs it: the demo's first frame, its checkout session and its
@@ -101,7 +108,7 @@ test('the checkout session: four steps, the diff, the receipt, and the file fixe
 
 test('the card shows its red dot and y allows once', async () => {
   const t = await start()
-  t.type('install zod\r')
+  t.type('add a .gitignore for node\r')
   await t.waitFor(' needs you ')
   const screen = t.screen()
   expect(screen.some((r) => r.includes('┌'))).toBe(true)
@@ -111,7 +118,7 @@ test('the card shows its red dot and y allows once', async () => {
   // Answer keys count only once the card has been on screen 400 ms.
   await new Promise((resolve) => setTimeout(resolve, 500))
   t.type('y')
-  await t.waitFor('Allowed once: registry.npmjs.org')
+  await t.waitFor('Allowed once: raw.githubusercontent.com:443')
 })
 
 test('ctrl+z in a shell with job control stops the binary; fg brings it back and typing works', async () => {
@@ -136,6 +143,18 @@ test('ctrl+z in a shell with job control stops the binary; fg brings it back and
   await t.waitFor(() => t.raw().lastIndexOf('\x1b[?2004h') > stopped)
   t.type('hello\r')
   await t.waitFor('You wrote: hello')
+})
+
+test('closing the window mid-command leaves cleanly: exit 0, the session saved and unlocked', async () => {
+  const t = await start()
+  t.type('!echo started; sleep 30\r')
+  await t.waitFor(/^ {4}started$/m)
+  // The terminal hangs up: SIGHUP, then an error on every read and write of it.
+  t.kill()
+  expect(await t.exit()).toBe(0)
+  const dir = join(home, 'sessions', readdirSync(join(home, 'sessions'))[0] as string)
+  expect(readdirSync(dir).filter((name) => name.endsWith('.lock'))).toEqual([])
+  expect(readFileSync(join(dir, 'history.jsonl'), 'utf8')).toContain('echo started; sleep 30')
 })
 
 /**
@@ -297,3 +316,114 @@ test('a refused connection is tried again: a model server that comes up late sti
     server?.close()
   }
 }, 30_000)
+
+test('the compiled program starts its own session process from machine start', async () => {
+  // Paired and approved already, signed in to the fake relay; the model is a fake of Anthropic's API.
+  const relay = await fakeRelay()
+  const asked: string[] = []
+  const model = createServer((request, response) => {
+    let body = ''
+    request.on('data', (chunk) => {
+      body += chunk
+    })
+    request.on('end', () => {
+      asked.push(body)
+      response.writeHead(200, { 'content-type': 'text/event-stream' })
+      response.end(messageStream({ text: 'Hello from the binary.' }))
+    })
+  })
+  await new Promise<void>((done) => model.listen(0, '127.0.0.1', done))
+  const user = await realpath(await mkdtemp(join(tmpdir(), 'stellarator-bin-user-')))
+  // Bun's fetch takes a proxy from the environment, and both servers are on this machine.
+  const { HTTP_PROXY, HTTPS_PROXY, http_proxy, https_proxy, STELLARATOR_SESSION, ...rest } =
+    process.env
+  const env: NodeJS.ProcessEnv = {
+    ...rest,
+    ...ENV,
+    HOME: user,
+    SHELL: '/bin/sh',
+    STELLARATOR_HOME: home,
+    STELLARATOR_KEYCHAIN: 'off',
+    STELLARATOR_POLYTROPE_URL: relay.url,
+    ANTHROPIC_API_KEY: 'sk-ant-fake-0123456789-binary-machine',
+    ANTHROPIC_BASE_URL: `http://127.0.0.1:${(model.address() as AddressInfo).port}`,
+  }
+  let service: ChildProcess | undefined
+  try {
+    const app = relay.app('iPhone')
+    const { token } = relay.terminal()
+    const server = polytropeServer(env)
+    await credentialStore({ env, home }).save(server, {
+      token,
+      deviceId: 'device-1',
+      deviceName: 'box',
+    })
+    const system = process.platform === 'darwin' ? 'macos' : 'linux'
+    const pairing = await newDevicePairing(relay.url, token, {
+      kind: 'machine',
+      name: 'box',
+      system,
+    })
+    expect(await app.approve(pairing.code)).toBe('done')
+    const me = await pairing.done
+    await keyStore({ home, server, env }).save({
+      id: me.id,
+      name: 'box',
+      system,
+      keyPair: me.keyPair,
+      accountKey: me.accountKey,
+      generation: me.generation,
+    })
+    await addFolder(home, project)
+
+    let log = ''
+    service = spawn(BIN, ['machine', 'start'], { env, stdio: ['ignore', 'pipe', 'pipe'] })
+    service.stdout?.on('data', (chunk) => {
+      log += chunk
+    })
+    service.stderr?.on('data', (chunk) => {
+      log += chunk
+    })
+    const until = async (check: () => unknown, ms: number) => {
+      for (const end = Date.now() + ms; !check(); ) {
+        if (Date.now() > end) throw new Error(`timed out; the service said: ${log}`)
+        await new Promise((done) => setTimeout(done, 20))
+      }
+    }
+    // Online: it rings the doorbell once the link is up.
+    await until(() => relay.rings.length > 0, 20_000)
+    await app.open(me.id)
+    const id = app.send({ type: 'machine.read', protocol: PROTOCOL_VERSION, app: '1.0.0' })
+    expect((await app.next('machine.state', { re: id, ms: 10_000 })).modelAccess).toBe('key')
+
+    const start = app.send({
+      type: 'session.start',
+      folder: project,
+      text: 'hello',
+      model: 'anthropic/claude-haiku-5-5',
+    })
+    const answered = () =>
+      app.received.find(
+        (m): m is Extract<FromMachine, { type: 'ok' | 'error' }> =>
+          (m.type === 'ok' || m.type === 'error') && m.re === start,
+      )
+    await until(answered, 40_000)
+    expect(answered()).toMatchObject({ type: 'ok', re: start, session: expect.any(String) })
+    // The session is the compiled program itself, not a runtime and a script.
+    const ps = execFileSync('ps', ['-eo', 'args='], { encoding: 'utf8' }).split('\n')
+    expect(ps.some((line) => line.trim() === `${BIN} machine session`)).toBe(true)
+    await until(() => asked.length === 1, 20_000)
+    expect(asked[0]).toContain('hello')
+  } finally {
+    if (service && service.exitCode === null) {
+      // Told to stop, it tells the session it started to leave.
+      const gone = new Promise((done) => service?.once('close', done))
+      service.kill('SIGTERM')
+      await gone
+    }
+    model.closeAllConnections()
+    model.close()
+    await relay.close()
+    await rm(user, { recursive: true, force: true })
+  }
+}, 90_000)

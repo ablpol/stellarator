@@ -1,0 +1,221 @@
+{
+  "proveDevice": {
+    "input": {
+      "accountKey": "CQkJCQkJCQkJCQkJCQkJCQkJCQkJCQkJCQkJCQkJCQk=",
+      "generation": 3,
+      "card": {
+        "id": "44444444-4444-4444-8444-444444444444",
+        "kind": "machine",
+        "name": "Device 4",
+        "system": "linux",
+        "publicKey": "rAGyIJ6GNU+4UyN7XeD0+rE8f8v0M6YcAZNpYX/s8Qs="
+      }
+    },
+    "output": "3WMCrwEJMuzk/LEgN9bacHV05hWIknS2NfjKc/W4VVE="
+  },
+  "claimHash": {
+    "input": {
+      "keyPair": {
+        "secretKey": "AQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQE=",
+        "publicKey": "pOCSkrZRwni5dyxWn1+puxPZBrRqtoyd+dwrRAn4ogk="
+      }
+    },
+    "output": "W5AU0KIeK201OkmUtLCF+2Ziro850AgCLBhcbIXnLZo="
+  },
+  "openLetter": {
+    "input": {
+      "letter": {
+        "generation": 4,
+        "fromId": "33333333-3333-4333-8333-333333333333",
+        "fromPublicKey": "zo060cy2M+x7cMF4FKXHbs0CloUFDTRHRboFhw5YfVk=",
+        "sealed": "fhetGro1WvFrqBWIzODmmePClNt7ur1euf9gIHa2FQ4XGATs2ez/XMr1H6JAIpD4r5rDheUJyiScWZLtsstGvT0iBwzwFHtj"
+      },
+      "self": {
+        "id": "22222222-2222-4222-8222-222222222222",
+        "keyPair": {
+          "secretKey": "AwMDAwMDAwMDAwMDAwMDAwMDAwMDAwMDAwMDAwMDAwM=",
+          "publicKey": "Xf7dO2vUf2+ijuFdlp1bsOpTd01Ii9r53xxuASSz7yI="
+        }
+      },
+      "accountKey": "CQkJCQkJCQkJCQkJCQkJCQkJCQkJCQkJCQkJCQkJCQk="
+    },
+    "output": "CgoKCgoKCgoKCgoKCgoKCgoKCgoKCgoKCgoKCgoKCgo="
+  },
+  "pairingShare": {
+    "input": {
+      "code": "483915",
+      "round": {
+        "pairingId": "11111111-1111-4111-8111-111111111111",
+        "round": 2,
+        "newDeviceId": "22222222-2222-4222-8222-222222222222"
+      },
+      "scalar": "CwsLCwsLCwsLCwsLCwsLCwsLCwsLCwsLCwsLCwsLCws="
+    },
+    "output": {
+      "scalar": "CwsLCwsLCwsLCwsLCwsLCwsLCwsLCwsLCwsLCwsLCws=",
+      "ya": "+ggv9ws0DQ0Sdw36BJB9xAqrFtU2f3K27rfyCNRNqEM="
+    }
+  },
+  "pairingAnswer": {
+    "input": {
+      "code": "483915",
+      "round": {
+        "pairingId": "11111111-1111-4111-8111-111111111111",
+        "round": 2,
+        "newDeviceId": "22222222-2222-4222-8222-222222222222"
+      },
+      "ya": "+ggv9ws0DQ0Sdw36BJB9xAqrFtU2f3K27rfyCNRNqEM=",
+      "approverId": "33333333-3333-4333-8333-333333333333",
+      "scalar": "DAwMDAwMDAwMDAwMDAwMDAwMDAwMDAwMDAwMDAwMDAw="
+    },
+    "output": {
+      "yb": "PpARRLwzbss0PoqAnbazcbGVYvyBeYbQuvW2sLfZE1M=",
+      "tb": "mreSU4yvwFifc30o/412PhXo30yogf3ibVkK4e9m9v6j+8RdzhOVv25XI4u6O6N+CUxH18Z6lC4rHZbXH+j3AA==",
+      "keys": {
+        "mac": "lgXPVQHErppPQehMPkvYELJhoe0aYaut3eIpQcUZPNqXpvqpvJVI5B2mA4z3gC6lWixqxGNpyWE6EyJJop/2lg==",
+        "toApprover": "9CNQRc3Dxdm3Ub8vGm6HKGqP9gFUksQ73u8OQxRxhug=",
+        "toNew": "TPCdmYt945FoVf9zzGq0skVAPQ+O/hoJfG4f/1YVysU="
+      }
+    }
+  },
+  "pairingGrant": {
+    "input": {
+      "keys": {
+        "mac": "lgXPVQHErppPQehMPkvYELJhoe0aYaut3eIpQcUZPNqXpvqpvJVI5B2mA4z3gC6lWixqxGNpyWE6EyJJop/2lg==",
+        "toApprover": "9CNQRc3Dxdm3Ub8vGm6HKGqP9gFUksQ73u8OQxRxhug=",
+        "toNew": "TPCdmYt945FoVf9zzGq0skVAPQ+O/hoJfG4f/1YVysU="
+      },
+      "round": {
+        "pairingId": "11111111-1111-4111-8111-111111111111",
+        "round": 2,
+        "newDeviceId": "22222222-2222-4222-8222-222222222222"
+      },
+      "ya": "+ggv9ws0DQ0Sdw36BJB9xAqrFtU2f3K27rfyCNRNqEM=",
+      "ta": "pk/LIGeikvw98rO98BinjpqLAHJyOd/oXZFirIRHU5mzYz1qght9n4LLeXl7HpRM9wSDXrGEw2nfEzeaKs6vLQ==",
+      "sealedDevice": "zT+0BD7R+73AyXlO3aL9quvNj9v2p+40uddjRCYUZ1pBVicyYJawLqSN7/kUT1qibjZxBV2DsRHK6vk09usrC5JZNEEWFOmyooI7zwj+ga5TIIZxWU7WIeiHl+HDkKy+h+/T8k6KcjT0pLn3zo4AXanfkCj/lkCEMrG97JfGVBsYOF+A4kriQ4Jsgf4z80BmnZfBZqU3fVVO1d/xwvBFaKmToeRVXeu10LOfwGwHA6nsFPXfzOiD++sTUsvgeQ==",
+      "device": {
+        "kind": "app",
+        "name": "Device 6",
+        "system": "ios"
+      },
+      "accountKey": "CQkJCQkJCQkJCQkJCQkJCQkJCQkJCQkJCQkJCQkJCQk=",
+      "generation": 3,
+      "devices": [
+        {
+          "id": "33333333-3333-4333-8333-333333333333",
+          "kind": "machine",
+          "name": "Device 7",
+          "system": "linux",
+          "publicKey": "E75P6uryBMf9M1j8nAByGIHRdCeBKCJ+xnTzf3/pe20=",
+          "proof": "xc0qdqAwZqlSbOJnXc/Hjursontr1UarRuqKYNXt9fk=",
+          "generation": 3
+        }
+      ]
+    },
+    "output": {
+      "card": {
+        "id": "22222222-2222-4222-8222-222222222222",
+        "kind": "app",
+        "name": "Device 6",
+        "system": "ios",
+        "publicKey": "9bLW5g+Ud+MQwpgtqqbJE2wQihd3xZR+RI+jfWgXRVc="
+      },
+      "publicKey": "9bLW5g+Ud+MQwpgtqqbJE2wQihd3xZR+RI+jfWgXRVc=",
+      "proof": "z0Dvc6n0J4xZRgi3Nl7uT+OBJHAvKp6BV4HrJyTHdQI=",
+      "generation": 3,
+      "opened": "CQkJCQkJCQkJCQkJCQkJCQkJCQkJCQkJCQkJCQkJCQk="
+    }
+  },
+  "pairingOpenGrant": {
+    "input": {
+      "keys": {
+        "mac": "lgXPVQHErppPQehMPkvYELJhoe0aYaut3eIpQcUZPNqXpvqpvJVI5B2mA4z3gC6lWixqxGNpyWE6EyJJop/2lg==",
+        "toApprover": "9CNQRc3Dxdm3Ub8vGm6HKGqP9gFUksQ73u8OQxRxhug=",
+        "toNew": "TPCdmYt945FoVf9zzGq0skVAPQ+O/hoJfG4f/1YVysU="
+      },
+      "round": {
+        "pairingId": "11111111-1111-4111-8111-111111111111",
+        "round": 2,
+        "newDeviceId": "22222222-2222-4222-8222-222222222222"
+      },
+      "grant": "KQ2NNapoEEvHEWthBAHVVDRq4qoCkTlqC50PiPsZdGUGdB0ShDnjmLgClRiD8nIDG5MW4aDZgDpU5EquJKyoRETtMyfc+qZO8zoOU+F/FQC1upWNnkKN5toLGyYDfDwMg3aebtthFGaKLoDox2YModb3MJtv/tcM0BlPkIfUwJjFRZLAbu+hm7+jQ2NePM3uOijSoexWAMoCrD9Np+x6Ruvpquv7yjlIVHnsvDw4/olRQOFWes/z1q9bOvhhkBAfJdycq8WaUHwQLxIcrigZ+6WgMfutk7Giu/nzwTbX+sYdz+0vg2j6QGvLGQrd1yaIcXXAgalMCrlgIqcbdp/BdrDzTxVevsyfNertxkxsj/n3NiS/bFxknFlR2IHGtPBYCcJytkzT5eiBkbezwnBpx6L4apl/lKee2439hF/JvrNX4PO85lzr2bLU0RYIzkKJXZsRhHsdaN1EwKqV5EWKEjwMEdE6mDH5B7QyX7OaFkuCEHl2fpIIIVJFEWfJ6mHfDLDc8X0qA9mRaWeWZXr3es5QcnYOftnnRYr/IsrKUBpGZaAcUIutxZ6NegCJPyaJv3lOyu1bmQJfaJmceYCfGZuDTf2gUeWFM8hjpgPBx4LaHmH4NtoZdGQG/KhsUuxD6HimzgbZbvzjR88wQnmgre6JmpF4TeBSif/+KWUjHg/Om+fEkO2eoYV6oRrETrM3gysoS82g2gCvdPuOXkTZKk76kKPZV3BXhULtrgRdgH6bvOUA6oDNsH7g9VWBz2uI"
+    },
+    "output": {
+      "accountKey": "CQkJCQkJCQkJCQkJCQkJCQkJCQkJCQkJCQkJCQkJCQk=",
+      "generation": 3,
+      "devices": [
+        {
+          "id": "33333333-3333-4333-8333-333333333333",
+          "kind": "machine",
+          "name": "Device 7",
+          "system": "linux",
+          "publicKey": "E75P6uryBMf9M1j8nAByGIHRdCeBKCJ+xnTzf3/pe20=",
+          "proof": "xc0qdqAwZqlSbOJnXc/Hjursontr1UarRuqKYNXt9fk=",
+          "generation": 3
+        },
+        {
+          "id": "22222222-2222-4222-8222-222222222222",
+          "kind": "app",
+          "name": "Device 6",
+          "system": "ios",
+          "publicKey": "9bLW5g+Ud+MQwpgtqqbJE2wQihd3xZR+RI+jfWgXRVc=",
+          "proof": "z0Dvc6n0J4xZRgi3Nl7uT+OBJHAvKp6BV4HrJyTHdQI=",
+          "generation": 3
+        }
+      ]
+    }
+  },
+  "channel": {
+    "input": {
+      "accountKey": "CQkJCQkJCQkJCQkJCQkJCQkJCQkJCQkJCQkJCQkJCQk=",
+      "generation": 3,
+      "app": {
+        "id": "55555555-5555-4555-8555-555555555555",
+        "name": "Phone",
+        "system": "ios",
+        "keyPair": {
+          "secretKey": "BQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQU=",
+          "publicKey": "UKYUCbHd0DJemxa3AOcZ6XcsBwALG9d4bpB8ZT0gSV0="
+        }
+      },
+      "machine": {
+        "id": "44444444-4444-4444-8444-444444444444",
+        "name": "Mac",
+        "system": "macos",
+        "keyPair": {
+          "secretKey": "BAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQ=",
+          "publicKey": "rAGyIJ6GNU+4UyN7XeD0+rE8f8v0M6YcAZNpYX/s8Qs="
+        }
+      },
+      "channel": "BwcHBwcHBwc=",
+      "eApp": "DQ0NDQ0NDQ0NDQ0NDQ0NDQ0NDQ0NDQ0NDQ0NDQ0NDQ0=",
+      "eMachine": "Dg4ODg4ODg4ODg4ODg4ODg4ODg4ODg4ODg4ODg4ODg4=",
+      "toMachine": {
+        "type": "machine.read",
+        "id": "1",
+        "protocol": 1,
+        "app": "vectors"
+      },
+      "toApp": {
+        "type": "ok",
+        "re": "1"
+      }
+    },
+    "output": {
+      "hello": "AQFVVVVVVVVFVYVVVVVVVVVVRERERERERESERERERERERAcHBwcHBwcHAAAAAwAAAAAAAAAAsweuhmDvrtTWpl9mQIlokupKHwB1VVxInRMSouFnfCjDg1/BeHJGqSBN1caeU7hM",
+      "welcome": "AQJERERERERERIREREREREREVVVVVVVVRVWFVVVVVVVVVQcHBwcHBwcHAAAAAwAAAAAAAAAAWFV4TLPIx5bYSsk+j0pT2rC7MegJYAQs+ofwOkKTswggMMBvhiMk2Nl/Omlq02Qn",
+      "toApp": "AQNERERERERERIREREREREREVVVVVVVVRVWFVVVVVVVVVQcHBwcHBwcHAAAAAwAAAAAAAAAAKSsS1Q9mRMsaLbk8uuXh7+vjXurlBp2Q43GurPA/TR12ItO/FXDf",
+      "toMachine": "AQNVVVVVVVVFVYVVVVVVVVVVRERERERERESERERERERERAcHBwcHBwcHAAAAAwAAAAAAAAAAvdKR50aFcFtMtCfhm2lraswLQVxVWBf1DQc6GfSsiivThv5U692alDLm/+9qE0pwBSjBi3jXtZNpjQ7Ksxzt9Dobb3ZSI/GGdmx/7giR",
+      "appHeard": {
+        "type": "ok",
+        "re": "1"
+      },
+      "machineHeard": {
+        "type": "machine.read",
+        "id": "1",
+        "protocol": 1,
+        "app": "vectors"
+      }
+    }
+  }
+}

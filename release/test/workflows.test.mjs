@@ -187,6 +187,7 @@ test('the tests run on Linux and macOS, the installer under macOS bash 3.2', () 
     'bun install --frozen-lockfile',
     'bun run typecheck',
     'bun run test',
+    'bun run test:vectors',
     'node --test release/npm/*.test.mjs release/test/workflows.test.mjs',
     'bash release/test/build.test.sh',
     '/bin/bash release/test/install.test.sh',

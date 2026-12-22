@@ -3,7 +3,8 @@ import { homedir, tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { afterEach, beforeEach, vi } from 'vitest'
 import { eventStreamResponse, type Send } from '../../src/providers/shared.js'
-import type { State, Store } from '../../src/tui/store.js'
+import { openSession } from '../../src/session/session.js'
+import { createStore, type State, type Store } from '../../src/tui/store.js'
 
 // What the interface's tests share: a fresh home and work folder per test, scripted provider
 // answers, and waits on what the store shows. Each test file gets its own copy of this module, so
@@ -19,7 +20,8 @@ export const stores: Store[] = []
 /** Gives each test of the calling file a new home and work folder, and cleans up after it. */
 export function withTempFolders(): void {
   beforeEach(async () => {
-    home = await realpath(await mkdtemp(join(tmpdir(), 'stellarator-home-')))
+    // A short name: the service's socket is in it, and macOS's temporary folder takes 56 of its 100 bytes.
+    home = await realpath(await mkdtemp(join(tmpdir(), 'st-home-')))
     // The project outside the temporary folder, which every project's commands may write: a repo there is not read.
     const base = (await realpath(tmpdir())).startsWith('/var/tmp') ? homedir() : '/var/tmp'
     work = await realpath(await mkdtemp(join(base, 'stellarator-work-')))
@@ -148,4 +150,35 @@ export function waitFor<T>(store: Store, check: (s: State) => T): Promise<T> {
 export async function run(store: Store, text: string): Promise<void> {
   store.submit(text)
   await waitFor(store, (s) => !s.busy)
+}
+
+/** A key the stores of `makeStore` mask. */
+export const KEY = 'sk-ant-api03-test0123456789abcdefghij'
+
+/** A promise a test opens when it chooses, to hold a stream or a step until then. */
+export function gate(): { promise: Promise<void>; open(): void } {
+  let open = () => {}
+  const promise = new Promise<void>((resolve) => {
+    open = resolve
+  })
+  return { promise, open }
+}
+
+export type Options = Parameters<typeof createStore>[0]
+
+/** A store on a new session of the work folder, unless one is given; quit after the test. */
+export async function makeStore(send: Send, o: Partial<Options> = {}) {
+  const session = o.session ?? (await openSession({ home, cwd: work }))
+  const store = createStore({
+    version: '0.1.0',
+    home,
+    cwd: work,
+    session,
+    model: 'anthropic/claude-haiku-5-5',
+    sendFor: () => send,
+    secrets: () => [KEY],
+    ...o,
+  })
+  stores.push(store)
+  return { store, session }
 }

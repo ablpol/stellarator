@@ -21,8 +21,9 @@ import {
   writeFileSync,
 } from 'node:fs'
 import { homedir, tmpdir } from 'node:os'
-import { basename, dirname, isAbsolute, join, relative, sep } from 'node:path'
+import { basename, dirname, isAbsolute, join, relative, resolve, sep } from 'node:path'
 import { unixSocketFilter } from './seccomp.js'
+import { driveCase, HIDDEN_WINDOWS, unescapeMount, windowsProfiles, wslDrives } from './wsl.js'
 
 /**
  * The operating system's hold on every command: bubblewrap on Linux, Seatbelt on macOS.
@@ -30,10 +31,10 @@ import { unixSocketFilter } from './seccomp.js'
  * Linux: one keeper per session, a bwrap with its own user and network namespaces whose only process is the
  * bridge from a port on that private loopback to the proxy's Unix socket outside. Every command is a fresh bwrap
  * started inside the keeper's namespaces (`nsenter`), with its own PID namespace (it sees no other process, the
- * harness included), its own mounts (the whole system read-only; the project, /tmp and the project's cache
- * writable; every .git under the project read-only; the credential places hidden), no capabilities, and the
- * seccomp program (seccomp.ts). So the commands of one session share a loopback (a server one starts, the next
- * reaches), and their only way out is the proxy. The keeper's namespaces are held open as fds and handed to
+ * harness included), its own mounts (the whole system read-only; the project unless it is wide, the folders
+ * added, /tmp and the project's cache writable; every .git under them read-only; the credential places hidden),
+ * no capabilities, and the seccomp program (seccomp.ts). So the commands of one session share a loopback (a
+ * server one starts, the next reaches), and their only way out is the proxy. The keeper's namespaces are held open as fds and handed to
  * `nsenter` as `/proc/self/fd/N`, so a command can never join the namespaces of a process that took the
  * keeper's pid; the command itself does not hold them.
  *
@@ -182,8 +183,13 @@ setInterval(() => process.ppid === parent || process.exit(0), 1000)
  * these again wherever another mount of the same filesystem shows it (`/sysroot/ostree/.../var/home` on an ostree
  * system, a second bind of the home folder). Computed at every spawn, so a folder made later is hidden too.
  */
-export function hiddenPaths(home: string, stellaratorHome: string, project?: string): string[] {
-  return hiddenPlaces(home, stellaratorHome, project, false)
+export function hiddenPaths(
+  home: string,
+  stellaratorHome: string,
+  project?: string,
+  wide?: Wide,
+): string[] {
+  return hiddenPlaces(home, stellaratorHome, project, false, wide)
 }
 
 /** `hiddenPaths`, or with `everyTarget` every link target it follows, also those it would not hide. */
@@ -192,23 +198,35 @@ function hiddenPlaces(
   stellaratorHome: string,
   project: string | undefined,
   everyTarget: boolean,
+  wide?: Wide,
 ): string[] {
   const out = new Set<string>()
   const mountinfo = readMountinfo()
   const realHome = realOr(home)
   const temporary = [realOr('/tmp'), realOr(tmpdir())]
+  // The folder whose link targets are hidden wherever it lies: the project, wide for keys or repositories too
+  // (itself included, as it holds a target); not one that holds the home folder (`/` would make every system
+  // path hideable). Its real path is followed to the end, so a link a command plants in it leads nowhere else.
+  const inside = wide === 'home' || wide === 'holds-home' ? undefined : project
+  // Never hidden with what holds it: a project commands work in (a wide one is only read).
+  const kept = wide ? undefined : project
   /**
-   * Whether a link's target may be hidden: never the home folder or above it (that would hide everything), a
-   * temporary folder or a system folder (a link there can be steered by whoever writes it, or would hide what
-   * every command needs), or the project or above it. The link itself stays hidden with its folder.
+   * Whether a link's target may be hidden: never the home folder or above it (that would hide everything) or the
+   * kept project or above it (that would hide the work). Inside the home folder or `inside` it is, wherever they
+   * lie (`/var/lib/jenkins`, a wide folder under /opt): a dotfiles folder must not open the credentials a link
+   * leads into it. A home folder of `/` is the exception: every path is inside it. Elsewhere never a temporary
+   * folder or a system folder (a link there can be steered by whoever writes it, or would hide what every command
+   * needs). The link stays hidden with its folder.
    */
   const hideable = (target: string) =>
     !under(realHome, target) &&
-    !temporary.some((t) => under(target, t)) &&
-    !SYSTEM_PLACES.some((p) => under(target, p)) &&
-    !/^\/lib[^/]*(\/|$)/.test(target) &&
-    !(under(target, '/var') && !under(target, '/var/home')) &&
-    !(project !== undefined && (under(target, project) || under(project, target)))
+    !(kept !== undefined && under(kept, target)) &&
+    ((realHome !== '/' && under(target, realHome)) ||
+      (inside !== undefined && under(target, inside)) ||
+      (!temporary.some((t) => under(target, t)) &&
+        !SYSTEM_PLACES.some((p) => under(target, p)) &&
+        !/^\/lib[^/]*(\/|$)/.test(target) &&
+        !(under(target, '/var') && !under(target, '/var/home'))))
   const add = (path: string) => {
     let real: string
     try {
@@ -313,12 +331,6 @@ const sameFile = (a: string, b: string) => {
   }
 }
 
-/** A mountinfo field: spaces, tabs, newlines and backslashes come as octal escapes. */
-const unescapeMount = (field: string) =>
-  field.replace(/\\([0-7]{3})/g, (_, octal: string) =>
-    String.fromCharCode(Number.parseInt(octal, 8)),
-  )
-
 /**
  * Every other path that shows the real path `path`, from `/proc/self/mountinfo`'s text: the mount that holds
  * `path` (the longest mount point above it) shows its filesystem's `root + rest`; every other mount of the same
@@ -352,10 +364,16 @@ export function mountAliases(path: string, mountinfo: string): string[] {
 /**
  * Every place commands may not read, whether it exists or not: what `hiddenPaths` picks from. The list under
  * the home folder (`.config/...` also under a relocated $XDG_CONFIG_HOME), `<stellaratorHome>/run`,
- * `<stellaratorHome>/auth` (the Polytrope client's token and its temporary copy), the legacy
- * `<stellaratorHome>/credentials.json`, and on Linux `$XDG_RUNTIME_DIR/containers` (podman's login).
+ * `<stellaratorHome>/auth` (the Polytrope client's token and its temporary copy), `<stellaratorHome>/machine`
+ * (the machine's keys, its settings and its service's socket), the legacy
+ * `<stellaratorHome>/credentials.json`, on Linux `$XDG_RUNTIME_DIR/containers` (podman's login), and under WSL
+ * the list and `HIDDEN_WINDOWS` in each Windows profile (every folder in `<drive>/Users`).
  */
-export function hiddenNames(home: string, stellaratorHome: string): string[] {
+export function hiddenNames(
+  home: string,
+  stellaratorHome: string,
+  drives: readonly string[] = wslDrives(),
+): string[] {
   const list = [...HIDDEN, ...(process.platform === 'darwin' ? HIDDEN_MACOS : [])]
   const names = list.map((name) => join(home, name))
   const config = process.env.XDG_CONFIG_HOME
@@ -366,10 +384,13 @@ export function hiddenNames(home: string, stellaratorHome: string): string[] {
   names.push(
     join(stellaratorHome, 'run'),
     join(stellaratorHome, 'auth'),
+    join(stellaratorHome, 'machine'),
     join(stellaratorHome, 'credentials.json'),
   )
   const runtime = process.env.XDG_RUNTIME_DIR
   if (process.platform === 'linux' && runtime) names.push(join(runtime, 'containers'))
+  for (const profile of windowsProfiles(drives))
+    for (const name of [...HIDDEN, ...HIDDEN_WINDOWS]) names.push(join(profile, name))
   return names
 }
 
@@ -377,9 +398,13 @@ export function hiddenNames(home: string, stellaratorHome: string): string[] {
  * What commands may not read, by real path: the credential places, and the sessions' folders, whose logs hold
  * the output of commands run outside the sandbox (the harness reads them; commands may not).
  */
-function hiddenFromCommands(stellaratorHome: string, project?: string): string[] {
+function hiddenFromCommands(
+  stellaratorHome: string,
+  project: string,
+  wide: Wide | undefined,
+): string[] {
   const sessions = realOr(join(stellaratorHome, 'sessions'))
-  const paths = hiddenPaths(homedir(), stellaratorHome, project).map(realOr)
+  const paths = hiddenPaths(homedir(), stellaratorHome, project, wide).map(realOr)
   if (!isDir(sessions)) return [...new Set(paths)]
   // Also wherever another mount of its filesystem shows it, as the other hidden places.
   const aliases = mountAliases(sessions, readMountinfo()).filter((a) => sameFile(a, sessions))
@@ -422,6 +447,17 @@ export const under = (path: string, dir: string) =>
   path === dir || path.startsWith(dir.endsWith(sep) ? dir : dir + sep)
 
 /**
+ * A path as the person reads it: the home folder, and what lies under it, with `~`, whether the path names the home
+ * folder as `home` does or by its real path (a home reached through a link). A home of `/` turns nothing into `~`.
+ */
+export function tilde(path: string, home: string = homedir()): string {
+  for (const dir of new Set([resolve(home), realOr(home)])) {
+    if (dir !== '/' && under(path, dir)) return `~${path.slice(dir.length)}`
+  }
+  return path
+}
+
+/**
  * The temporary directory `dir` (by default $TMPDIR) as a real path, or undefined when it is `/`, the home folder or
  * above it, the project or above it, or inside a dot folder of the home folder (`~/.config/...`, where programs
  * keep settings and credentials): making it writable would open what the sandbox closes. The write tool asks the
@@ -435,15 +471,33 @@ export function writableTmp(project: string, dir = tmpdir()): string | undefined
   return tmp
 }
 
+/**
+ * A command's TMPDIR: `tmp`, or `<cache>/tmp` where `tmp` lies in a wide folder under /tmp, which is read-only to
+ * commands (/tmp itself wide): the project's cache is the other place they may write.
+ */
+export function commandTmpdir(
+  tmp: string,
+  project: string,
+  wide: Wide | undefined,
+  cache: string,
+): string {
+  const inWide = wide !== undefined && under(project, realOr('/tmp')) && under(realOr(tmp), project)
+  return inWide ? join(cache, 'tmp') : tmp
+}
+
 export interface SandboxSpec {
   file: string
   args: string[]
   env: NodeJS.ProcessEnv
   fds: number[]
+  /** The stored folders `checkedFolders` left out for this command: not bound. */
+  skipped: string[]
 }
 
 export interface Sandbox {
   platform: 'bwrap' | 'seatbelt'
+  /** Why the project is wide (see `wideOf`): commands read it and write nothing in it. */
+  wide?: Wide
   /**
    * How to spawn one command (`argv` is what runs inside). `fds` are freshly opened for this spawn (the seccomp
    * program, the keeper's namespaces): pass them as stdio 3, 4, ... and close them right after `spawn`. Throws
@@ -478,6 +532,10 @@ export interface SandboxOptions {
   /** Linux: the proxy's Unix socket; macOS: its loopback port. */
   proxy: { socketPath: string } | { port: number }
   proxyToken: string
+  /** The folders added, as stored (unchecked): `checkedFolders` picks those bound at every command. */
+  folders?: () => readonly string[]
+  /** Tests only: the Windows drives, in place of `wslDrives()`. */
+  drives?: readonly string[]
 }
 
 /**
@@ -501,20 +559,25 @@ const LOAD_PATHS = [
   'GEM_PATH',
 ]
 
+/** The real paths commands can write besides the temporary folders (made by `writableOf`, programs.ts). */
+export type Writable = readonly string[]
+
 /** Whether `path` is absolute and neither it nor its real path lies where a sandboxed command can write. */
-function outsideWritable(path: string, project: string): boolean {
-  const tmp = writableTmp(project)
-  const writable = [project, '/tmp', ...(tmp ? [tmp] : [])].flatMap((d) => [d, realOr(d)])
+function outsideWritable(path: string, folders: Writable): boolean {
+  // The temporary folder counts unless it is any writable folder or above it (with none, as for the home folder).
+  const tmps = (folders.length > 0 ? folders : [homedir()]).map((w) => writableTmp(w))
+  const tmp = tmps.every((t) => t !== undefined) ? tmps[0] : undefined
+  const writable = [...folders, '/tmp', ...(tmp ? [tmp] : [])].flatMap((d) => [d, realOr(d)])
   return isAbsolute(path) && ![path, realOr(path)].some((p) => writable.some((w) => under(p, w)))
 }
 
 /**
  * The environment for a command outside the sandbox: no LD_PRELOAD, BASH_ENV or ENV, and in PATH and the library and module paths
- * no relative or empty entry and no folder a sandboxed command can write (the project, /tmp, the temporary folder
+ * no relative or empty entry and no folder a sandboxed command can write (the writable folders, /tmp, the temporary folder
  * as `writableTmp` allows it), so nothing it planted there runs or loads outside. An empty PATH becomes the
  * system folders.
  */
-export function outsideEnv(env: NodeJS.ProcessEnv, project: string): NodeJS.ProcessEnv {
+export function outsideEnv(env: NodeJS.ProcessEnv, writable: Writable): NodeJS.ProcessEnv {
   // BASH_ENV and ENV are files bash sources before the command: a relative one is read from the project.
   const { LD_PRELOAD: _preload, BASH_ENV: _bashEnv, ENV: _env, ...out } = env
   for (const name of LOAD_PATHS) {
@@ -522,7 +585,7 @@ export function outsideEnv(env: NodeJS.ProcessEnv, project: string): NodeJS.Proc
     if (value === undefined) continue
     const kept = value
       .split(':')
-      .filter((entry) => outsideWritable(entry, project))
+      .filter((entry) => outsideWritable(entry, writable))
       .join(':')
     if (kept) out[name] = kept
     else if (name === 'PATH') out[name] = SYSTEM_DIRS.join(':')
@@ -538,7 +601,7 @@ export function outsideEnv(env: NodeJS.ProcessEnv, project: string): NodeJS.Proc
 export function outsideProgram(
   name: string,
   env: NodeJS.ProcessEnv,
-  project: string,
+  writable: Writable,
 ): string | undefined {
   for (const dir of (env.PATH ?? '').split(':')) {
     const path = join(dir, name)
@@ -549,7 +612,7 @@ export function outsideProgram(
       continue
     }
     const real = realOr(path)
-    return outsideWritable(real, project) ? real : undefined
+    return outsideWritable(real, writable) ? real : undefined
   }
   return undefined
 }
@@ -640,35 +703,37 @@ export function seatbeltEnv(
 export const projectCacheDir = (stellaratorHome: string, project: string) =>
   join(stellaratorHome, 'cache', createHash('sha256').update(project).digest('hex').slice(0, 16))
 
-export async function openSandbox(o: SandboxOptions): Promise<Sandbox | { unavailable: string }> {
+export async function openSandbox(
+  given: SandboxOptions,
+): Promise<Sandbox | { unavailable: string }> {
   if (process.platform !== 'linux' && process.platform !== 'darwin') {
     return { unavailable: `no sandbox for ${process.platform}` }
   }
-  // The sandbox can hide only places outside the project: a project that holds one would let commands make it.
-  const project = realOr(o.project)
-  // Also the target of a link in a hidden folder: hiding it would hide part of the project.
-  const held = [
-    ...hiddenNames(homedir(), o.stellaratorHome).map(realOr),
-    ...hiddenPlaces(homedir(), o.stellaratorHome, undefined, true),
-  ].find((path) => under(path, project))
-  if (held) {
-    return {
-      unavailable: `the project holds ${held}, where credentials are kept; start Stellarator in a project folder`,
+  // On a Windows drive every check and bind takes the drive's own spelling (`driveCase`).
+  const drives = given.drives ?? wslDrives()
+  const o = { ...given, project: driveCase(given.project, drives) }
+  const project = driveCase(realOr(o.project), drives)
+  // A project the sandbox cannot hold writable is read-only to commands instead.
+  const wide = wideOf(project, homedir(), o.stellaratorHome)
+  // The Polytrope client's token folder and the machine's folder, each made (0700) before any command runs so it
+  // is always hidden whole: a file hidden on its own is shown again when it is renamed over while a command runs.
+  // One that cannot be made could not be hidden whole, so there is no sandbox.
+  for (const name of ['auth', 'machine']) {
+    const folder = join(o.stellaratorHome, name)
+    try {
+      mkdirSync(folder, { recursive: true, mode: 0o700 })
+      chmodSync(folder, 0o700)
+    } catch (error) {
+      return { unavailable: `${folder} cannot be made: ${(error as Error).message}` }
     }
-  }
-  // The Polytrope client's token folder, made (0700) before any command runs so it is always hidden whole: a
-  // file hidden on its own is shown again when it is renamed over while a command runs. One that cannot be made
-  // could not be hidden whole, so there is no sandbox.
-  const auth = join(o.stellaratorHome, 'auth')
-  try {
-    mkdirSync(auth, { recursive: true, mode: 0o700 })
-    chmodSync(auth, 0o700)
-  } catch (error) {
-    return { unavailable: `${auth} cannot be made: ${(error as Error).message}` }
   }
   const cache = projectCacheDir(o.stellaratorHome, project)
   mkdirSync(cache, { recursive: true, mode: 0o700 })
-  return process.platform === 'linux' ? openBwrap(o, cache) : openSeatbelt(o, cache)
+  const opened = await (process.platform === 'linux'
+    ? openBwrap(o, cache, wide)
+    : openSeatbelt(o, cache, wide))
+  if (wide && !('unavailable' in opened)) opened.wide = wide
+  return opened
 }
 
 /** Runs `true` in the sandbox: undefined when it exits 0, else why not. */
@@ -786,9 +851,224 @@ export function gitPlaces(project: string): string[] {
   return out
 }
 
+/** Why a folder is wide: commands may read it but not write in it, and it cannot be added. */
+export type Wide = 'home' | 'holds-home' | 'keys' | 'repos'
+
+/** Every credential place by real path, whether it exists or not, and every link target in one (`hiddenPlaces`). */
+const credentialPlaces = (home: string, stellaratorHome: string) => [
+  ...hiddenNames(home, stellaratorHome).map(realOr),
+  ...hiddenPlaces(home, stellaratorHome, undefined, true),
+]
+
+/** The first answer of `wideOf` for each folder: the sandbox, the guard and the trust records must agree. */
+const wideAnswers = new Map<string, Wide | undefined>()
+
+/**
+ * Why `project` (a real path) is a folder commands cannot be given to write: it is the home folder (`home`), holds
+ * it, holds a credential place or the target of a link in one (the sandbox can hide only what exists, so commands
+ * could make one), or holds more than GIT_PLACES git repositories. Undefined when it is none. The first answer
+ * for a folder is kept for the life of the process.
+ */
+export function wideOf(typed: string, home: string, stellaratorHome: string): Wide | undefined {
+  const project = driveCase(typed, wslDrives())
+  const key = `${project}\0${home}\0${stellaratorHome}`
+  if (wideAnswers.has(key)) return wideAnswers.get(key)
+  const realHome = realOr(home)
+  let wide: Wide | undefined
+  if (project === realHome) wide = 'home'
+  else if (under(realHome, project)) wide = 'holds-home'
+  else if (credentialPlaces(home, stellaratorHome).some((p) => under(p, project))) wide = 'keys'
+  else {
+    try {
+      gitPlaces(project)
+    } catch {
+      wide = 'repos'
+    }
+  }
+  wideAnswers.set(key, wide)
+  return wide
+}
+
+/**
+ * Folders no command is given to write, besides the temporary ones: `/`, and any folder at, under or above one of
+ * these (where the system's programs and settings are).
+ */
+const SYSTEM_FOLDERS = [
+  ...['/bin', '/boot', '/dev', '/etc', '/lib', '/lib32', '/lib64', '/proc', '/run', '/sbin'],
+  ...['/sys', '/usr', '/System', '/Library', '/Applications', '/private/etc'],
+  ...SYSTEM_DIRS,
+]
+
+/** What one check reads, each at most once: the git places of a folder, and the credential places. */
+interface Look {
+  gits(dir: string): string[]
+  keys(): string[]
+}
+
+function look(home: string, stellaratorHome: string): Look {
+  const gits = new Map<string, string[] | Error>()
+  let keys: string[] | undefined
+  return {
+    gits(dir) {
+      if (!gits.has(dir)) {
+        try {
+          gits.set(dir, gitPlaces(dir))
+        } catch (error) {
+          gits.set(dir, error as Error)
+        }
+      }
+      const found = gits.get(dir) as string[] | Error
+      if (found instanceof Error) throw found
+      return found
+    },
+    keys: () => {
+      keys ??= credentialPlaces(home, stellaratorHome)
+      return keys
+    },
+  }
+}
+
+interface FolderCheck {
+  /** The start folder, a real path. */
+  start: string
+  /** The person's home folder. */
+  home: string
+  stellaratorHome: string
+  /** The folders already added. */
+  folders: readonly string[]
+  /** The running program's real path. */
+  program?: string
+  /** The temporary folder's real path. */
+  tmp?: string
+}
+
+/**
+ * Whether commands may be given `folder` to write: true, or the line that says why not. `folder` is a real path,
+ * or for one not there yet where it would land (its nearest folder that exists, links followed, plus the rest).
+ */
+export function addable(folder: string, o: FolderCheck): true | string {
+  return refusal(folder, o, look(o.home, o.stellaratorHome))
+}
+
+function refusal(typed: string, check: FolderCheck, seen: Look): true | string {
+  const drives = wslDrives()
+  const f = driveCase(typed, drives)
+  const o = { ...check, start: driveCase(check.start, drives) }
+  const home = realOr(o.home)
+  const shown = (p: string) => tilde(p, o.home)
+  const no = (why: string) => `${shown(f)} cannot be added: ${why}`
+  const holdsOrIn = (dir: string) => under(f, dir) || under(dir, f)
+  if (existsSync(f) && !isDir(f)) return `${shown(f)} is not a folder.`
+  if (f === home) return no('it is your home folder.')
+  if (f === '/' || SYSTEM_FOLDERS.some(holdsOrIn)) return no('it is a system folder.')
+  if (under(home, f)) return no('it holds your home folder.')
+  if (holdsOrIn(realOr(o.stellaratorHome))) return no("it is Stellarator's own folder.")
+  const program = o.program ?? realOr(process.execPath)
+  const bin = dirname(program)
+  // An install keeps its versions side by side: <root>/versions/<version>/<program>.
+  const root = basename(dirname(bin)) === 'versions' ? dirname(dirname(bin)) : bin
+  if (holdsOrIn(bin) || under(f, root)) return no('Stellarator itself is installed there.')
+  // A command can swap a folder in these for a link between this check and the mount.
+  const temporary = ['/tmp', realOr('/tmp'), o.tmp ?? realOr(tmpdir())]
+  if (temporary.some((t) => under(f, t))) return no('it is a temporary folder.')
+  const keys = seen.keys()
+  if (keys.some((p) => under(p, f))) return no('keys and passwords are kept inside it.')
+  if (keys.some((p) => under(f, p))) return no('keys and passwords are kept there.')
+  if (under(f, home) && relative(home, f).startsWith('.'))
+    return no('it is in a hidden folder of your home folder, where programs keep their settings.')
+  if (under(f, join(home, 'Library')))
+    return no('it is in ~/Library, where programs keep their settings.')
+  const wide = wideOf(o.start, o.home, o.stellaratorHome)
+  if (!wide && under(f, o.start)) return `${shown(f)} is already inside this folder.`
+  const outer = o.folders.find((g) => under(f, g))
+  if (outer !== undefined) return `${shown(f)} is already inside ${shown(outer)}.`
+  if (under(o.start, f))
+    return no(`it holds this folder. Start Stellarator in ${shown(f)} to work there.`)
+  const inner = o.folders.find((g) => under(g, f))
+  if (inner !== undefined)
+    return no(
+      `it holds ${shown(inner)}, which you added. Forget ${shown(inner)} in /permissions first.`,
+    )
+  let count = 0
+  try {
+    for (const dir of [...(wide ? [] : [o.start]), ...o.folders, f]) count += seen.gits(dir).length
+  } catch {
+    count = Number.POSITIVE_INFINITY
+  }
+  if (count > GIT_PLACES)
+    return no(`with the folders you have it holds more than ${GIT_PLACES} git repositories.`)
+  return true
+}
+
+/** Every folder `checkedFolders` returned, by start folder: what was writable once is never trusted later. */
+const bound = new Map<string, Set<string>>()
+
+/** Every folder `checkedFolders` has returned for `start` in this process, forgotten ones too. */
+export const everBound = (start: string): readonly string[] => [...(bound.get(start) ?? [])]
+
+/**
+ * Of the stored folders, in order, each that still passes `addable` (against the start folder and those kept
+ * before it) and whose real path is still the path stored; the rest are `skipped`.
+ */
+export function checkedFolders(
+  stored: readonly string[],
+  o: { start: string; home: string; stellaratorHome: string },
+): { folders: string[]; skipped: string[] } {
+  return checkFolders(stored, o, look(o.home, o.stellaratorHome))
+}
+
+function checkFolders(
+  stored: readonly string[],
+  o: { start: string; home: string; stellaratorHome: string },
+  seen: Look,
+): { folders: string[]; skipped: string[] } {
+  const folders: string[] = []
+  const skipped: string[] = []
+  for (const path of stored) {
+    let real: string | undefined
+    try {
+      real = realpathSync(path)
+    } catch {
+      // Gone.
+    }
+    if (real === path && refusal(path, { ...o, folders }, seen) === true) folders.push(path)
+    else skipped.push(path)
+  }
+  const ever = bound.get(o.start) ?? new Set<string>()
+  for (const f of folders) ever.add(f)
+  bound.set(o.start, ever)
+  return { folders, skipped }
+}
+
+/**
+ * The folders one command is given: the added ones that pass `checkedFolders`, the git places of every writable
+ * folder (the project's unless it is wide), and the stored ones left out. Throws past GIT_PLACES together.
+ */
+function commandFolders(
+  o: SandboxOptions,
+  wide: Wide | undefined,
+): { folders: string[]; gits: string[]; skipped: string[] } {
+  const home = homedir()
+  const seen = look(home, o.stellaratorHome)
+  const checked = checkFolders(
+    o.folders?.() ?? [],
+    {
+      start: o.project,
+      home,
+      stellaratorHome: o.stellaratorHome,
+    },
+    seen,
+  )
+  const gits = [...(wide ? [] : [o.project]), ...checked.folders].flatMap((dir) => seen.gits(dir))
+  if (gits.length > GIT_PLACES)
+    throw new Error(`the folders hold more than ${GIT_PLACES} git repositories`)
+  return { ...checked, gits }
+}
+
 async function openBwrap(
   o: SandboxOptions,
   cache: string,
+  wide: Wide | undefined,
 ): Promise<Sandbox | { unavailable: string }> {
   if (!['x64', 'ia32', 'arm64', 'arm'].includes(process.arch)) {
     return {
@@ -804,6 +1084,13 @@ async function openBwrap(
   if (!setsid) return { unavailable: `setsid (util-linux) is not installed in ${where}` }
   if (!('socketPath' in o.proxy))
     return { unavailable: 'the Linux sandbox needs the proxy on a Unix socket' }
+
+  // A wide folder is read-only to commands. Under /tmp, which they may write, it is bound read-only over itself:
+  // else a command could move a hidden credential target out from under its mount for the next one to read.
+  const drives = o.drives ?? wslDrives()
+  const project = driveCase(realOr(o.project), drives)
+  const wideInTmp = wide !== undefined && under(project, realOr('/tmp'))
+  const commandTmp = commandTmpdir('/tmp', project, wide, cache)
 
   // A socket outside the run folder (the fallback under the temporary directory, which commands may write) is
   // hidden from commands, so none can swap it for a link to another socket the bridge would then reach.
@@ -959,6 +1246,8 @@ async function openBwrap(
       if (closed) throw new Error('the sandbox stopped: it was closed')
       if (!alive() || userNs === undefined || netNs === undefined)
         throw new Error(`the sandbox stopped: ${why()}`)
+      const { folders, gits, skipped } = commandFolders(o, wide)
+      const writable = [...(wide ? [] : [o.project]), ...folders]
       const fds: number[] = []
       try {
         fds.push(openSync(seccompFile, 'r'))
@@ -987,27 +1276,28 @@ async function openBwrap(
         '/tmp',
       ]
       // Only /tmp: the temporary directory may be anywhere ($XDG_RUNTIME_DIR, which systemd reads units from).
+      // Under WSL each Windows drive is hidden whole, as a place hidden at one spelling is reached at another
+      // there; a wide project on one is read back, and what is bound after (the project, the folders added, the
+      // hidden places) shows through.
+      for (const drive of drives) args.push('--tmpfs', drive)
+      if (wide && drives.some((d) => under(project, d))) args.push('--ro-bind', project, project)
+      // After /tmp, before the proxy's folder and the folders added (which may lie in it): a wide folder under /tmp.
+      if (wideInTmp) args.push('--ro-bind', project, project)
       if (socketDirHidden) args.push('--tmpfs', socketDir)
-      args.push(c.readOnly ? '--ro-bind' : '--bind', o.project, o.project)
-      // Every folder from the project down to each git place is bound onto itself first: a mount point cannot be
-      // renamed, so a command cannot move the folder away and put a new .git in its place.
-      const gits = gitPlaces(o.project)
+      // A wide project is not bound writable: the read-only / holds it (under /tmp, the read-only bind above).
+      for (const dir of writable) args.push(c.readOnly ? '--ro-bind' : '--bind', dir, dir)
+      // Every folder from a writable folder down to each git place is bound onto itself first: a mount point
+      // cannot be renamed, so a command cannot move the folder away and put a new .git in its place. And every
+      // folder down to a file of the person's (`protect`): moved whole into a folder git ignores, the files
+      // would no longer be listed, and the next command could remove them there.
       const holders = new Set<string>()
-      for (const git of gits) {
-        for (let dir = dirname(git); dir !== o.project && under(dir, o.project); dir = dirname(dir))
+      for (const path of [...gits, ...(c.protect ?? [])]) {
+        const top = writable.find((w) => path !== w && under(path, w))
+        if (top === undefined) continue
+        for (let dir = dirname(path); dir !== top && under(dir, top); dir = dirname(dir))
           holders.add(dir)
       }
-      // And every folder down to a file of the person's (`protect`): moved whole into a folder git ignores,
-      // the files would no longer be listed, and the next command could remove them there.
-      for (const file of c.protect ?? []) {
-        for (
-          let dir = dirname(file);
-          dir !== o.project && under(dir, o.project);
-          dir = dirname(dir)
-        )
-          holders.add(dir)
-      }
-      // Read-only, the project holds nothing a command could move: no folder in it is bound writable again.
+      // Read-only, the folders hold nothing a command could move: no folder in them is bound writable again.
       if (!c.readOnly)
         for (const dir of [...holders].sort((a, b) => a.length - b.length))
           args.push('--bind', dir, dir)
@@ -1037,7 +1327,7 @@ async function openBwrap(
       args.push('--tmpfs', dirname(cache), '--bind', cache, cache)
       // By real path only: bwrap cannot mount over a link's name, and the list holds every link's real path.
       // Before the writable file, which may lie in a hidden folder (the session's).
-      for (const path of hiddenFromCommands(o.stellaratorHome, o.project)) {
+      for (const path of hiddenFromCommands(o.stellaratorHome, project, wide)) {
         args.push(...(isDir(path) ? ['--tmpfs', path] : ['--ro-bind', '/dev/null', path]))
       }
       args.push(
@@ -1068,8 +1358,9 @@ async function openBwrap(
         'sh',
         ...c.argv,
       )
-      const env = { ...sandboxEnv(c.env, port, o.proxyToken, cache), TMPDIR: '/tmp' }
-      return { file: nsenter, args, env, fds }
+      if (commandTmp !== '/tmp') mkdirSync(commandTmp, { recursive: true, mode: 0o700 })
+      const env = { ...sandboxEnv(c.env, port, o.proxyToken, cache), TMPDIR: commandTmp }
+      return { file: nsenter, args, env, fds, skipped }
     },
     close: stop,
   }
@@ -1157,8 +1448,12 @@ export function seatbeltProfile(o: {
   /** Left out when it must not be writable (see writableTmp). */
   tmpdir?: string
   hidden: string[]
-  /** `gitPlaces(project)`. */
+  /** The git places of the project (unless wide) and the folders added. */
   gits: string[]
+  /** The project is wide: commands write nothing in it. */
+  wide?: boolean
+  /** The folders added (real paths), writable as the project is. */
+  folders?: string[]
   /** This project's cache folder, under `<stellaratorHome>/cache`. */
   cache: string
   /** The proxy's loopback port: the one port commands may connect to. */
@@ -1171,13 +1466,14 @@ export function seatbeltProfile(o: {
   if (!Number.isInteger(o.proxyPort) || o.proxyPort < 1 || o.proxyPort > 65_535)
     throw new Error(`the proxy's port is not a port: ${o.proxyPort}`)
   const hidden = o.hidden.map((p): [string, boolean] => [p, isDir(p)])
-  const gits = [...new Set([join(o.project, '.git'), ...o.gits])]
+  const writable = [...(o.wide ? [] : [o.project]), ...(o.folders ?? [])]
+  const gits = [...new Set([...writable.map((w) => join(w, '.git')), ...o.gits])]
   // Seatbelt checks a rename against its source's path only, not the folders it holds: each place it protects,
   // and every folder above one, may not be removed or moved, so a command cannot move the project (under /tmp)
   // or a folder that holds a nested .git away, change its .git and move it back. (The places themselves, and
   // what is in the Stellarator folder but the cache, are refused every write already.)
-  const fixed = new Set([o.project, o.cache])
-  for (const place of [o.project, o.cache, o.stellaratorHome, ...gits, ...o.hidden])
+  const fixed = new Set([o.project, ...writable, o.cache])
+  for (const place of [o.project, ...writable, o.cache, o.stellaratorHome, ...gits, ...o.hidden])
     for (const dir of andAbove(dirname(place)))
       if (!under(dir, o.stellaratorHome) || dir === o.cache) fixed.add(dir)
   const protect = o.protect ?? []
@@ -1209,12 +1505,24 @@ export function seatbeltProfile(o: {
     // keystrokes from another terminal's /dev/ttys*. So no pseudo-terminal either (`script`, `expect` fail).
     `(deny file-read* ${deny([...hidden, [dirname(o.cache), true]])} (regex "^/dev/ttys[0-9]+$"))`,
     ...(o.output ? [`(allow file-read-metadata (literal ${str(o.output)}))`] : []),
-    `(allow file-write* (subpath ${str(o.project)}) (subpath "/private/tmp")${o.tmpdir ? ` (subpath ${str(o.tmpdir)})` : ''}` +
+    `(allow file-write* ${writable.map((w) => `(subpath ${str(w)}) `).join('')}(subpath "/private/tmp")${o.tmpdir ? ` (subpath ${str(o.tmpdir)})` : ''}` +
       ' (literal "/dev/null") (literal "/dev/tty") (subpath "/dev/fd"))',
+    // A wide folder is read-only to commands, under /private/tmp too (else a command could move a hidden
+    // credential target away for the next one to read); the folders added in it stay writable.
+    ...(o.wide && under(o.project, '/private/tmp')
+      ? [
+          `(deny file-write* ${deny([[o.project, true]])})`,
+          ...(writable.length > 0
+            ? [`(allow file-write* ${writable.map((w) => `(subpath ${str(w)})`).join(' ')})`]
+            : []),
+        ]
+      : []),
     // The hidden paths too: a project that is the home folder would otherwise let a command write ~/.ssh.
     `(deny file-write* ${deny([...gits.map((g): [string, boolean] => [g, true]), [o.stellaratorHome, true], ...hidden, ...protect.map((p): [string, boolean] => [p, false])])})`,
     // Plan mode: before the cache's and the writable file's rules, which may lie in a project that is the home folder.
-    ...(o.readOnly ? [`(deny file-write* ${deny([[o.project, true]])})`] : []),
+    ...(o.readOnly && writable.length > 0
+      ? [`(deny file-write* ${deny(writable.map((w): [string, boolean] => [w, true]))})`]
+      : []),
     `(allow file-read* file-write* (subpath ${str(o.cache)}))`,
     `(deny file-write-unlink ${deny([...fixed].map((p): [string, boolean] => [p, false]))})`,
     // Written only: not removed or replaced (by a link the harness would then read).
@@ -1254,6 +1562,7 @@ export function dropStaleProfiles(runDir: string): void {
 async function openSeatbelt(
   o: SandboxOptions,
   cache: string,
+  wide: Wide | undefined,
 ): Promise<Sandbox | { unavailable: string }> {
   const exec = '/usr/bin/sandbox-exec'
   if (!existsSync(exec)) return { unavailable: 'sandbox-exec is not installed' }
@@ -1282,6 +1591,7 @@ async function openSeatbelt(
     spec(c) {
       if (closed) throw new Error('the sandbox stopped: it was closed')
       const project = real(o.project)
+      const { folders, gits, skipped } = commandFolders(o, wide)
       const profile = seatbeltProfile({
         project,
         stellaratorHome: real(o.stellaratorHome),
@@ -1289,8 +1599,10 @@ async function openSeatbelt(
         // Made after this: its folder's real path, and its own name.
         ...(c.output && { output: join(real(dirname(c.output)), basename(c.output)) }),
         tmpdir: writableTmp(project),
-        hidden: hiddenFromCommands(o.stellaratorHome, project),
-        gits: gitPlaces(project),
+        hidden: hiddenFromCommands(o.stellaratorHome, project, wide),
+        gits: gits.map(real),
+        wide: wide !== undefined,
+        folders: folders.map(real),
         cache: real(cache),
         proxyPort: port,
         protect: c.protect?.map(real),
@@ -1300,11 +1612,19 @@ async function openSeatbelt(
       const file = join(o.runDir, `profile-${randomBytes(8).toString('hex')}.sb`)
       writeFileSync(file, profile, { mode: 0o600, flag: 'wx' })
       written.push({ path: file, at: Date.now() })
+      // Commands keep the person's TMPDIR, unless it lies in a wide folder under /private/tmp (read-only to them).
+      const tmp = c.env.TMPDIR ?? '/tmp'
+      const commandTmp = commandTmpdir(tmp, project, wide, real(cache))
+      if (commandTmp !== tmp) mkdirSync(commandTmp, { recursive: true, mode: 0o700 })
       return {
         file: exec,
         args: ['-f', file, ...c.argv],
-        env: seatbeltEnv(c.env, port, o.proxyToken, cache),
+        env: {
+          ...seatbeltEnv(c.env, port, o.proxyToken, cache),
+          ...(commandTmp !== tmp && { TMPDIR: commandTmp }),
+        },
         fds: [],
+        skipped,
       }
     },
     async close() {
