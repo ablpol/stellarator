@@ -785,7 +785,7 @@ test("in the interface a refusal is Polytrope's own line, and unauthenticated re
   })
   let ran = await run(UI, {}, 'hello\n')
   expect(ran.stdout).toContain(
-    "Needs you: Your balance is $0. Top up in Polytrope to keep going. Polytrope's top-up page: https://polytrope.ai/usage; /model picks another model.\n",
+    "Needs you: Your balance is $0. Top up in Polytrope to keep going. Polytrope's top-up page: https://polytrope.ai/receipts?add=credits; /model picks another model.\n",
   )
   expect(ran.stdout).not.toContain('The model API answered')
   answer = () => ({

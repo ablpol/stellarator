@@ -278,7 +278,7 @@ describe('pairMachine', () => {
     const done = pairMachine({ ...t, name: 'box', system: 'linux', say: heard.say, sleep: fast })
     const code = await heard.code
     expect(heard.lines).toContain(`Pairing code: ${code.slice(0, 3)} ${code.slice(3)}`)
-    expect(heard.lines.join('\n')).toContain('Settings › Account › Devices')
+    expect(heard.lines.join('\n')).toContain('Settings › Security › Devices')
     expect(await app.approve(code)).toBe('done')
     expect(await done).toEqual({ approver: 'phone' })
 

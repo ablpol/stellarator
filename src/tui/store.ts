@@ -10,7 +10,7 @@ import {
 } from 'node:fs'
 import { appendFile, mkdir } from 'node:fs/promises'
 import { homedir } from 'node:os'
-import { dirname, join, resolve } from 'node:path'
+import { dirname, join, relative, resolve } from 'node:path'
 import { readConfig } from '../config.js'
 import {
   asFunctionCall,
@@ -23,7 +23,7 @@ import {
   type SavedState,
 } from '../engine/index.js'
 import { type Agent, answersHere, type Card, type RunEvent, sameCard } from '../polytrope/agents.js'
-import { PolytropeError } from '../polytrope/api.js'
+import { DEFAULT_SERVER, PolytropeError } from '../polytrope/api.js'
 import { heldOf } from '../providers/keep.js'
 import {
   CUT_OFF,
@@ -52,14 +52,17 @@ import {
   compactAt,
   costText,
   type LeftJob,
+  type RunCommand,
   reasonOf,
   receipt,
   runTurn,
   statusOf,
   summaryOf,
   type ToolEvent,
+  type TurnResult,
   tokens,
   turnOf,
+  withCommands,
 } from '../run.js'
 import {
   type AskAnswer,
@@ -68,27 +71,44 @@ import {
   type AutoEntry,
   autoAsker,
 } from '../safety/ask.js'
-import type { Containment } from '../safety/containment.js'
+import {
+  type Containment,
+  type Crossing,
+  gateOf,
+  reachedWithoutAsking,
+  unguarded,
+  WALL_DOWN,
+} from '../safety/containment.js'
 import { type Mode, maySet, type Origin, turnFull } from '../safety/mode.js'
 import { outsideRun } from '../safety/programs.js'
 import { redactKnownSecrets } from '../safety/redact.js'
 import { addable, SYSTEM_DIRS, tilde, under, type Wide } from '../safety/sandbox.js'
+import { checksIn, type Check as ProjectCheck } from '../section/checks.js'
+import type { LapStep } from '../section/laps.js'
+import { type Change, changeOf } from '../section/steps.js'
+import { addCrossings } from '../session/crossings.js'
 import { redact } from '../session/redact.js'
 import { projectDir, type Session, writeAtomic } from '../session/session.js'
 import {
   firstLine,
   groupExists,
   groupLives,
+  type JobEnd,
   shellCwd,
   startedAfter,
   stopCommand,
+  stopLeft,
 } from '../tools/shell.js'
 import { canOsc52, copyText } from './clipboard.js'
 import { count, firstRun, isCommand, runCommand, unknownCommand } from './commands.js'
-import { type DiffLine, diffLines, diffStat, hunks, marked } from './diff.js'
+import type { DiffLine } from './diff.js'
 import type { Check, DoctorLive } from './doctor.js'
+import { type Pushed, pushOf } from './git.js'
 import { FENCE, isClose } from './markdown.js'
+import { createSection, type RaceView, type SectionAction, type SectionState } from './section.js'
 import { inert, stripInvisible } from './text.js'
+import { filesOf, saveTurn, type TurnRecord, turnRecords } from './turns.js'
+import { type Wall, wallOf } from './view/wall.js'
 
 export type NoticeTone = 'info' | 'ok' | 'warn' | 'needsYou'
 
@@ -99,8 +119,21 @@ export type NoticeTone = 'info' | 'ok' | 'warn' | 'needsYou'
  * and `piped` the line plain mode prints instead of reading an answer from piped input.
  */
 export type CardRequest =
-  | (Omit<AskRequest, 'kind'> & { kind: AskRequest['kind'] | 'agent' })
-  | (Omit<AskRequest, 'kind'> & { kind: 'confirm'; keys: string; piped: string })
+  | (Omit<AskRequest, 'kind' | 'later'> & {
+      kind: AskRequest['kind'] | 'agent'
+      /**
+       * Auto refused it and the person opened it (`/allow`): what it is about, as the agent is told of the answer.
+       * No step waits on it, and only a key at this terminal answers it.
+       */
+      permit?: string
+    })
+  | (Omit<AskRequest, 'kind'> & {
+      kind: 'confirm'
+      keys: string
+      piped: string
+      /** Keys of its own in place of yes: the store's `choose` takes one; tab says something else, in words. */
+      choices?: string[]
+    })
 
 /** What `CommandContext.confirm` asks: a title, the lines under it, its keys and its line for piped input. */
 export type Confirm = { title: string; details: string[]; keys: string; piped: string }
@@ -147,12 +180,14 @@ export interface HostedAgents {
   parkedLine(refillsAt?: string): Promise<string>
 }
 
-/** One printed thing; it never changes once emitted. */
-export type Item =
-  /** `from`: the device a message from afar came from. */
-  | { kind: 'user'; text: string; images: number; steered?: true; from?: string }
-  /** A finished block of the reply. */
-  | { kind: 'text'; markdown: string }
+/** One printed thing; it never changes once emitted. `wall` is the sandbox as it stood then; absent, there was none. */
+export type Item = Printed & { wall?: Wall }
+
+type Printed =
+  /** `from`: the device a message from afar came from. `agent`: the hosted agent it went to, outside the sandbox. */
+  | { kind: 'user'; text: string; images: number; steered?: true; from?: string; agent?: string }
+  /** A finished block of the reply; `plan`, in plan mode. */
+  | { kind: 'text'; markdown: string; plan?: true }
   | { kind: 'step'; step: StepView }
   /** ctrl+o: the step's whole output. */
   | { kind: 'expanded'; step: StepView }
@@ -160,8 +195,11 @@ export type Item =
   | { kind: 'notice'; tone: NoticeTone; text: string }
   /** `kept`: a `!!command`, whose output stays out of what the model is sent. */
   | { kind: 'shell'; command: string; output: string; code: number | null; kept?: true }
-  /** The card as answered, for the record; `note` is what the person said to do instead. */
-  | { kind: 'card'; request: CardRequest; answer: AskAnswer; note?: string }
+  /**
+   * The card as answered, for the record; `note` is what the person said to do instead. `folded`: the step after it
+   * says the same as a crossing, so a view that draws those leaves this out.
+   */
+  | { kind: 'card'; request: CardRequest; answer: AskAnswer; note?: string; folded?: true }
   /** The model reasoned for `ms`; `text` is what it showed, empty when the provider hid it. */
   | { kind: 'thought'; ms: number; text: string }
   /** `/btw`: a side question and its answer, shown dim and never part of the conversation. */
@@ -181,7 +219,12 @@ export interface StepView {
   /** edit and write: the change, with the line number of its first line when known. */
   diff?: { startLine?: number; lines: DiffLine[] }
   output: string
+  /** Where it left the project, or was held from leaving it: one a place, in order. */
+  crossings?: Crossing[]
 }
+
+/** The lists that take the whole window in the Ink view. */
+export type ScreenKind = 'rewind' | 'wall' | 'model' | 'jobs'
 
 export interface Picker {
   kind:
@@ -208,8 +251,12 @@ export interface Picker {
     | 'way'
     /** Whether the person trusts the start folder. */
     | 'trust'
+    /** Whether the worktrees an earlier race left go. */
+    | 'left'
     /** The mode a start opens in: the first run's step 5, /config's Mode at start. */
     | 'mode'
+    /** What Auto refused and a card could allow. */
+    | 'refused'
   /** May hold line breaks; each line is drawn. */
   title: string
   /** Lines between the title and the rows. */
@@ -224,7 +271,43 @@ export interface Picker {
   /** Its handler is running: the field is emptied and takes no key but ctrl+c. */
   busy?: true
   /** `search`: what typing matches besides the label (every prompt of a session), as whole words in it. */
-  rows: { id: string; label: string; detail: string; search?: string[] }[]
+  rows: {
+    id: string
+    label: string
+    detail: string
+    search?: string[]
+    /** What a `screen` draws of the row, in columns, in place of label and detail. */
+    cells?: ScreenCells
+  }[]
+  /**
+   * The Ink view draws this list on the whole window (view/Screen.tsx), from its rows' `cells`; plain mode and other
+   * devices see it as any other.
+   */
+  screen?: ScreenKind
+  /** What enter does there, when it is not what it does on that screen's first list. */
+  enter?: string
+  /** The names of the columns of a `screen`'s rows. */
+  headings?: string[]
+  /** What ctrl and a letter do with the chosen row, besides enter: `Store.pick` gets the letter. */
+  keys?: { key: string; words: string }[]
+  /** `/wall` opened over the card with this `cardSeq`, which waits behind it (`cardAside`). */
+  over?: number
+}
+
+/** One row of a screen: its columns, whether it stands for what is in use now, and where it crossed the wall. */
+export interface ScreenCells {
+  columns: string[]
+  /** The model in use, a job still running: the column with this number says so. */
+  live?: number
+  /** A second row under it. */
+  under?: string
+  /** An open gate, or the hosts a turn went out to; `shut`, a gate the person refused. */
+  crossed?: string
+  shut?: true
+  /** Said under the list while the row is chosen; `alarm`, what cannot be taken back. */
+  says?: { label: string; text: string; alarm?: true }[]
+  /** A place on the line: a turn, before which the rewind goes. */
+  turn?: true
 }
 
 export type Theme = 'night' | 'day' | 'auto'
@@ -278,7 +361,14 @@ export interface State {
   streaming: string
   /** Which block `streaming` is: a new number each time one starts, so a view can keep work per block. */
   streamBlock?: number
-  running: { callId: string; name: string; summary: string; startedAt: number } | null
+  running: {
+    callId: string
+    name: string
+    summary: string
+    startedAt: number
+    /** Where it has left the project so far. */
+    crossings?: Crossing[]
+  } | null
   /**
    * Why nothing is coming in: `rate limited (429)`, `anthropic is busy (529)`, a dropped stream
    * asked again. `until` is when the next try goes (null: now), `attempt` which try of how many.
@@ -301,11 +391,19 @@ export interface State {
     origin?: 'remote'
     /** The device it came from. */
     from?: string
+    /** It tells the agent of a yes to what Auto refused, by the request's id: never put back in the input. */
+    permit?: string
   }[]
   card: CardRequest | null
   /** 0, then one more each time a card is shown: an answer names the showing it answers. */
   cardSeq: number
   picker: Picker | null
+  /** The session's turns so far (turns.ts). */
+  turns: TurnRecord[]
+  /** The hosts the person's "always" opened in this project, as `host:port`; none while there is no sandbox. */
+  gates: string[]
+  /** A finished turn in plan mode left a plan: enter on the empty input approves it. When, in ms. */
+  planAt: number | null
   /** `contextPct` is null when unknown: after a rewind or a fork, until the next call measures it. */
   status: {
     model: string
@@ -320,8 +418,16 @@ export interface State {
      * plan's meter, when the plan pays. Null on other models, or when it could not be read.
      */
     balance: { leftUsd: number | null; low: boolean; planPct?: number } | null
+    /** The last call's tokens, the model's window when known, and the share read from the cache; none before a call. */
+    context?: { used: number; window: number | null; cached: number }
+    /** Files the agent changed in this session. */
+    files?: number
+    /** When the next turn's Full access was turned on, in ms. */
+    fullSince?: number
     /** Plan mode (/plan): each turn runs read-only, the sandbox holding the project read-only. */
     plan?: boolean
+    /** Whether the running turn is read-only (plan mode as it began, a /review); null when no turn runs. */
+    turnPlan?: boolean | null
     /** The jobs turns left running that still run: the status line counts them. */
     jobs?: number
     /** Who answers a request: the person (`ask`) or Auto. */
@@ -333,6 +439,12 @@ export interface State {
     /** The session can be reached from another device now. */
     remote?: true
   }
+  /** The commands this project checks itself with, as its manifest has them: none, no Section. */
+  checks: ProjectCheck[]
+  /** The run as the Section draws it (section.ts): null until it is first opened. */
+  section: SectionState | null
+  /** The race under way, or over and not yet decided. */
+  race: RaceView | null
   theme: Theme
   /** `"reducedMotion": true` in config.json: the spinner stands still, its seconds still count. */
   reducedMotion: boolean
@@ -376,8 +488,36 @@ export function waitLine(waiting: NonNullable<State['waiting']>, now: number): s
 export const steerable = (q: State['queue'][number]): boolean =>
   !q.steer && !q.images?.length && !q.readOnly && q.origin !== 'remote'
 
+/**
+ * The state as the keys and the window see it: a card behind `/wall`, opened over it, is not there, so no key can answer
+ * it. Another card takes the window back.
+ */
+export const cardAside = (state: State): State =>
+  state.card !== null && state.picker?.over === state.cardSeq ? { ...state, card: null } : state
+
 /** Whether commands run with no sandbox: the running turn's say, else the next turn's (Full access). */
 export const fullNow = (state: State): boolean => state.status.turnFull ?? state.status.full
+
+/** Whether the project is read-only: the running turn's say, else the next turn's (plan mode). */
+export const planNow = (state: State): boolean =>
+  state.status.turnPlan ?? state.status.plan === true
+
+/** The package registries as one gate: every command reaches them on port 443. */
+export const REGISTRY_GATE = 'package registries'
+/** An entry of the permissions file that opens what that gate has open already; one on the own network does not. */
+const isRegistry = (entry: string) => {
+  const at = entry.lastIndexOf(':')
+  return reachedWithoutAsking(entry.slice(0, at), Number(entry.slice(at + 1)))
+}
+/**
+ * What commands reach without asking, for the header and `/wall` alike: the hosts opened in this project (`gateOf`)
+ * and the package registries, which count as one; `any` in Auto, where a public site asks nobody. A plan reaches only
+ * what is open already, in Auto too.
+ */
+export const openGates = (state: State): { gates: string[]; any: boolean } => ({
+  gates: [...new Set(state.gates.filter((entry) => !isRegistry(entry)).map(gateOf)), REGISTRY_GATE],
+  any: state.status.mode === 'auto' && !planNow(state),
+})
 
 export interface Store {
   get(): State
@@ -424,16 +564,24 @@ export interface Store {
   answer(answer: AskAnswer, note?: string, seq?: number): boolean
   /**
    * The answer to the card showing as `seq` from another device (`from`, else "another device"): never to a `confirm`
-   * card, and "always" counts as "once". A note with no is a message from that device. False when nothing was
-   * answered.
+   * card or one `/allow` opened, and "always" counts as "once". A note with no is a message from that device. False
+   * when nothing was answered.
    */
   answerRemote(seq: number, answer: AskAnswer, note?: string, from?: string): boolean
+  /** One of the keys of a card with `choices`, for the card showing as `seq`. False when nothing was answered. */
+  choose(key: string, seq?: number): boolean
+  /** What a key of the Section does. */
+  section(action: SectionAction): void
   /** Stops every job turns left running; how many it stopped. */
   stopJobs(): Promise<number>
   /** Whether the session can be reached from another device now: the status line says so. */
   reachable(on: boolean): void
-  /** The picker's choice; null closes it. `typed` is what a picker with `input` was given. */
-  pick(id: string | null, typed?: string): void
+  /** The picker's choice; null closes it. `typed` is what a picker with `input` was given, `key` one of its letters. */
+  pick(id: string | null, typed?: string, key?: string): void
+  /** Leaves plan mode and sends the word to go on with the plan; nothing when no plan waits. */
+  approvePlan(): void
+  /** Whether `branch` is pushed (`pushOf`), by what git knows here; null in the demo, which has no branch of its own. */
+  pushed(branch: string): Promise<Pushed | null>
   /** The row the picker's cursor is on now, for a picker that shows a preview as it moves. */
   move(id: string): void
   /** The first run: the steps that ask how to run models, then a model, a theme and a mode; settles when it ends. */
@@ -443,8 +591,12 @@ export interface Store {
    * the question closes (at once when nothing is asked).
    */
   askTrust(): Promise<void>
+  /** At a start, after that question: whether the worktrees a race left here go. Settles when it is closed. */
+  askLeft(): Promise<void>
   /** ctrl+o */
   expandStep(): void
+  /** ctrl+w on a card: `/wall` over it; the card waits behind it, unanswered, until it closes. */
+  wallOverCard(): void
   /** Runs a command over the input, which stays as it is: esc esc (/rewind), alt+p (/model). */
   command(name: string): void
   asker: Asker
@@ -519,8 +671,11 @@ export interface CommandContext {
   contextLength(): number | undefined
   /** The person's hosted Polytrope agents, kept for a minute; none in the demo. */
   agents?(): Promise<Agent[]>
-  /** The jobs turns left running that still run, oldest first; `id` names one to the two below. */
-  jobs(): (LeftJob & { id: string })[]
+  /**
+   * The jobs turns left running, oldest first: those that still run, and this session's that ended since (`over`:
+   * when, and how). `id` names one to the two below.
+   */
+  jobs(): (LeftJob & { id: string; over?: { at: number; how: string } })[]
   /** The last `n` lines a job printed, masked; none for a job not listed. */
   jobTail(id: string, n: number): string[]
   /**
@@ -533,15 +688,24 @@ export interface CommandContext {
    * another device; false when the card is dropped (an interrupt, leaving).
    */
   confirm(card: Confirm): Promise<boolean>
+  /**
+   * `/allow`: opens what Auto refused in this session, the one there is or a list, as the card Ask would have shown.
+   * Settles once it is answered.
+   */
+  allow(): Promise<void>
   /** Shows the picker; `onPick` gets the id chosen, once; `onClose` is told when it closes unpicked; `onMove`, the row the cursor reaches. */
   picker(
     picker: Picker,
-    onPick: (id: string, typed?: string) => Promise<void>,
+    onPick: (id: string, typed?: string, key?: string) => Promise<void>,
     onClose?: () => void | Promise<void>,
     onMove?: (id: string) => void,
   ): void
   /** The colours the terminal shows when the theme is auto. */
   scheme(): 'night' | 'day'
+  /** A gate was opened or closed by hand. */
+  gatesChanged(): void
+  /** The session's turns changed under the view: a rewind, or its undo. */
+  turnsChanged(): Promise<void>
   /** True in plain mode, which cannot hide typing: a picker with `input` is never opened there. */
   plain: boolean
   /** Input is piped: a script, not a person. What lasts past this run is not changed from it. */
@@ -601,6 +765,8 @@ export interface CommandContext {
   ): void
   /** `/compact`: summarizes the conversation now, as the work in progress; `focus` is what to keep. */
   compact(focus: string): void
+  /** `/race`: the open checks, or what `args` says, given to two or three models at once. */
+  race(args: string): Promise<void>
   /** `/btw`: answers `question` beside the work in progress, which goes on; nothing of it is saved. */
   side(question: string): void
   /** Puts `text` on the clipboard: how it went (a tool's name, `OSC 52`), or null when it could not. */
@@ -634,7 +800,7 @@ export interface Usage {
    * The newest call that was not compaction's own: how full the conversation was then. None when a
    * rewind or a compaction came after it, since the conversation it measured is gone.
    */
-  last?: { inputTokens: number; outputTokens: number }
+  last?: { inputTokens: number; cachedTokens: number; outputTokens: number }
 }
 
 /** What a session's model calls added up to, from its events. Read whole: it is kept small. */
@@ -657,6 +823,7 @@ export function usageOf(dir: string): Usage {
     if (!e.quiet && !e.side) {
       usage.last = {
         inputTokens: Number(e.inputTokens) || 0,
+        cachedTokens: Number(e.cachedTokens) || 0,
         outputTokens: Number(e.outputTokens) || 0,
       }
     }
@@ -665,6 +832,22 @@ export function usageOf(dir: string): Usage {
   }
   return usage
 }
+
+/** A step as its lap keeps it. */
+const asLapStep = (step: StepView): LapStep => ({
+  name: step.name,
+  summary: step.summary,
+  ms: step.durationMs,
+  ok: step.ok,
+  result: step.result,
+  ...(step.diff && { diff: step.diff }),
+  ...(step.name === 'bash' && { output: step.output }),
+})
+
+/** The cards a crossing says the answer of. */
+const CROSSES = new Set<CardRequest['kind']>(['network_host', 'unsandboxed', 'write_outside'])
+/** Where a message to a hosted agent goes. */
+export const POLYTROPE_HOST = new URL(DEFAULT_SERVER).host
 
 const AGAIN = 'The work so far is saved; say go on to continue.'
 /** Before a `/btw` question, in the message the model reads; never saved. */
@@ -1030,10 +1213,20 @@ function filesLine(changed: Map<string, { added: number; removed: number }>): st
   return ` · ${changed.size} ${changed.size === 1 ? 'file' : 'files'} +${added} −${removed}`
 }
 
-const statOf = (lines: DiffLine[]) => {
-  const { added, removed } = diffStat(lines)
-  return `+${added} −${removed}`
+/** ` · 2 crossings`: how often the turn left the project; nothing when it never did. */
+function crossingsLine(crossings: readonly Crossing[]): string {
+  const open = crossings.filter((c) => c.open).length
+  return open === 0 ? '' : ` · ${count(open, 'crossing')}`
 }
+
+/** The status once the last call no longer measures the conversation: its share when it can still be said. */
+export const unmeasured = (
+  { context: _, ...status }: State['status'],
+  contextPct: number | null = null,
+): State['status'] => ({ ...status, contextPct })
+
+/** A line that starts a numbered step. */
+export const PLAN_STEP = /^\s{0,3}\d+[.)]\s+\S/m
 
 /**
  * `command` under bash in `cwd`, with no key in its environment, for at most SHELL_LIMIT_MS or
@@ -1258,8 +1451,9 @@ export function createStore(o: {
    * Opens the sandbox and its rules for the session in `sessionDir`; left out (a test's store), commands run
    * without it. A turn in Full access is given none, whatever this opens. Each session the store moves to gets its own, since what it has read decides what is
    * remembered; all of them close when the person leaves.
+   * `cwd`: a race's line, whose project is its worktree.
    */
-  contain?(sessionDir: string): Promise<Containment>
+  contain?(sessionDir: string, cwd?: string): Promise<Containment>
   /**
    * The start folder's recorded answer (undefined: none yet) and how to record one. Left out, nothing is asked and
    * the folder's files load, as in the demo.
@@ -1315,6 +1509,12 @@ export function createStore(o: {
     card: null,
     cardSeq: 0,
     picker: null,
+    turns: [],
+    gates: [],
+    planAt: null,
+    checks: checksIn(o.cwd),
+    section: null,
+    race: null,
     status: {
       model,
       contextPct: 0,
@@ -1359,7 +1559,8 @@ export function createStore(o: {
           : value
   // Every item passes the mask whole, so no field of one can carry a key to the screen.
   const emit = (item: Item) => {
-    state.items.push(scrub(item) as Item)
+    const wall = wallOf(state)
+    state.items.push({ ...(scrub(item) as Item), ...(wall && { wall }) })
     set({})
   }
   const notice = (tone: NoticeTone, text: string) => emit({ kind: 'notice', tone, text })
@@ -1456,6 +1657,12 @@ export function createStore(o: {
    * The cost from the session's events; with `meter`, the context meter too, from its last call
    * (a session opened or switched to). A conversation with no call recorded (a fork) is unknown.
    */
+  /** The figures of the last call, for the header: its tokens, the window, and the cache's share of what it read. */
+  const contextOf = (u: { inputTokens: number; cachedTokens: number; outputTokens: number }) => ({
+    used: u.inputTokens + u.outputTokens,
+    window: windowOf() ?? null,
+    cached: u.inputTokens > 0 ? u.cachedTokens / u.inputTokens : 0,
+  })
   const refreshCost = (meter = false) => {
     const usage = usageOf(session.dir)
     const costUsd = usage.known ? usage.usd : null
@@ -1466,7 +1673,22 @@ export function createStore(o: {
       : session.state.messages.length > 0
         ? null
         : 0
-    set({ status: { ...state.status, costUsd, contextPct } })
+    const { context: _, ...status } = state.status
+    set({ status: { ...status, costUsd, contextPct, ...(last && { context: contextOf(last) }) } })
+  }
+
+  /** Reads the session's turns again: at its opening, after a turn, a rewind and its undo. */
+  const refreshTurns = async () => {
+    const of = session
+    const turns = await turnRecords(of).catch(() => [])
+    if (of !== session) return
+    set({ turns, status: { ...state.status, files: filesOf(turns).length } })
+  }
+  /** Reads the open gates again: a stat, unless their file changed. */
+  const refreshGates = (containment: Containment | null) => {
+    if (!containment || !('platform' in containment.sandbox)) return
+    const { hosts } = containment.remembered()
+    if (hosts.join('\n') !== state.gates.join('\n')) set({ gates: [...hosts] })
   }
 
   /** What the last turn on Polytrope cost, to tell how many more the balance covers. */
@@ -1551,8 +1773,18 @@ export function createStore(o: {
   let leaving = false
   /** `!command`s run since the last message, to go with the next one to the model. */
   let held = ''
-  /** The jobs turns left running, with the folder of the session each ran in; `full`, started in Full access. */
-  const left: (LeftJob & { dir: string; done?: true; gone?: true; full?: true })[] = []
+  /**
+   * The jobs turns left running, with the folder of the session each ran in; `full`, started in Full access;
+   * `done`, how its command ended; `over`, when it was first seen not running.
+   */
+  const left: (LeftJob & {
+    dir: string
+    done?: JobEnd
+    gone?: true
+    full?: true
+    stopped?: true
+    over?: number
+  })[] = []
   /**
    * Whether a job's group still holds its processes, as shell.ts's `alive` asks. Once seen gone, or once its pid
    * names a process that started after it, it is gone for good: the pid may be given to another program, never to
@@ -1572,7 +1804,9 @@ export function createStore(o: {
   /** Counts again while a job is listed: a group that ends on its own tells nobody. */
   let recount: ReturnType<typeof setInterval> | null = null
   const countJobs = () => {
-    const jobs = running().length
+    const live = running()
+    for (const job of left) if (!live.includes(job)) job.over ??= now()
+    const jobs = live.length
     if ((state.status.jobs ?? 0) !== jobs) set({ status: { ...state.status, jobs } })
     if (jobs > 0 && !recount && !leaving) {
       recount = setInterval(countJobs, JOBS_RECOUNT_MS)
@@ -1587,34 +1821,50 @@ export function createStore(o: {
   const start = (job: (signal: AbortSignal) => Promise<boolean>) => {
     const current = new AbortController()
     controller = current
-    set({ busy: true })
+    set({ busy: true, planAt: null })
     work = (async () => {
       let ok = false
       try {
         ok = await job(current.signal)
+        // A lap the turn left without a check is ended here, its checks run as a command of the turn's would.
+        // Nothing is awaited when there is none: what is typed as a turn ends must find the session free.
+        const ending = leaving ? undefined : laps.finish(current.signal)
+        if (ending)
+          await ending.catch((error) => {
+            if (!current.signal.aborted) throw error
+          })
       } catch (error) {
         notice('needsYou', messageOf(error))
       }
       controller = null
       killJobs = () => {}
       currentJob = () => null
+      // A yes to what Auto refused lasts for the turn the agent was told of it in; stopped or failed, no turn is.
+      if (!ok || leaving) dropPermits()
+      for (const [id, { line }] of permits)
+        if (line === undefined && !state.queue.some((q) => q.permit === id)) permits.delete(id)
       const queued = state.queue
       // Busy stays on when the queue goes next, so nothing watching sees a gap between the turns.
       const next = queued.length > 0 && ok && !leaving
       // What goes next: a message from another device on its own, else what was typed here up to the next such
       // message, joined; the rest waits behind it, in order.
       const remoteAt = queued.findIndex((q) => q.origin === 'remote')
+      // The word of a yes to what Auto refused goes alone, ahead of what was typed: a file named in it is not the
+      // person's to attach, and one they named is.
+      const told = queued.findIndex((q) => q.permit === undefined)
       const take = !next
         ? queued.length
-        : remoteAt === 0
-          ? 1
-          : remoteAt < 0
-            ? queued.length
-            : remoteAt
+        : told > 0
+          ? told
+          : remoteAt === 0
+            ? 1
+            : remoteAt < 0
+              ? queued.length
+              : remoteAt
       const head = queued.slice(0, take)
       set({
         // No turn runs now: the next one decides its own.
-        status: { ...state.status, turnFull: null },
+        status: { ...state.status, turnFull: null, turnPlan: null },
         busy: next,
         running: null,
         waiting: null,
@@ -1656,6 +1906,57 @@ export function createStore(o: {
     })()
   }
 
+  /**
+   * Gives `work` a way to run commands outside a turn's own (the project's checks), under what holds the turn just
+   * run, or the next one: its sandbox or none, its plan mode, the same cards. The step shows as any step does.
+   */
+  const commands = async <T>(
+    signal: AbortSignal,
+    work: (run: RunCommand) => Promise<T>,
+  ): Promise<T> => {
+    const full = state.status.turnFull ?? turnFull(state.status.full, 'local')
+    const sealed = state.status.turnPlan ?? state.status.plan === true
+    set({ status: { ...state.status, turnFull: full, turnPlan: sealed } })
+    const containment = full ? null : await containmentOf(session)
+    return withCommands(
+      {
+        cwd: o.cwd,
+        home: o.home,
+        session,
+        asker,
+        secrets: keys(),
+        signal,
+        containment,
+        readOnly: sealed,
+        onCrossing(c) {
+          if (c.open) laps.crossed(c.to)
+          logCrossings([c], state.running?.summary ?? '')
+        },
+        onJobs(jobs) {
+          killJobs = jobs.kill
+          currentJob = jobs.current
+        },
+      },
+      (run) => work((command) => timed(command, run)),
+    )
+  }
+  /** A step's crossings to the project's log, for /wall; one that cannot be written costs only its line there. */
+  const logCrossings = (crossings: readonly Crossing[], command: string) => {
+    const at = now()
+    const records = crossings.map((c) => ({ at, ...c, command, session: session.id }))
+    void addCrossings(o.home, o.cwd, records).catch(() => {})
+  }
+  /** A check runs: the step that shows while it does. */
+  const timed = async (command: string, run: RunCommand) => {
+    const was = state.running
+    set({ running: { callId: 'check', name: 'bash', summary: mask(command), startedAt: now() } })
+    try {
+      return await run(command)
+    } finally {
+      set({ running: was })
+    }
+  }
+
   /** A message from another device that did not go: said, by its first line, never handed to the input. */
   const notSent = (from: string, text: string) =>
     notice('warn', `Not sent, from ${from}: ${text.split('\n')[0] ?? ''}`)
@@ -1684,7 +1985,7 @@ export function createStore(o: {
       'info',
       `Compacted the conversation to fit: ${tokens(report.sizeBefore)} → ${tokens(report.sizeAfter)} tokens. Earlier detail is now a summary; /rewind still reaches every turn.`,
     )
-    set({ status: { ...state.status, contextPct: pctOf(report.sizeAfter) } })
+    set({ status: unmeasured(state.status, pctOf(report.sizeAfter)) })
   }
 
   /**
@@ -1986,7 +2287,18 @@ export function createStore(o: {
       giveDraft(typed, [])
       return false
     }
-    emit({ kind: 'user', text: typed, images: 0 })
+    emit({ kind: 'user', text: typed, images: 0, agent: name })
+    void addCrossings(o.home, o.cwd, [
+      {
+        at: now(),
+        to: POLYTROPE_HOST,
+        kind: 'host',
+        open: true,
+        how: 'standing',
+        command: mask(firstLine(typed, 200)),
+        session: session.id,
+      },
+    ]).catch(() => {})
     // A run resumed after a pause starts its reply over: `fresh` is the reply since its last
     // run.started, `drawn` what was shown of it; only what is new is shown. `block` is the open
     // block, held back at its end while that could be the start of a key.
@@ -2136,7 +2448,7 @@ export function createStore(o: {
       flush()
       if (end === 'finished') {
         const line = await api.receipt(runId).catch(() => null)
-        if (line) emit({ kind: 'receipt', line: `${name} · ${line}` })
+        if (line) emit({ kind: 'receipt', line: `${name} · ${line} · 1 crossing` })
         return true
       }
       if (end === 'waiting') notice('needsYou', 'The run waits for you in Polytrope.')
@@ -2174,13 +2486,15 @@ export function createStore(o: {
     const full = turnFull(state.status.full, origin)
     // Only a message from another device makes a turn in Full access run with the sandbox.
     const afar = state.status.full && !full
-    set({ status: { ...state.status, turnFull: full } })
+    const sealed = readOnly || state.status.plan === true
+    set({ status: { ...state.status, turnFull: full, turnPlan: sealed } })
     // Nothing shows as sent until the turn has begun: until then the message goes back to the
     // input, as typed, so a /review comes back as the command that runs it read-only.
     const giveBack = (tone: NoticeTone, line: string, stopped = false) => {
       if (line) notice(tone, line)
-      if (from === undefined) giveDraft(typed, images, stopped)
-      else notSent(from, typed)
+      if (from !== undefined) notSent(from, typed)
+      // Nothing typed: the word of a yes to what Auto refused, which is not text to send again.
+      else if (typed || images.length > 0) giveDraft(typed, images, stopped)
       return false
     }
     const spent = usageOf(session.dir).usd
@@ -2228,8 +2542,9 @@ export function createStore(o: {
       // The line already says what is wrong and what to do (no key, no address).
       return giveBack('needsYou', messageOf(error))
     }
+    let n = 0
     try {
-      await session.beginTurn(text)
+      n = await session.beginTurn(text)
     } catch (error) {
       return giveBack(
         'needsYou',
@@ -2284,9 +2599,15 @@ export function createStore(o: {
       lineLength += piece.length
       if (lineBlank && piece.trim()) lineBlank = false
     }
+    /** The reply holds numbered steps: in plan mode, a plan to approve. */
+    let planned = false
     const finish = (text: string) => {
       const block = blockOf(text)
-      if (block.trim()) emit({ kind: 'text', markdown: block })
+      laps.said(mask(block))
+      if (PLAN_STEP.test(block)) planned = true
+      const plan = sealed && !readOnly
+      if (block.trim())
+        emit({ kind: 'text', markdown: block, ...(plan && { plan: true as const }) })
     }
     const flush = () => {
       finish(parts.join(''))
@@ -2349,37 +2670,38 @@ export function createStore(o: {
     }
     /** The lines each edit or write of this turn added and removed, by path, for the receipt. */
     const changed = new Map<string, { added: number; removed: number }>()
+    let steps = 0
+    // What ends the turn on screen: shown once it is saved, when a next message starts its own.
+    let ending: ReturnType<typeof endNotice> = null
+    let closing: Item | undefined
+    /** The calls told and not ended, the first of them running. */
+    const started: Omit<NonNullable<State['running']>, 'startedAt'>[] = []
+    const runNext = () => set({ running: started[0] ? { ...started[0], startedAt: now() } : null })
+    /** The turn's crossings, and the step's under way, as the sandbox tells them. */
+    const crossings: Crossing[] = []
+    let stepped: Crossing[] = []
     /** A file's text as it was before a `write` changed it, by call. */
     const before = new Map<string, string | null>()
+    const changedNames = () => [...changed.keys()].map((path) => relative(o.cwd, path))
     // As the file tools resolve it (run.ts gives the shell <session>/shell): after a `cd`, a
     // relative path is under the shell's folder, so one file is not counted under two names.
     const pathOf = (args: Record<string, unknown>) =>
       typeof args.path === 'string'
         ? resolve(shellCwd(join(session.dir, 'shell'), o.cwd), args.path)
         : null
-    /**
-     * How many matches an edit changed: replace_all changes each one, which its diff of one match
-     * does not show. The tool says the lines it changed, each match's lines times the matches.
-     */
-    const matchesOf = (e: Extract<ToolEvent, { phase: 'end' }>) => {
-      const old = e.args.old_string
-      if (e.args.replace_all !== true || typeof old !== 'string' || !old) return 1
-      const lines = old.split('\n').length - (old.endsWith('\n') ? 1 : 0)
-      try {
-        const { removed } = JSON.parse(e.output) as { removed?: unknown }
-        return typeof removed === 'number' && lines > 0
-          ? Math.max(1, Math.round(removed / lines))
-          : 1
-      } catch {
-        return 1
-      }
+    const receiptOf = (result: TurnResult): Extract<Item, { kind: 'receipt' }> => {
+      const polytrope = provider === 'polytrope'
+      // Only a Polytrope turn's cost tells how far the Polytrope balance goes.
+      if (polytrope) lastTurnUsd = result.costUsd
+      const notes = polytrope ? receiptNotes(result, restarted) : ''
+      const line =
+        receipt(result, bareModel(model)) + notes + filesLine(changed) + crossingsLine(crossings)
+      return { kind: 'receipt', line }
     }
-    const times = (stat: { added: number; removed: number }, n: number) => ({
-      added: stat.added * n,
-      removed: stat.removed * n,
-    })
-
-    const stepOf = (e: Extract<ToolEvent, { phase: 'end' }>): StepView => {
+    const stepOf = (
+      e: Extract<ToolEvent, { phase: 'end' }>,
+      change: Change | undefined,
+    ): StepView => {
       const { args } = e
       const path = pathOf(args)
       let result = ''
@@ -2387,18 +2709,17 @@ export function createStore(o: {
       if (e.name === 'bash') {
         const code = /^exit code: (\d+)/.exec(e.output)?.[1]
         if (code !== undefined) result = `exit ${code}`
-      } else if (e.ok && e.name === 'edit' && typeof args.new_string === 'string') {
-        const lines = diffLines(String(args.old_string ?? ''), args.new_string)
-        const startLine = path ? lineOf(path, args.new_string) : undefined
-        diff = { ...(startLine !== undefined && { startLine }), lines: marked(lines) }
-        const { added, removed } = times(diffStat(lines), matchesOf(e))
-        result = `+${added} −${removed}`
-      } else if (e.ok && e.name === 'write' && typeof args.content === 'string') {
-        const was = before.get(e.callId) ?? null
-        const lines = diffLines(was ?? '', args.content)
-        // As an edit shows: the changed lines with 3 of context, not the whole file from its top.
-        diff = hunks(marked(lines))
-        result = was === null ? `+${diffStat(lines).added}` : statOf(lines)
+      } else if (e.ok && e.name === 'read') {
+        // The lines it numbered: none for a picture or an empty file.
+        const shown = e.output.split('\n').filter((line) => /^ *\d+\t/.test(line)).length
+        if (shown > 0) result = count(shown, 'line')
+      } else if (change) {
+        const startLine =
+          e.name === 'edit' && path ? lineOf(path, String(args.new_string)) : undefined
+        diff = { ...change.diff, ...(startLine !== undefined && { startLine }) }
+        // A new file has only lines added.
+        const fresh = e.name === 'write' && (before.get(e.callId) ?? null) === null
+        result = `+${change.added}${fresh ? '' : ` −${change.removed}`}`
       }
       return {
         callId: e.callId,
@@ -2409,11 +2730,17 @@ export function createStore(o: {
         result,
         ...(diff && { diff }),
         output: e.output,
+        ...(stepped.length > 0 && { crossings: stepped }),
       }
     }
-
     try {
-      const contained = full ? null : await containmentOf(session)
+      const walls = await containmentOf(session).catch((error: unknown) => {
+        if (full) return null
+        throw error
+      })
+      const contained = full ? null : walls
+      /** The folders a file is inside of, as the sandbox counts them: nothing in a wide start folder is. */
+      const inside = () => [...(walls?.folder.wide ? [] : [o.cwd]), ...(walls?.folders() ?? [])]
       const bare = bareModel(model)
       const result = await runTurn({
         prompt,
@@ -2428,7 +2755,13 @@ export function createStore(o: {
         effort: session.meta.effort,
         budgetUsd: leftUsd,
         // Read when the turn starts: /plan during a turn counts from the next one.
-        readOnly: readOnly || state.status.plan === true,
+        readOnly: sealed,
+        onCrossing(c) {
+          crossings.push(c)
+          if (c.open) laps.crossed(c.to)
+          stepped = [...stepped, c]
+          if (state.running) set({ running: { ...state.running, crossings: stepped } })
+        },
         // Only what the person typed here: a /review's prompt is git's output, whose @ words name no file to send, and
         // a message from another device attaches nothing.
         attach: origin === 'local' && typed === text ? attachmentsOf(text, o.cwd) : [],
@@ -2485,7 +2818,11 @@ export function createStore(o: {
               ...(q.from !== undefined && { from: q.from }),
             })
           // A steer joins the turn as text: a file it names is not read in, which is said once.
-          if (taken.some((q) => q.origin !== 'remote' && attachmentsOf(q.text, o.cwd).length > 0))
+          if (
+            taken.some(
+              (q) => q.origin !== 'remote' && attachmentsOf(q.typed ?? q.text, o.cwd).length > 0,
+            )
+          )
             notice(
               'info',
               'Files named in a steer are not attached; send it as its own message to attach them.',
@@ -2499,27 +2836,48 @@ export function createStore(o: {
             flush()
             const path = pathOf(e.args)
             if (e.name === 'write' && path) before.set(e.callId, readOrNull(path))
-            set({
-              running: {
-                callId: e.callId,
-                name: e.name,
-                summary: mask(e.summary),
-                startedAt: now(),
-              },
+            // One response's calls are all told before the first runs, and they run one after the other.
+            started.push({
+              callId: e.callId,
+              name: e.name,
+              summary: mask(e.summary),
+              ...(full && e.name === 'bash' && { crossings: [WALL_DOWN] }),
             })
+            if (started.length === 1) runNext()
           } else {
-            set({ running: null })
-            const step = stepOf(e)
+            const at = started.findIndex((call) => call.callId === e.callId)
+            if (at >= 0) started.splice(at, 1)
+            const past = full && unguarded(e, pathOf(e.args), inside(), join(session.dir, 'shell'))
+            if (past) {
+              stepped = [past]
+              crossings.push(past)
+            }
+            runNext()
+            const change = changeOf(e, before.get(e.callId) ?? null)
+            const step = stepOf(e, change)
+            steps += 1
+            logCrossings(stepped, step.summary)
+            flushAnswered(stepped.length > 0)
+            stepped = []
+            refreshGates(contained)
             const path = pathOf(e.args)
-            if (step.diff && path) {
-              const { added, removed } = times(
-                diffStat(step.diff.lines),
-                e.name === 'edit' ? matchesOf(e) : 1,
-              )
+            if (change && path) {
+              const { added, removed } = change
               const was = changed.get(path) ?? { added: 0, removed: 0 }
               changed.set(path, { added: was.added + added, removed: was.removed + removed })
+              const files = new Set([...filesOf(state.turns), ...changedNames()]).size
+              if (files !== state.status.files) set({ status: { ...state.status, files } })
             }
             emit({ kind: 'step', step: kept(step) })
+            if (laps.following()) {
+              const file = path === null ? '' : relative(o.cwd, path)
+              laps.step(
+                scrub(asLapStep(step)) as LapStep,
+                change && path && !file.startsWith('..')
+                  ? { path: file, added: change.added, removed: change.removed }
+                  : undefined,
+              )
+            }
             before.delete(e.callId)
             // A command refused for the wide folder says, once a session, where a folder could be added.
             if (e.name === 'bash' && step.result !== 'exit 0' && contained?.folder?.wide) {
@@ -2546,12 +2904,20 @@ export function createStore(o: {
             }
           }
         },
+        afterTool: (e, run, home) =>
+          laps.after(e, (command) => timed(command, run), home, signal, n),
         onUsage(u) {
+          laps.used(u)
           // The cost moves with each call; the turn's end reads it again from the events.
           const was = state.status.costUsd
           const costUsd = was === null || u.cost === undefined ? null : was + u.cost
           set({
-            status: { ...state.status, contextPct: pctOf(u.inputTokens + u.outputTokens), costUsd },
+            status: {
+              ...state.status,
+              contextPct: pctOf(u.inputTokens + u.outputTokens),
+              context: contextOf(u),
+              costUsd,
+            },
           })
         },
         onLeftRunning(jobs) {
@@ -2563,8 +2929,8 @@ export function createStore(o: {
             left.push(entry)
             notice('info', jobLine(job))
             void job.ended
-              .then(() => {
-                entry.done = true
+              .then((end) => {
+                entry.done = end
                 countJobs()
                 return retire(dir)
               })
@@ -2590,17 +2956,17 @@ export function createStore(o: {
       })
       endThought()
       flush()
-      const end = endNotice(result.reason, budgetUsd)
-      if (end) notice(end.tone, end.text)
-      // Only a Polytrope turn's cost tells how far the Polytrope balance goes.
-      if (provider === 'polytrope') lastTurnUsd = result.costUsd
-      const notes = provider === 'polytrope' ? receiptNotes(result, restarted) : ''
-      emit({ kind: 'receipt', line: receipt(result, bare) + notes + filesLine(changed) })
+      ending = endNotice(result.reason, budgetUsd)
+      closing = receiptOf(result)
+      if (planned && state.status.plan && result.status === 'done') set({ planAt: now() })
       return result.status === 'done'
     } catch (error) {
       endThought()
       flush()
       const reason = reasonOf(error)
+      // What the turn spent and did before the error; none when no call was counted.
+      const failed = turnOf(error)
+      if (failed) closing = receiptOf(failed)
       // On Polytrope, a gateway refusal or a cut-off call is one line of its own words, as with -p.
       const refusal = provider === 'polytrope' ? refusalLine(error) : undefined
       // A key route's 401 or 403 is the key's: said without the provider's words.
@@ -2630,16 +2996,24 @@ export function createStore(o: {
           ? `${line} The work so far is saved; say go on to try again.`
           : withTopUp(line, error),
       )
-      // What a Polytrope turn spent before the error, as -p shows it.
-      const spent = provider === 'polytrope' ? turnOf(error) : undefined
-      if (spent) lastTurnUsd = spent.costUsd
-      if (spent)
-        emit({
-          kind: 'receipt',
-          line: receipt(spent, bareModel(model)) + receiptNotes(spent, restarted),
-        })
       return false
     } finally {
+      flushAnswered(false)
+      const spentUsd = usageOf(session.dir)
+      const stats = [...changed.values()]
+      await saveTurn(session, n, {
+        steps,
+        added: stats.reduce((sum, c) => sum + c.added, 0),
+        removed: stats.reduce((sum, c) => sum + c.removed, 0),
+        files: changedNames(),
+        usd: spentUsd.known ? Math.max(0, spentUsd.usd - spent - (sideUsd - sideAt)) : null,
+        crossings,
+        ...(sealed && { plan: true }),
+        ...(full && { full: true }),
+      }).catch(() => {})
+      await refreshTurns()
+      if (ending) notice(ending.tone, ending.text)
+      if (closing) emit(closing)
       refreshCost()
       void refreshBalance()
     }
@@ -2743,24 +3117,191 @@ export function createStore(o: {
     })
 
   // ---- Ask and Auto ----
+  /** What Auto refused in this session that a card could allow, oldest first, each request once. */
+  let refusals: { request: AskRequest; title: string; why: string }[] = []
+  /**
+   * The person's yes to one of them, by its request's id, until the agent asks for it again: it counts once, for
+   * that very request, while `now` (`Later.now`) is what it was as the card opened.
+   */
+  const permits = new Map<string, { now: string; answer: AskAnswer; line?: number }>()
+  /** The yeses Auto's guard has not read yet as the person's own (`Asker.permitted`). */
+  const spent = new Set<string>()
+  /** Ends with the mode or the session: the card `/allow` opened goes with it. */
+  let allowing = new AbortController()
+  /** Every yes not used yet is off, and what would tell the agent of it. */
+  const dropPermits = () => {
+    permits.clear()
+    if (state.queue.some((q) => q.permit)) set({ queue: state.queue.filter((q) => !q.permit) })
+  }
+  /** No line of the race asks any more: what Auto refused one, and a yes to it, go with them. */
+  const lineAnswersOff = () => {
+    refusals = refusals.filter((r) => r.request.line === undefined)
+    for (const [id, { line }] of permits) if (line !== undefined) permits.delete(id)
+  }
+  /** The mode or the session changes: what was answered for Auto there is no answer here. */
+  const endAllowing = () => {
+    dropPermits()
+    allowing.abort(new DOMException('The mode changed.', 'AbortError'))
+    allowing = new AbortController()
+  }
+  /** Whether the request Auto refuses now had a yes that no longer counts. */
+  let changed = false
   /** One for the session: what it shows of a site is shown once however often it is reached. */
-  const auto = autoAsker({ home: homedir(), show: (entry) => emit({ kind: 'auto', ...entry }) })
+  const auto = autoAsker({
+    home: homedir(),
+    script: o.piped === true,
+    plain: o.plain === true,
+    show(entry, request) {
+      const lines = changed
+        ? ['You allowed it, but what its card showed, or a file behind it, has changed since.']
+        : []
+      emit({ kind: 'auto', ...entry, lines: [...lines, ...entry.lines] })
+      if (request?.later)
+        refusals = [
+          ...refusals.filter((r) => r.request.id !== request.id),
+          { request, title: entry.title, why: entry.lines[0] ?? '' },
+        ]
+    },
+  })
   /**
    * The store's cards go to the person, always. A request from a command goes to Auto while the mode is Auto and to
    * a card otherwise; a switch counts from the next request.
    */
   const asker: Asker = {
+    get auto() {
+      return state.status.mode === 'auto'
+    },
     ask(request, signal) {
-      if (state.status.mode === 'auto') return auto.ask(request, signal)
+      if (state.status.mode === 'auto') {
+        const permit = permits.get(request.id)
+        permits.delete(request.id)
+        // Asked before the agent was told: told now, it would do it a second time, or ask in vain.
+        if (state.queue.some((q) => q.permit === request.id))
+          set({ queue: state.queue.filter((q) => q.permit !== request.id) })
+        spent.delete(request.id)
+        changed = permit !== undefined && permit.now !== request.later?.now()
+        if (!permit || changed || signal.aborted) {
+          // Its line is shown before this returns.
+          const answer = auto.ask(request, signal)
+          changed = false
+          return answer
+        }
+        refusals = refusals.filter((r) => r.request.id !== request.id)
+        spent.add(request.id)
+        return Promise.resolve(permit.answer)
+      }
       // An Auto refusal of the same request, left unread by a switch, is not this answer's words.
       auto.refusal?.(request.id)
       return ask(request, signal)
     },
     // Read for what Auto refused, whichever mode it is by then: only an Auto no leaves words.
     refusal: (id) => auto.refusal?.(id),
+    permitted: (id) => spent.delete(id),
     refused(what, path, why) {
       if (state.status.mode === 'auto') auto.refused?.(what, path, why)
     },
+  }
+  /** Opens the card of what Auto refused; a yes is kept for the agent's next try, which it is told to make. */
+  const openRefused = async (id: string) => {
+    const refused = refusals.find((r) => r.request.id === id)
+    if (!refused || !mayAllow()) return
+    const { later, ...request } = refused.request
+    if (!later) return
+    const { signal } = allowing
+    const now = later.now()
+    const permit =
+      request.kind === 'unsandboxed'
+        ? `run outside the sandbox: ${firstLine(refused.title, 300)}`
+        : refused.title
+    let answer: AskAnswer
+    try {
+      answer = await ask({ ...request, sources: later.sources(), permit }, signal)
+    } catch {
+      // Withdrawn (an interrupt, another mode, leaving): it can be opened again.
+      return
+    }
+    const answered = () => {
+      refusals = refusals.filter((r) => r !== refused)
+    }
+    if (signal.aborted) return
+    if (answer === 'no') return answered()
+    // Plan mode may have begun while the card was open.
+    if (!mayAllow()) return
+    if (later.now() !== now)
+      return notice(
+        'info',
+        'Not allowed: what the card showed, or a file behind it, changed while it was open. /allow opens it as it is now.',
+      )
+    // As on a card in Ask: an "always" is kept, and counts this time too, where the card offers a "once".
+    if (answer === 'always' && later.always) {
+      try {
+        await later.always()
+      } catch (error) {
+        notice('warn', `It could not be remembered: ${sentence(messageOf(error))}`)
+        if (!request.options.includes('once')) return
+      }
+      void containmentOf(session).then(refreshGates)
+      if (signal.aborted) return
+      if (!request.options.includes('once')) answered()
+    }
+    const { line } = request
+    if (request.options.includes('once'))
+      permits.set(id, {
+        now,
+        answer: later.always ? 'once' : answer,
+        ...(line !== undefined && { line }),
+      })
+    const how =
+      answer === 'always'
+        ? 'from now on in this project'
+        : request.kind === 'git_repo'
+          ? 'for this session'
+          : 'this one time'
+    const again =
+      answer === 'always'
+        ? 'Make the same call again, unchanged, unless it has run since.'
+        : 'Make the same call again, unchanged.'
+    const text = mask(`I allow this, ${how}: ${permit}\n${again}`)
+    if (line !== undefined) {
+      if (!laps.tell(text, line)) permits.delete(id)
+      return
+    }
+    // The command in it is the agent's, so none of it counts as typed: no file it names with @ is attached.
+    if (state.busy) set({ queue: [{ text, typed: '', steer: true, permit: id }, ...state.queue] })
+    else message(text, [], 'local', false, '')
+  }
+  /** Whether what Auto refused can be allowed now, saying why not. */
+  const mayAllow = (): boolean => {
+    const why =
+      state.status.mode !== 'auto'
+        ? '/allow is for Auto, where what would leave the sandbox is refused without asking.'
+        : planNow(state)
+          ? 'Plan mode is read-only, so nothing is allowed in it: /plan leaves it.'
+          : undefined
+    if (why) notice('info', why)
+    return why === undefined
+  }
+  /** `CommandContext.allow`: only by a key at this terminal. */
+  const allow = async (origin: Origin): Promise<void> => {
+    if (origin === 'remote' || o.piped)
+      return notice('info', 'What Auto refused is allowed only by a key at this terminal.')
+    if (!mayAllow()) return
+    const open = refusals.filter((r) => !permits.has(r.request.id)).reverse()
+    if (open.length === 0)
+      return notice('info', 'Auto has refused nothing in this session that you can allow.')
+    if (open.length === 1) return openRefused(open[0]?.request.id as string)
+    ctx.picker(
+      {
+        kind: 'refused',
+        title: `What Auto refused${o.plain ? '' : ' · enter opens its card'}`,
+        rows: open.map((r) => ({
+          id: r.request.id,
+          label: firstLine(r.title, 200),
+          detail: r.why,
+        })),
+      },
+      openRefused,
+    )
   }
   /** Why the sandbox cannot run, once it has said. */
   let unavailableWhy = ''
@@ -2777,7 +3318,7 @@ export function createStore(o: {
   const MODE_LINES: Record<'ask' | 'auto', string[]> = {
     auto: [
       '● Auto. Nothing asks: new sites are reached and .env files are read.',
-      '  What would leave the sandbox is refused and shown. shift+tab for Ask.',
+      '  What would leave the sandbox is refused; /allow permits it. shift+tab for Ask.',
     ],
     ask: ['● Ask. What steps outside the sandbox asks first. shift+tab for Auto.'],
   }
@@ -2787,6 +3328,7 @@ export function createStore(o: {
    */
   const enterMode = (to: 'ask' | 'auto') => {
     const wasFull = state.status.full
+    endAllowing()
     set({ status: { ...state.status, mode: to, full: false } })
     const lines = [...MODE_LINES[to]]
     if (wasFull && state.status.turnFull === true) {
@@ -2810,7 +3352,8 @@ export function createStore(o: {
   ]
   /** Full access from the next turn; the line says whether the turn running keeps the sandbox meanwhile. */
   const enterFull = () => {
-    set({ status: { ...state.status, mode: 'ask', full: true } })
+    endAllowing()
+    set({ status: { ...state.status, mode: 'ask', full: true, fullSince: now() } })
     notice(
       'info',
       state.status.turnFull === false
@@ -2907,7 +3450,7 @@ export function createStore(o: {
     wants = null
     if (may !== true) return notice('info', may)
     if (to === 'auto') return enterMode('auto')
-    set({ status: { ...state.status, mode: 'ask', full: true } })
+    set({ status: { ...state.status, mode: 'ask', full: true, fullSince: now() } })
     notice('warn', ['Full access is on.', ...FULL_BODY].join('\n'))
   }
   /** `CommandContext.pickMode`. */
@@ -2954,6 +3497,7 @@ export function createStore(o: {
    */
   const leaveAuto = (why: string) => {
     if (state.status.mode !== 'auto') return
+    endAllowing()
     set({ status: { ...state.status, mode: 'ask' } })
     notice('needsYou', `Auto needs the sandbox, which cannot run here: ${why}.`)
   }
@@ -2989,6 +3533,7 @@ export function createStore(o: {
             notice('info', '  /add-dir <folder> lets them work in one.')
           }
         }
+        refreshGates(containment)
         const now = 'platform' in containment.sandbox ? 'on' : 'unavailable'
         if (now === state.header.sandbox) return
         if ('unavailable' in containment.sandbox) unavailableWhy = containment.sandbox.unavailable
@@ -3032,9 +3577,22 @@ export function createStore(o: {
   }
 
   // ---- pickers and commands ----
-  let onPick: ((id: string, typed?: string) => Promise<void>) | null = null
+  let onPick: ((id: string, typed?: string, key?: string) => Promise<void>) | null = null
   let onClose: (() => void | Promise<void>) | null = null
   let onMove: ((id: string) => void) | null = null
+  /** The card `/wall` was last opened over, by its showing. */
+  let walled: number | null = null
+  /**
+   * Runs what opens the next list over a card with `list` there meanwhile, which takes no key: one pressed for the
+   * next list must not find the card.
+   */
+  const keepOver = (list: Picker, work: () => Promise<void>) => {
+    const held: Picker = { ...list, busy: true }
+    set({ picker: held })
+    return work().finally(() => {
+      if (state.picker === held) set({ picker: null })
+    })
+  }
   /** Commands and picks still running: leaving waits for them, so none acts on a closed session. */
   const pending = new Set<Promise<void>>()
   const track = (work: Promise<void>) => {
@@ -3077,6 +3635,15 @@ export function createStore(o: {
     from?: string,
   ) => {
     if (leaving) return
+    // While a race runs, the project is not to be changed under it: words go to the line chosen.
+    if (state.race) {
+      if (from !== undefined) notSent(from, text)
+      else if (images.length > 0) {
+        notice('info', 'A line of a race takes words only, no picture.')
+        giveDraft(text, images)
+      } else laps.tell(text)
+      return
+    }
     if (state.busy) {
       const queued = {
         text,
@@ -3120,10 +3687,21 @@ export function createStore(o: {
     return true
   }
 
+  /** The cards answered since the step began, held for its end. */
+  const answered: Extract<Item, { kind: 'card' }>[] = []
+  const flushAnswered = (folded: boolean) => {
+    for (const item of answered.splice(0))
+      emit({ ...item, ...(folded && { folded: true as const }) })
+  }
+  /** The key the card with `choices` was answered by; `said` for a no with words, on their way to the model. */
+  let chosen: string | null = null
   /** Answers the card showing (as `seq`, when given). A note with no from another device (`from`) is a message from it. */
   const answerCard = (answer: AskAnswer, note?: string, seq?: number, from?: string): boolean => {
     const entry = cards[0]
     if (!entry?.request.options.includes(answer)) return false
+    // One with keys of its own has no yes: only `choose` answers it so.
+    if (entry.request.kind === 'confirm' && entry.request.choices && answer !== 'no' && !chosen)
+      return false
     // An answer that names a showing answers only that one: a late one lands on no card that came after it.
     if (seq !== undefined && seq !== state.cardSeq) return false
     cards.shift()
@@ -3131,18 +3709,37 @@ export function createStore(o: {
     // As a typed message is: what hides text taken out, and a key never in clear.
     // A hosted agent's card takes no note: Polytrope's decide route has none to carry; nor does the store's own.
     const said =
-      answer === 'no' && note && entry.request.kind !== 'agent' && entry.request.kind !== 'confirm'
+      answer === 'no' &&
+      note &&
+      entry.request.kind !== 'agent' &&
+      (entry.request.kind !== 'confirm' || entry.request.choices)
         ? mask(stripInvisible(note).text).trim()
         : ''
-    // A hosted agent's card is recorded once its answer is sent, if it is.
-    if (entry.request.kind !== 'agent')
-      emit({ kind: 'card', request: entry.request, answer, ...(said && { note: said }) })
+    // A hosted agent's card is recorded once its answer is sent, if it is. One about leaving the project waits for
+    // its step, which says the same as a crossing; plain mode prints as it goes, so it does not wait there.
+    if (entry.request.kind !== 'agent') {
+      const { request } = entry
+      const permit = request.kind !== 'confirm' && request.permit !== undefined
+      if (!o.plain && !said && !permit && CROSSES.has(request.kind) && state.running)
+        answered.push({ kind: 'card', request, answer })
+      else emit({ kind: 'card', request, answer, ...(said && { note: said }) })
+    }
+    const { permit } = entry.request as { permit?: string }
+    // Nothing waits on a card /allow opened, so its note says what it is about, and is a message where no turn runs.
+    const words = permit === undefined ? said : `I do not allow this: ${mask(permit)}\n${said}`
+    const { line } = entry.request
+    if (entry.request.kind === 'confirm' && entry.request.choices && said) chosen = 'said'
+    // On a race's line's card the words are for that line, not for the agent here.
     // A note from afar is that device's message: never the draft, never joined with typed text, never in Full access.
-    if (said)
+    // Only the note counts as typed: what it is about is the agent's text, whose @ words attach nothing.
+    if (said && line !== undefined) laps.tell(words, line)
+    else if (said && permit !== undefined && !state.busy) message(words, [], 'local', false, said)
+    else if (said)
       set({
         queue: [
           {
-            text: said,
+            text: words,
+            ...(permit !== undefined && { typed: said }),
             steer: true,
             ...(from !== undefined && { origin: 'remote' as const, from }),
           },
@@ -3154,9 +3751,18 @@ export function createStore(o: {
     return true
   }
 
+  const choose = (key: string, seq?: number): boolean => {
+    const request = cards[0]?.request
+    if (request?.kind !== 'confirm' || !request.choices?.includes(key)) return false
+    if (seq !== undefined && seq !== state.cardSeq) return false
+    chosen = key
+    return answerCard('once', undefined, seq)
+  }
+
   let quitting: Promise<void> | null = null
   const interrupt = (kill = true) => {
     for (const each of sides) each.abort()
+    laps.halt()
     if (!controller?.signal.aborted) controller?.abort()
     else if (kill) killJobs()
     const reason =
@@ -3253,6 +3859,8 @@ export function createStore(o: {
     deliver(text, images, origin)
   }
 
+  /** What a race left on disk, to say on the way out. */
+  let goodbye: string[] = []
   const store: Store = {
     get: () => state,
     subscribe(listener) {
@@ -3269,15 +3877,20 @@ export function createStore(o: {
     },
     takeQueue() {
       // A message from another device is never handed to the input, where it would go again as the person's own.
-      const mine = state.queue.filter((q) => q.origin !== 'remote')
-      if (mine.length > 0) set({ queue: state.queue.filter((q) => q.origin === 'remote') })
+      // Nor is the word of a yes to what Auto refused: it is not text to edit.
+      const stays = (q: State['queue'][number]) => q.origin === 'remote' || q.permit !== undefined
+      const mine = state.queue.filter((q) => !stays(q))
+      if (mine.length > 0) set({ queue: state.queue.filter(stays) })
       return mine.map(({ typed, ...q }) => (typed === undefined ? q : { ...q, text: typed }))
     },
     interrupt,
     answer: (answer, note, seq) => answerCard(answer, note, seq),
+    choose,
+    section: (action) => laps.act(action),
     answerRemote(seq, answer, note, from = 'another device') {
-      // A `confirm` card is answered only by a key here: from afar it stays open.
-      if (!cards[0] || cards[0].request.kind === 'confirm') return false
+      // A `confirm` card, and one /allow opened, is answered only by a key here: from afar it stays open.
+      const request = cards[0]?.request
+      if (!request || request.kind === 'confirm' || request.permit !== undefined) return false
       // What lasts is changed only at this terminal: "always" from afar is "once" (a card without it stays open).
       return answerCard(answer === 'always' ? 'once' : answer, note, seq, from)
     },
@@ -3290,7 +3903,19 @@ export function createStore(o: {
       const { remote: _, ...status } = state.status
       set({ status: on ? { ...status, remote: true } : status })
     },
-    pick(id, typed) {
+    async pushed(branch) {
+      return o.demo ? null : pushOf(o.cwd, join(session.dir, 'shell'), o.home, branch)
+    },
+    approvePlan() {
+      if (state.planAt === null || state.busy || !state.status.plan) return
+      set({ planAt: null })
+      track(
+        runCommand(ctx, '/plan', '').then(() =>
+          sendFrom('Go ahead with the plan.', undefined, 'local'),
+        ),
+      )
+    },
+    pick(id, typed, key) {
       const shown = state.picker
       // A field is picked with what was typed, once; the picker stays, emptied, until its handler
       // settles, then closes unless the handler opened another.
@@ -3321,13 +3946,15 @@ export function createStore(o: {
       onPick = null
       onClose = null
       onMove = null
+      const next =
+        id !== null && handler && rows.some((row) => row.id === id)
+          ? () => handler(id, undefined, key)
+          : closed
+      if (shown?.over !== undefined && next) return track(keepOver(shown, async () => next()))
       set({ picker: null })
-      if (id !== null && handler && rows.some((row) => row.id === id)) track(handler(id))
       // Tracked, so leaving waits for what a close does (the first run's `setup` write).
-      else {
-        const after = closed?.()
-        if (after) track(after)
-      }
+      const after = next?.()
+      if (after) track(after)
     },
     move(id) {
       if (state.picker && !state.picker.busy) onMove?.(id)
@@ -3335,6 +3962,10 @@ export function createStore(o: {
     setup() {
       // Not tracked: each pick's handler is, and a run left at a closed picker never settles.
       return firstRun(ctx).catch((error: unknown) => notice('warn', messageOf(error)))
+    },
+    async askLeft() {
+      if (o.piped || o.demo || leaving) return
+      await laps.askLeft().catch((error: unknown) => notice('warn', messageOf(error)))
     },
     async askTrust() {
       const trust = o.trust
@@ -3410,8 +4041,12 @@ export function createStore(o: {
       // With a card showing, all of it: the card may have had to cut its title, its rows or its sources.
       if (state.card) {
         const { title, sources } = state.card
+        const rule = state.card.rule ? [`Held by ${state.card.rule}`] : []
         const read = sources.length > 0 ? [`after reading: ${sources.join(', ')}`] : []
-        notice('info', `The whole card:\n${[title, ...cardRows(state.card), ...read].join('\n')}`)
+        notice(
+          'info',
+          `The whole card:\n${[...rule, title, ...cardRows(state.card), ...read].join('\n')}`,
+        )
         return
       }
       // Every step and thought, newest first, to filter by typing; the one picked is printed whole.
@@ -3444,6 +4079,25 @@ export function createStore(o: {
         }
       })
     },
+    wallOverCard() {
+      if (!state.card) return
+      const { picker } = state
+      // The wall was open when the card came: it comes back over it.
+      if (picker?.screen === 'wall' && !picker.busy)
+        set({ picker: { ...picker, over: state.cardSeq } })
+      else if (picker) notice('info', 'A list is open under this card: answer the card first.')
+      else {
+        walled = state.cardSeq
+        const opening: Picker = {
+          kind: 'sandbox',
+          screen: 'wall',
+          title: '',
+          rows: [],
+          over: walled,
+        }
+        track(keepOver(opening, () => runCommand(ctx, '/wall', '')))
+      }
+    },
     command(name) {
       track(runCommand(ctx, name, ''))
     },
@@ -3463,7 +4117,7 @@ export function createStore(o: {
       // Nothing is drawn once the person has left: the jobs are not counted again.
       if (recount) clearInterval(recount)
       recount = null
-      if (state.busy || sides.size > 0) interrupt()
+      if (state.busy || state.race || sides.size > 0) interrupt()
       if (force) {
         killJobs()
         for (const job of left.splice(0)) {
@@ -3482,6 +4136,7 @@ export function createStore(o: {
         await work
         await Promise.all(pending)
         await historyWrites
+        goodbye = await laps.close()
         await session.close()
         await Promise.all(
           [...containments.values()].map((opening) =>
@@ -3512,6 +4167,7 @@ export function createStore(o: {
       // --demo the scripted provider would not answer.
       const demoFlags = o.demo ? `--demo --cwd ${shellWord(o.cwd)} ` : ''
       return [
+        ...goodbye,
         ...left.filter(lives).map(jobLine),
         ...(o.throwaway
           ? []
@@ -3552,6 +4208,7 @@ export function createStore(o: {
     setMode,
     pickMode: (to) => pickMode(to, 'local'),
     trustFolder: (value) => trustFolder(value, 'local'),
+    allow: () => allow('local'),
     home: o.home,
     cwd: o.cwd,
     now,
@@ -3573,13 +4230,25 @@ export function createStore(o: {
     },
     contextLength: () => windowOf(),
     ...(o.agents && { agents: agentsNow }),
+    gatesChanged: () => void containmentOf(session).then(refreshGates),
+    turnsChanged: () => {
+      // What Auto refused in a turn taken back is not in the conversation any more.
+      endAllowing()
+      refusals = []
+      set({ planAt: null })
+      laps.reload()
+      return refreshTurns()
+    },
     plain: o.plain ?? false,
     scheme: () => o.scheme?.() ?? 'night',
     picker(picker, handler, closed, moved) {
       onPick = handler
       onClose = closed ?? null
       onMove = moved ?? null
-      set({ picker: scrub(picker) as Picker })
+      // Every list `/wall` goes on to stands over the card it was opened over, for as long as that card waits.
+      const over =
+        picker.screen === 'wall' && state.card && walled === state.cardSeq ? { over: walled } : {}
+      set({ picker: scrub({ ...picker, ...over }) as Picker })
     },
     ...(o.account && { account: o.account }),
     ...(o.routes && { routes: o.routes }),
@@ -3628,6 +4297,8 @@ export function createStore(o: {
       session = next
       model = next.model ?? model
       held = ''
+      endAllowing()
+      refusals = []
       set({
         header: {
           ...state.header,
@@ -3637,7 +4308,9 @@ export function createStore(o: {
           local: next.meta.local,
         },
         status: { ...state.status, model, effort: next.meta.effort, plan: next.meta.plan === true },
+        planAt: null,
       })
+      void refreshTurns()
       refreshCost(true)
       lastFunding = undefined
       void refreshBalance()
@@ -3646,12 +4319,20 @@ export function createStore(o: {
       if (again) replay()
       // Opened now, so a turn on it does not wait for it; the one before stays open for its jobs.
       if (o.contain) sandboxOf(next)
+      laps.reload(true)
       await retire(was.dir)
     },
     containment: () => containmentOf(session),
     jobs() {
       countJobs()
-      return running().map((job) => ({ ...job, id: String(left.indexOf(job)) }))
+      return left.flatMap(({ over: at, ...job }, i) => {
+        const id = String(i)
+        if (at === undefined) return [{ ...job, id }]
+        if (job.dir !== session.dir) return []
+        const { code, signal } = job.done ?? { code: null, signal: null }
+        const how = job.stopped ? 'stopped' : code === null ? `ended by ${signal}` : `exit ${code}`
+        return [{ ...job, id, over: { at, how } }]
+      })
     },
     jobTail(id, n) {
       const job = left[Number(id)]
@@ -3663,34 +4344,74 @@ export function createStore(o: {
     async stopJob(id) {
       const job = left[Number(id)]
       if (!job || !running().includes(job)) return false
-      // Asked again before each signal: the group may have ended and its pid been taken meanwhile.
-      const signal = (name: NodeJS.Signals) => {
-        if (!lives(job)) return
-        try {
-          process.kill(-job.pid, name)
-        } catch {
-          // Already gone.
-        }
-      }
-      signal(job.sandboxed ? 'SIGKILL' : 'SIGTERM')
-      const until = Date.now() + SHELL_GRACE_MS
-      while (lives(job) && Date.now() < until) await new Promise((r) => setTimeout(r, 50))
-      signal('SIGKILL')
-      // Until the group is seen gone, so the count and the list read right after.
-      const gone = Date.now() + 1_000
-      while (lives(job) && Date.now() < gone) await new Promise((r) => setTimeout(r, 20))
+      job.stopped = true
+      await stopLeft(job, () => lives(job))
       // Its end is told by an event, which may come after the group is seen gone: it is not counted meanwhile.
-      if (!lives(job)) job.done = true
+      if (!lives(job)) job.done ??= { code: null, signal: null }
       countJobs()
       return true
     },
     send: (text, o) => sendFrom(text, o, 'local'),
     compact: (focus) => start((signal) => compactNow(focus, signal)),
+    race: (args) => laps.race(args),
     side: (question) => track(side(question)),
     copy: (text) => copyText(text, { project: o.cwd, ...(o.write && { write: o.write }) }),
     osc52: Boolean(o.write) && canOsc52(process.env),
     quit: () => store.quit(),
   }
+
+  // ---- the Section ----
+  const laps = createSection({
+    ctx,
+    start,
+    track,
+    commands,
+    command: (name) => track(runCommand(ctx, name, '')),
+    async choose({ title, details, choices }, signal) {
+      chosen = null
+      await ask(
+        {
+          id: `confirm-${++confirms}`,
+          kind: 'confirm',
+          title,
+          details,
+          sources: [],
+          options: ['once', 'no'],
+          keys: [...choices.map((c) => `${c.key} ${c.words}`), 'tab answer in words'].join(' · '),
+          choices: choices.map((c) => c.key),
+          piped: '',
+        },
+        signal,
+      )
+      return chosen
+    },
+    stop(then) {
+      interrupt(false)
+      const stopped = work
+      if (then) track(stopped.then(then))
+    },
+    hold(text) {
+      held += text
+    },
+    unhold(text) {
+      held = held.replace(text, () => '')
+    },
+    spent(model, u) {
+      sideUsd += u.cost ?? 0
+      const was = state.status.costUsd
+      const costUsd = was === null || u.cost === undefined ? null : was + u.cost
+      set({ status: { ...state.status, costUsd } })
+      return session.event({ type: 'model_call', side: true, race: model, ...u })
+    },
+    raceEnded: lineAnswersOff,
+    crossed: (crossings, step) => logCrossings(crossings, mask(step)),
+    asker,
+    async contain(dir, cwd) {
+      if (state.status.full || !o.contain) return null
+      return o.contain(dir, cwd)
+    },
+    hosts: () => state.gates,
+  })
 
   /** The context a command from `origin` runs with: what it sends and asks carries where it came from. */
   const contextFrom = (origin: Origin): CommandContext => ({
@@ -3698,11 +4419,16 @@ export function createStore(o: {
     origin,
     send: (text, so) => sendFrom(text, so, origin),
     confirm: (card) => confirm(card, origin),
+    ...(origin === 'remote' && {
+      race: async () => notice('info', '/race runs in the Section, at this terminal.'),
+    }),
     pickMode: (to) => pickMode(to, origin),
     trustFolder: (value) => trustFolder(value, origin),
+    allow: () => allow(origin),
   })
 
   refreshCost(true)
+  void refreshTurns()
   void refreshBalance()
   void loadWindow()
   replay()

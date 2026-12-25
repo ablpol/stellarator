@@ -172,7 +172,7 @@ test('a git or gh command that forces, deletes or clears is never plain', () => 
 })
 
 test('requestId', () => {
-  expect(requestId('network_host', 'a.x')).toMatch(/^network_host-[0-9a-f]{12}$/)
+  expect(requestId('network_host', 'a.x')).toMatch(/^network_host-[0-9a-f]{32}$/)
   expect(requestId('network_host', 'a.x')).toBe(requestId('network_host', 'a.x'))
   expect(requestId('network_host', 'a.x')).not.toBe(requestId('write_outside', 'a.x'))
 })

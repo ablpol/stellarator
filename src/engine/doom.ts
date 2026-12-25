@@ -156,6 +156,11 @@ export class DoomWatch {
     })
   }
 
+  /** The person said something while the run works: a call made again after it is no repeat. */
+  heard(): void {
+    this.tools.clear()
+  }
+
   /** The response's text repeating a block in itself, or the text of the responses before it. */
   text(response: WireResponse): DoomVerdict | null {
     const text = responseText(response).replace(/\s+/g, ' ').trim()

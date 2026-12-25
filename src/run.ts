@@ -1,4 +1,5 @@
-import { readFile, stat } from 'node:fs/promises'
+import { constants } from 'node:fs'
+import { open, readFile, stat } from 'node:fs/promises'
 import { dirname, join, resolve } from 'node:path'
 import {
   type CompactionReport,
@@ -32,14 +33,19 @@ import {
 import { KNOWN_MODELS, priceOf, shortModel } from './providers/prices.js'
 import type { Send } from './providers/shared.js'
 import { type Asker, headlessAsker } from './safety/ask.js'
-import { type Containment, type Guard, openContainment } from './safety/containment.js'
+import {
+  type Containment,
+  type Crossing,
+  type Guard,
+  openContainment,
+} from './safety/containment.js'
 import { hands } from './safety/hands.js'
 import { redactor, secretValues } from './safety/redact.js'
 import { type Session, writeAtomic } from './session/session.js'
 import { openSources } from './session/sources.js'
 import type { ToolEnv } from './tools/env.js'
 import { fileTools } from './tools/files.js'
-import { firstLine, shellTools } from './tools/shell.js'
+import { firstLine, type JobEnd, shellTools } from './tools/shell.js'
 
 export interface TurnResult {
   status: 'done' | 'cancelled'
@@ -129,6 +135,75 @@ export type ToolEvent =
       output: string
     }
 
+/** How a command the interface asked for ended, with all it printed; `code` is null when it was stopped. */
+export interface CommandEnd {
+  code: number | null
+  output: string
+}
+export type RunCommand = (command: string) => Promise<CommandEnd>
+
+/** What of a command's log is read back: the end of it, where a check says what failed. */
+const CHECK_LOG_MAX = 4 * 1024 * 1024
+
+/** Runs commands with the bash tool of `shell`, from the project's folder whatever folder the agent went to. */
+function commandRunner(
+  shell: ReturnType<typeof shellTools>,
+  cwd: string,
+  redact: (text: string) => string,
+  signal: AbortSignal,
+): RunCommand {
+  const bash = shell.tools.find((tool) => tool.function.name === 'bash')?.function.execute
+  let ran = 0
+  return async (command) => {
+    // In a shell of its own, so the agent's next command starts where its last one left it.
+    const here = resolve(shell.cwd()) === resolve(cwd)
+    const line = here ? command : `(cd '${cwd.replaceAll("'", `'\\''`)}' && ${command})`
+    let said: string
+    try {
+      said = String(
+        await bash?.({ command: line, wait_sec: 600 }, { callId: `check-${++ran}`, signal }),
+      )
+    } catch (error) {
+      // Refused, or it could not start: that is what it says.
+      return { code: null, output: redact(messageOf(error)) }
+    }
+    const code = /^exit code: (\d+)/.exec(said)?.[1]
+    const job = Number(/^still running as job (\d+)/.exec(said)?.[1])
+    if (job) {
+      const stop = shell.tools.find((tool) => tool.function.name === 'bash_output')?.function
+        .execute
+      await stop?.({ job, stop: true }, { callId: `check-${ran}-stop`, signal })
+    }
+    // The result is cut for the model; the log has it all.
+    const log = code === undefined ? undefined : shell.endedLogs().at(-1)
+    const whole = log === undefined ? null : await endOf(log, CHECK_LOG_MAX)
+    return {
+      code: code === undefined ? null : Number(code),
+      output: redact(whole ?? said.split('\n').slice(1).join('\n')),
+    }
+  }
+}
+const messageOf = (error: unknown) => (error instanceof Error ? error.message : String(error))
+
+/** The last `max` bytes of a file that is only a file; null when it cannot be read. */
+async function endOf(path: string, max: number): Promise<string | null> {
+  try {
+    const file = await open(path, constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK)
+    try {
+      const info = await file.stat()
+      if (!info.isFile()) return null
+      const from = Math.max(0, info.size - max)
+      const bytes = Buffer.alloc(info.size - from)
+      const { bytesRead } = await file.read(bytes, 0, bytes.length, from)
+      return bytes.subarray(0, bytesRead).toString('utf8')
+    } finally {
+      await file.close()
+    }
+  } catch {
+    return null
+  }
+}
+
 /** What a call's end gives the interface to show: its result or its error, as text. */
 function outputOf(ended: ToolEnd): string {
   if ('blocked' in ended) return ended.blocked.summary
@@ -147,8 +222,8 @@ export interface LeftJob {
   command: string
   /** Where its output goes on being written. */
   log: string
-  /** Settles when its command ends. */
-  ended: Promise<void>
+  /** Settles when its command ends, with how. */
+  ended: Promise<JobEnd>
   /** When it started, in ms since the epoch. */
   started: number
   /** It runs in the sandbox, whose init ignores SIGTERM: it is stopped with SIGKILL (`stopCommand`). */
@@ -171,7 +246,7 @@ const spentBy = new WeakMap<object, TurnResult>()
 export const turnOf = (error: unknown): TurnResult | undefined =>
   typeof error === 'object' && error !== null ? spentBy.get(error) : undefined
 
-interface TurnOptions {
+export interface TurnOptions {
   prompt: string | ResponsesPart[]
   model: string
   send: Send
@@ -212,8 +287,21 @@ interface TurnOptions {
   steer?(): string[]
   /** A call as it starts and as it ends, with what the interface needs to draw it. */
   onTool?(e: ToolEvent): void
+  /**
+   * After a call has ended and before anything else happens in the turn, which waits for it. `run` runs a command of
+   * the interface's (a project's check) exactly as the agent's would run: through the turn's own bash tool, so the
+   * same sandbox, cards and hidden values. `home`: the agent's own commands run in the project's folder now.
+   */
+  afterTool?(e: Extract<ToolEvent, { phase: 'end' }>, run: RunCommand, home: boolean): Promise<void>
   /** Each model call's size, compaction's own requests left out: the interface's context meter. */
-  onUsage?(u: { inputTokens: number; outputTokens: number; cost: number | undefined }): void
+  onUsage?(u: {
+    inputTokens: number
+    cachedTokens: number
+    outputTokens: number
+    cost: number | undefined
+  }): void
+  /** A crossing of the sandbox's edge, or a refusal of one, as the containment tells it. */
+  onCrossing?(c: Crossing): void
   onLeftRunning?(jobs: LeftJob[]): void
   onJobs?(jobs: { kill(): void; current(): { log: string } | null }): void
   /** A warning the loop logged (a dropped stream asked again), as it happens. */
@@ -266,7 +354,7 @@ const planNote = (commands: boolean) =>
     commands
       ? ', and commands run in the sandbox with the project mounted read-only, reaching only hosts already allowed (a new host is refused without asking)'
       : ', and without the sandbox no command runs'
-  }. Investigate, then propose the plan; the person leaves plan mode with /plan.`
+  }. Investigate, then propose the plan as one numbered list, a step a line, each ending with the file it changes as (\`path\`); after it, a line "Would reach outside: ..." naming the hosts a step needs, or nothing, and a line "Not in this plan: ..." where something is left out. The person approves it, or leaves plan mode with /plan.`
 
 /**
  * A side question's or a `/compact`'s guard: the tools are described as the turn's are, so the prefix stays the
@@ -444,6 +532,87 @@ async function redactFile(
   }
 }
 
+/** What the tools of a turn, or of a command run between turns (`withCommands`), work with. */
+async function toolEnv(
+  o: Pick<TurnOptions, 'cwd' | 'home' | 'session'>,
+  containment: Containment | null,
+  guard: Guard | undefined,
+  { deadlineMs, record }: { deadlineMs?: number | undefined; record: Session['event'] },
+): Promise<ToolEnv> {
+  const { session } = o
+  // Without the sandbox the files a turn reads from outside are still recorded, should it be resumed with it.
+  const sources = containment ? undefined : await openSources(session.dir)
+  return {
+    cwd: o.cwd,
+    stateDir: join(session.dir, 'shell'),
+    deadlineMs,
+    // The snapshot keys on the path: one spelling per file.
+    beforeWrite: (path, from, command) => session.snapshot(resolve(path), from, command),
+    personChanged: (event) => record({ type: 'person_files', ...event }),
+    ...(guard && {
+      guard,
+      // The person's uncommitted work, which sandboxed commands may not change (in a git project). The guard keeps
+      // its own record of the agent's writes in <session>/shell/wrote.jsonl, written by edit and write at the
+      // moment of each write. The rewind ledger is <session>/files/ (index.jsonl and written.jsonl), written by the
+      // session at each save. Neither reads the other, and a rewind changes only its ledger: the guard needs
+      // every write the agent made, the rewind only those of turns not yet undone.
+      hands: hands({
+        project: o.cwd,
+        stateDir: join(session.dir, 'shell'),
+        home: resolve(o.home),
+      }),
+    }),
+    ...(sources && { sourced: (path: string) => sources.add(`file: ${path}`) }),
+  }
+}
+
+/**
+ * Between turns: opens a turn of the containment, gives `work` a way to run commands in it as the agent's would run
+ * (`RunCommand`), and closes it. Nothing is said to a model. Without the sandbox (`containment` null, Full access) they
+ * run as the agent's would then.
+ */
+export async function withCommands<T>(
+  o: Pick<
+    TurnOptions,
+    | 'cwd'
+    | 'home'
+    | 'session'
+    | 'asker'
+    | 'secrets'
+    | 'signal'
+    | 'readOnly'
+    | 'onCrossing'
+    | 'onJobs'
+  > & { containment: Containment | null },
+  work: (run: RunCommand) => Promise<T>,
+): Promise<T> {
+  const ended = new AbortController()
+  const guard = o.containment?.turn({
+    asker: o.asker ?? headlessAsker(new Set()),
+    signal: AbortSignal.any([o.signal, ended.signal]),
+    ...(o.readOnly && { readOnly: true }),
+    ...(o.onCrossing && { onCrossing: (c) => o.onCrossing?.(c) }),
+  })
+  const redact = redactor({
+    values: [...secretValues(process.env), ...(o.secrets ?? [])],
+    patterns: o.containment !== null,
+  })
+  const record: Session['event'] = (e) => o.session.event(e)
+  const shell = shellTools(await toolEnv(o, o.containment, guard, { record }))
+  o.onJobs?.({ kill: shell.kill, current: shell.current })
+  try {
+    return await work(commandRunner(shell, o.cwd, redact, o.signal))
+  } finally {
+    try {
+      await shell.close()
+      const warn = (message: string) => record({ type: 'warn', message }).catch(() => {})
+      await Promise.all(shell.endedLogs().map((log) => redactFile(log, redact, warn)))
+    } finally {
+      ended.abort()
+    }
+  }
+}
+
 async function turnWith(o: TurnOptions, opening: Promise<Containment | null>): Promise<TurnResult> {
   const started = Date.now()
   const { session } = o
@@ -483,35 +652,14 @@ async function turnWith(o: TurnOptions, opening: Promise<Containment | null>): P
           asker: o.asker ?? headlessAsker(new Set()),
           signal: AbortSignal.any([o.signal, ended.signal]),
           ...(o.readOnly && { readOnly: true }),
+          ...(o.onCrossing && { onCrossing: (c) => o.onCrossing?.(c) }),
         })
-  // Without the sandbox the files a turn reads from outside are still recorded, should it be resumed with it.
-  const sources = containment ? undefined : await openSources(session.dir)
-  const env: ToolEnv = {
-    cwd: o.cwd,
-    stateDir: join(session.dir, 'shell'),
-    deadlineMs,
-    // The snapshot keys on the path: one spelling per file.
-    beforeWrite: (path, from, command) => session.snapshot(resolve(path), from, command),
-    personChanged: (event) => record({ type: 'person_files', ...event }),
-    ...(guard && {
-      guard,
-      // The person's uncommitted work, which sandboxed commands may not change (in a git project). The guard keeps
-      // its own record of the agent's writes in <session>/shell/wrote.jsonl, written by edit and write at the
-      // moment of each write. The rewind ledger is <session>/files/ (index.jsonl and written.jsonl), written by the
-      // session at each save. Neither reads the other, and a rewind changes only its ledger: the guard needs
-      // every write the agent made, the rewind only those of turns not yet undone.
-      hands: hands({
-        project: o.cwd,
-        stateDir: join(session.dir, 'shell'),
-        home: resolve(o.home),
-      }),
-    }),
-    ...(sources && { sourced: (path: string) => sources.add(`file: ${path}`) }),
-  }
+  const env = await toolEnv(o, containment, guard, { deadlineMs, record })
   const shell = shellTools(env)
   // In plan mode commands run only where the sandbox holds the project read-only.
   const commands = guard?.sandboxed === true
   o.onJobs?.({ kill: shell.kill, current: shell.current })
+  const run = commandRunner(shell, o.cwd, redact, o.signal)
 
   const usage = { inputTokens: 0, cachedTokens: 0, outputTokens: 0 }
   let spent = 0
@@ -632,6 +780,7 @@ async function turnWith(o: TurnOptions, opening: Promise<Containment | null>): P
         if (!call.quiet) {
           o.onUsage?.({
             inputTokens: call.usage.inputTokens,
+            cachedTokens: call.usage.cachedTokens,
             outputTokens: call.usage.outputTokens,
             cost: call.usage.cost,
           })
@@ -665,14 +814,16 @@ async function turnWith(o: TurnOptions, opening: Promise<Containment | null>): P
         }
         await record({ type: 'tool_end', callId: call.callId, ...step })
         o.onStep?.(step)
-        o.onTool?.({
-          phase: 'end',
+        const event = {
+          phase: 'end' as const,
           ...toolFields(call, redact),
           summary: step.summary,
           durationMs: ended.durationMs,
           ok: ended.ok,
           output: outputOf(ended),
-        })
+        }
+        o.onTool?.(event)
+        await o.afterTool?.(event, run, resolve(shell.cwd()) === resolve(o.cwd))
       },
     }
     if (o.compact === undefined) end = await runLoop(spec, io)

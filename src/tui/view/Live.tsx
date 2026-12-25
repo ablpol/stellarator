@@ -6,20 +6,22 @@ import { continuesTable, FENCE, isClose, renderMarkdown, separates } from '../ma
 import { type Item, type State, waitLine } from '../store.js'
 import { inert, truncate } from '../text.js'
 import type { Theme } from '../theme.js'
-import { type CardNote, cardLines } from './Card.js'
-import { clip, contentWidth, gap, type Line, Row, Rows, type Span } from './Spans.js'
-import { stepLine } from './Transcript.js'
+import { raster } from './braille.js'
+import { type CardNote, type CardScene, cardLines } from './Card.js'
+import { clip, gap, type Line, Rows } from './Spans.js'
+import { crossingOf, opensGate, stepLine } from './Transcript.js'
+import { ends, framed, gridOf, textWidth, type Wall } from './wall.js'
 
-const MARGIN: Span = { text: '  ' }
-const FRAMES = ['◜', '◝', '◞', '◟']
 const TICK_MS = 120
 /** The rows the screen must have to spare before a running step's last lines are shown. */
 const TAIL_ROOM = 8
+/** The twist runs on past the step's rows by this many where the screen has them. */
+const TWIST_MORE = 2
 
 export interface LiveParts {
   /** The streaming block, its tail when it is taller than the screen allows. */
   stream: Line[]
-  /** The spinner's line, drawn by its own component; null when nothing runs. */
+  /** What runs, its twist and its last lines, drawn by their own component; null when nothing runs. */
   spinner: null | {
     gap: boolean
     working: boolean
@@ -30,9 +32,14 @@ export interface LiveParts {
     waiting?: State['waiting']
     /** The model is reasoning: `thinking` in place of `working`. */
     thinking?: boolean
+    /** Where the step has left the project so far. */
+    crossings?: NonNullable<State['running']>['crossings']
+    /** The last lines the running step printed, under its line. */
+    tail: string[]
+    /** Rows of twist after those. */
+    more: number
+    wall?: Wall | undefined
   }
-  /** The last lines the running step printed, under its line. */
-  tail: Line[]
   /** The card and the queue. */
   after: Line[]
   /** Where the cursor goes in `after` while a note is written on the card. */
@@ -134,128 +141,175 @@ export function liveParts(
   below = 2,
   /** The note being written on the card, masked, or null. */
   note: CardNote | null = null,
+  scene: CardScene = {},
 ): LiveParts {
-  const w = contentWidth(cols)
+  const g = gridOf(cols)
+  const w = textWidth(g)
+  const { wall } = scene
   const queued: Line[] = []
   if (state.queue.length > 0) {
-    queued.push([])
-    // While a card shows it takes every key, ↑ included, so the hint would promise what cannot be.
-    const hint = state.card ? '' : '  ↑ edits'
+    // While a card shows it takes every key, ↑ included, so the hint would promise what cannot be; nor is the word of
+    // a yes to what Auto refused given back to edit.
+    const hint = state.card || state.queue.every((q) => q.permit) ? '' : '  ↑ edits'
     state.queue.forEach((q, i) => {
       const label = q.steer ? 'steer   ' : 'queued  '
       const text = inert(q.text.split('\n')[0] ?? '')
       // The first row says how to take the queue back; the text gives way to it when narrow.
       const end = i === 0 ? hint : ''
       queued.push(
-        clip(
-          [MARGIN, { text: label + truncate(text, w - 8 - end.length) + end, tone: 'text3' }],
-          cols,
+        framed(
+          [{ text: label + truncate(text, Math.max(1, w - 8 - end.length)) + end, tone: 'text3' }],
+          { mark: { text: '┊', tone: 'text3' }, wall },
+          g,
         ),
       )
     })
   }
-  const spinnerRows = state.running || state.busy ? 2 : 0
+  const spinnerRows = !state.card && (state.running || state.busy) ? 2 : 0
   // The card gets what the composer, the spinner and the queue leave, less a row to spare.
   const noteAt = { row: -1, col: 0 }
+  const allowing =
+    state.card !== null && state.card.kind !== 'confirm' && state.card.permit !== undefined
   const card = state.card
-    ? cardLines(state.card, cols, rows - below - spinnerRows - queued.length - 1, note, noteAt)
+    ? cardLines(state.card, cols, rows - below - spinnerRows - queued.length - 1, note, noteAt, {
+        // No step waits on a card /allow opened.
+        ...(allowing ? { ...scene, held: undefined } : { ...scene, running: state.running }),
+      })
     : []
   const after = [...card, ...queued]
   // The running step's last lines, only when they leave the screen room to spare: a card takes
   // the room instead, and the step line says enough on a short terminal.
   const spare = rows - below - spinnerRows - after.length - 1
-  const tail =
-    state.running && !state.card && spare >= TAIL_ROOM
-      ? (state.tail ?? []).map((text) =>
-          clip([MARGIN, gap(2), { text: inert(text), tone: 'text3' }], cols),
-        )
-      : []
+  const roomy = !state.card && spare >= TAIL_ROOM
+  const tail = state.running && roomy ? (state.tail ?? []) : []
+  const more = roomy ? TWIST_MORE : 0
 
-  const running = state.running
+  // The card draws the step it holds itself.
+  const running = state.card ? null : state.running
   const working = state.busy && !running && !state.card && (!state.streaming || !!state.waiting)
   const spinner =
     running || working
       ? {
-          gap: state.streaming !== '' || !(last?.kind === 'step' || last?.kind === 'card'),
+          gap:
+            state.streaming !== '' ||
+            !(last?.kind === 'step' || last?.kind === 'card' || last?.kind === 'user'),
           working: !running,
           name: running?.name ?? 'working',
           summary: running?.summary ?? '',
           ...(running && { startedAt: running.startedAt }),
           ...(!running && state.waiting && { waiting: state.waiting }),
           ...(!running && state.thinking != null && { thinking: true }),
+          ...(running?.crossings && { crossings: running.crossings }),
+          tail,
+          more,
+          wall,
         }
       : null
 
   let stream: Line[] = []
   if (state.streaming) {
     // The blank row above the block, and one spare for the terminal's own last line.
-    const room = Math.max(3, rows - below - after.length - tail.length - (spinner ? 2 : 0) - 2)
+    const taken = spinner ? 2 + tail.length + more : 0
+    const room = Math.max(3, rows - below - after.length - taken - 2)
     const { text, skipped } = tailOf(state.streaming, room, state.streamBlock)
     const lines = renderMarkdown(text, w, { open: true })
     const shown = lines.length > room || skipped > 0 ? lines.slice(-(room - 1)) : lines
-    stream = [[]]
+    stream = [framed([], { wall }, g)]
     if (shown !== lines) {
       const above = skipped + lines.length - shown.length
-      stream.push([MARGIN, { text: `… ${above} lines above`, tone: 'text3' }])
+      stream.push(framed([{ text: `… ${above} lines above`, tone: 'text3' }], { wall }, g))
     }
-    for (const line of shown) stream.push(clip([MARGIN, ...line], cols))
+    for (const line of shown) stream.push(framed(line, { wall }, g))
+    // A gate the last printed step went through still wants its lower post.
+    if (opensGate(last)) stream[0] = framed([], { wall, port: 'below' }, g)
   }
-  return { stream, spinner, tail, after, ...(noteAt.row >= 0 && { noteAt }) }
+  return { stream, spinner, after, ...(noteAt.row >= 0 && { noteAt }) }
 }
 
 /**
- * The orbit glyph and the seconds a step has run. It keeps its own clock, so its tick re-renders
- * this one line and nothing else.
+ * The running twist: two strands of dots crossing down the field line, `rows` tall, a step further round each frame.
+ * Three cells wide about the line, or one where the window has no room beside it.
+ */
+export function twist(rows: number, frame: number, cells = 3): Line[] {
+  const r = raster(cells, rows)
+  const middle = cells - 0.5
+  const wide = cells > 1 ? 1.5 : 0.5
+  for (let y = 0; y < r.height; y++) {
+    const turn = Math.sin((Math.PI * (y - frame)) / 7) * wide
+    r.dot(Math.round(middle - turn), y, { tone: 'halpha', dim: true })
+    r.dot(Math.round(middle + turn), y, { tone: 'halpha', rank: 1 })
+  }
+  return r.lines()
+}
+
+/**
+ * What runs: its row, the seconds, the twist beside it and its last lines. It keeps its own clock, so its tick
+ * re-renders these rows and nothing else.
  */
 function Spinner(p: {
-  /** Reduced motion: one still glyph, and a render a second for the seconds. */
+  /** Reduced motion: the twist stands, and a render a second for the seconds. */
   still: boolean
-  working: boolean
-  name: string
-  summary: string
-  startedAt?: number
-  waiting?: State['waiting']
-  thinking?: boolean
+  spinner: NonNullable<LiveParts['spinner']>
   cols: number
   theme: Theme
 }) {
-  const [started] = useState(() => p.startedAt ?? Date.now())
+  const [started] = useState(() => p.spinner.startedAt ?? Date.now())
   const [now, setNow] = useState(Date.now)
   useEffect(() => {
     const timer = setInterval(() => setNow(Date.now()), p.still ? 1000 : TICK_MS)
     return () => clearInterval(timer)
   }, [p.still])
-  const line = spinnerLine(
-    p,
+  const lines = spinnerLines(
+    p.spinner,
     p.still ? 0 : Math.floor(now / TICK_MS),
     Math.floor((now - started) / 1000),
     p.cols,
     now,
   )
-  return <Row line={line} theme={p.theme} />
+  return <Rows lines={lines} theme={p.theme} />
 }
 
-/** The spinner's line at a frame of the orbit and a number of seconds. */
-export function spinnerLine(
-  p: {
-    working: boolean
-    name: string
-    summary: string
-    waiting?: State['waiting']
-    thinking?: boolean
-  },
+/** The spinner's rows at a frame of the twist and a number of seconds. */
+export function spinnerLines(
+  p: NonNullable<LiveParts['spinner']>,
   frame: number,
   secs: number,
   cols: number,
   /** The clock, for the seconds left of a wait. */
   now = Date.now(),
-): Line {
-  const glyph: Span = { text: FRAMES[frame % FRAMES.length] ?? '◜', tone: 'text2' }
-  const time: Span = { text: `${Math.max(0, secs)} s`, tone: 'text3' }
-  const line: Line = p.working
-    ? [MARGIN, glyph, gap(1), { text: labelOf(p, now), tone: 'text2' }, gap(2), time]
-    : stepLine({ glyph, name: p.name, summary: p.summary, right: [time], w: contentWidth(cols) })
-  return clip(line, cols)
+): Line[] {
+  const g = gridOf(cols)
+  const w = textWidth(g)
+  const time = `${Math.max(0, secs)} s`
+  const to = crossingOf(p.crossings, p.wall)
+  const first: Line = p.working
+    ? ends([{ text: labelOf(p, now), tone: 'text2' }, gap(2), { text: time, tone: 'text3' }], [], w)
+    : stepLine({
+        name: p.name,
+        summary: p.summary,
+        tone: 'halpha',
+        live: true,
+        right: [{ text: `running · ${time}`, tone: 'halpha' }],
+        ...(to && { to }),
+        w,
+      })
+  const rows: Line[] = [
+    first,
+    ...p.tail.map((text): Line => [gap(6), { text: inert(text), tone: 'text3' }]),
+    ...Array.from({ length: p.more }, (): Line => []),
+  ]
+  // The model at work has the twist too, but nothing of it leaves the wall.
+  const strands = twist(rows.length, frame, g.line === 0 ? 1 : 3)
+  return rows.map((line, i) =>
+    clip(
+      framed(
+        line,
+        { twist: strands[i] ?? [], wall: p.wall, port: i === 0 && to ? to.port : 'wall' },
+        g,
+      ),
+      cols,
+    ),
+  )
 }
 
 /** `working`, `thinking`, or why it waits. */
@@ -278,22 +332,18 @@ export function Live({
   return (
     <>
       {parts.stream.length > 0 && <Rows lines={parts.stream} theme={theme} />}
-      {spinner?.gap && <Row line={[]} theme={theme} />}
+      {spinner?.gap && (
+        <Rows lines={[framed([], { wall: spinner.wall }, gridOf(cols))]} theme={theme} />
+      )}
       {spinner && (
         <Spinner
           key={`${spinner.name}${spinner.startedAt ?? ''}`}
           still={still}
-          working={spinner.working}
-          name={spinner.name}
-          summary={spinner.summary}
-          startedAt={spinner.startedAt}
-          waiting={spinner.waiting}
-          thinking={spinner.thinking}
+          spinner={spinner}
           cols={cols}
           theme={theme}
         />
       )}
-      {parts.tail.length > 0 && <Rows lines={parts.tail} theme={theme} />}
       {parts.after.length > 0 && <Rows lines={parts.after} theme={theme} />}
     </>
   )

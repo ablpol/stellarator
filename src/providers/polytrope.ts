@@ -462,7 +462,7 @@ export function refusalLine(error: unknown): string | undefined {
 }
 
 /** Where a Polytrope account adds to its balance. */
-export const TOP_UP = 'https://polytrope.ai/usage'
+export const TOP_UP = 'https://polytrope.ai/receipts?add=credits'
 /** The gateway's 402s: a balance that is spent, or the account's monthly cap reached. */
 export const SPENT = new Set(['balance_empty', 'spend_cap_reached'])
 

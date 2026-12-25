@@ -70,6 +70,19 @@ The loop speaks one wire format. Each adapter turns that request into its API's 
 | `ask.ts` | What a card asks. |
 | `redact.ts` | Taking keys out of text before it is shown or saved. |
 
+### `src/section/`: laps and races
+
+What the Section shows, with no drawing in it. It runs no command itself: it is given a way to, which obeys the rules
+of every command.
+
+| File | What it holds |
+| --- | --- |
+| `checks.ts` | The checks a manifest names, whether a command runs one, and what its output holds open. |
+| `laps.ts` | Laps, the folders round the rim, angles and distances, the shape of a run and its islands. Pure. |
+| `follow.ts`, `steps.ts` | Follows a run and ends a lap when a check ran after a change. |
+| `record.ts` | The laps in the session's log, and which of them stand after a rewind. |
+| `race.ts`, `worktrees.ts` | `/race`: the lines, and the git worktrees they run in. |
+
 ### `src/session/`: what is kept on disk
 
 | File | What it holds |
@@ -77,6 +90,7 @@ The loop speaks one wire format. Each adapter turns that request into its API's 
 | `session.ts` | A folder per session: the conversation, the events, the copies `/rewind` restores. |
 | `permissions.ts` | The answers you gave "always", and the repository the session trusts. |
 | `sources.ts` | Where the session's context came from (files and addresses outside the project). |
+| `crossings.ts` | A project's log of every time a command left the sandbox or was held, for `/wall`. |
 | `redact.ts`, `export.ts` | Redacting what is saved, and `stellarator export`. |
 
 ### `src/polytrope/`: the Polytrope account
@@ -128,12 +142,17 @@ The loop speaks one wire format. Each adapter turns that request into its API's 
 | `index.ts` | The entry: starts the full-screen view or plain mode. |
 | `store.ts` | Everything on screen as one state, and how each event changes it. |
 | `commands.ts` | The slash commands. |
+| `turns.ts` | The record of turns: what each asked, did, changed and cost, kept with the session. |
 | `view/` | The screen itself, in Ink: transcript, live region, input, cards, pickers, keys. |
+| `view/wall.ts` | The wall and the field line: the columns every row is drawn in, and the wall as the sandbox really is. |
+| `view/braille.ts`, `view/flux.ts` | Dots drawn in braille cells, and the small map in the header made of them. |
+| `view/Chrome.ts`, `view/Screen.ts` | The header, the prompt's box, the keys and the band; and the screens that take the whole window. |
+| `section.ts`, `view/SectionView.ts`, `view/section.ts` | The Section: what its keys do, its window, and the cross-section drawn in braille. |
 | `plain.ts` | Plain mode, for screen readers, logs and pipes. |
 | `editor.ts`, `external.ts`, `clipboard.ts` | The input's text and cursor, `ctrl+g`'s editor, pictures and `/copy`. |
 | `markdown.ts`, `highlight.ts`, `diff.ts`, `text.ts`, `theme.ts` | Drawing replies, code and diffs. |
 | `doctor.ts`, `review.ts`, `demo.ts` | `/doctor`, `/review` and `--demo`. |
-| `files.ts`, `fuzzy.ts`, `git.ts` | The `@` finder and the branch on the status line. |
+| `files.ts`, `fuzzy.ts`, `git.ts` | The `@` finder and the branch in the band. |
 
 ## Outside `src/`
 

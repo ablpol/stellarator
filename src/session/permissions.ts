@@ -42,6 +42,8 @@ export interface Permissions {
   readonly trusted: boolean | undefined
   /** Records the answer, keeping everything else in the file. Rejects, saying why, when the file is unreadable. */
   setTrusted(value: boolean): Promise<void>
+  /** Records the model new sessions here start with (`storedModel`), or with undefined forgets it. As `setTrusted`. */
+  setModel(model: string | undefined): Promise<void>
   /**
    * Records the repo trusted here. With `first`, only when nothing is recorded yet (the first look), and the
    * record as it stands is returned: two sessions looking at once agree on one.
@@ -61,6 +63,8 @@ const fileSchema = z.object({
   // Any array: one bad entry must not make the file unreadable; the reader keeps the absolute paths.
   folders: z.array(z.unknown()).optional(),
   trusted: z.boolean().optional(),
+  // As `folders`: one of another type is no model, and no reason to refuse the file.
+  model: z.string().optional().catch(undefined),
   repo: z
     .object({
       path: z.string(),
@@ -96,6 +100,10 @@ export const storedFolders = (home: string, project: string): string[] =>
 export const storedTrusted = (home: string, project: string): boolean | undefined =>
   stored(home, project)?.trusted
 
+/** The model new sessions in the project start with, ahead of config.json's; undefined when none is set. */
+export const storedModel = (home: string, project: string): string | undefined =>
+  stored(home, project)?.model
+
 const fileOf = (home: string, project: string): string =>
   join(
     home,
@@ -118,6 +126,7 @@ export async function openPermissions(home: string, project: string): Promise<Pe
   let remembered: Remembered = EMPTY
   let repo: RepoTrust | null | undefined
   let trusted: boolean | undefined
+  let model: string | undefined
   // Which file `remembered` was read from: a rename (every write) gives a new inode and times.
   let seen = ''
   const fail = (error: unknown): never => {
@@ -138,6 +147,7 @@ export async function openPermissions(home: string, project: string): Promise<Pe
     let next: Remembered = EMPTY
     let nextRepo: RepoTrust | null | undefined
     let nextTrusted: boolean | undefined
+    let nextModel: string | undefined
     if (key !== 'none') {
       try {
         const saved = fileSchema.parse(JSON.parse(readFileSync(file, 'utf8')))
@@ -150,6 +160,7 @@ export async function openPermissions(home: string, project: string): Promise<Pe
         }
         nextRepo = saved.repo
         nextTrusted = saved.trusted
+        nextModel = saved.model
       } catch (error) {
         if ((error as NodeJS.ErrnoException).code !== 'ENOENT') fail(error)
       }
@@ -157,6 +168,7 @@ export async function openPermissions(home: string, project: string): Promise<Pe
     remembered = next
     repo = nextRepo
     trusted = nextTrusted
+    model = nextModel
     seen = key
   }
   const save = async (): Promise<void> => {
@@ -169,6 +181,7 @@ export async function openPermissions(home: string, project: string): Promise<Pe
             ...remembered,
             ...(repo !== undefined && { repo }),
             ...(trusted !== undefined && { trusted }),
+            ...(model !== undefined && { model }),
           },
           null,
           2,
@@ -230,6 +243,12 @@ export async function openPermissions(home: string, project: string): Promise<Pe
     async setTrusted(value) {
       await locked(async () => {
         trusted = value
+        await save()
+      })
+    },
+    async setModel(value) {
+      await locked(async () => {
+        model = value
         await save()
       })
     },

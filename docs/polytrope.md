@@ -57,7 +57,7 @@ security, since a command can unset it.
 
 In the interface, `/model` lists the account's Polytrope models first, and a
 `polytrope/<model id>` runs there as with `-p`: the same refusal lines, and the receipt's notes on
-the markup and on a call a Polytrope restart cut off. On a Polytrope model the status line shows
+the markup and on a call a Polytrope restart cut off. On a Polytrope model the band at the foot shows
 what is left of the balance (`$0.04 · $12.30 left`), or on a plan its meter (`plan 42% used`), with
 the credits beside it when you chose to go on on them (`plan 88% used · $0.40 left`), read at start
 and after each turn, with a warning once the credits cover fewer than 10 turns like the last one at

@@ -68,7 +68,7 @@ the mode you picked last, Ask or Auto; `-p` and piped input never read it.
 
 **Auto** is the same sandbox with a different asker. It opens no second, looser sandbox and adds no way out. It
 answers by kind, and every answer it gives leaves a line in the transcript (`✓ auto` or `▲ auto refused`; on stderr
-with `-p`):
+with `-p`). What it refuses where Ask has a card, you can allow afterwards at this terminal (`/allow`, below):
 
 | What is asked | Ask | Auto |
 | --- | --- | --- |
@@ -89,11 +89,32 @@ Auto's refusal of a command outside the sandbox names the command, as what was r
 a command yourself with `!`. It never offers that command as a line to run: the model chose it, and a line you
 copy would run outside the sandbox with your rights.
 
+**Allowing what Auto refused.** `/allow` (or `ctrl+t`) opens a refused request as the card Ask would have shown, with
+the same answers. Only a key at this terminal answers it: not another device, not piped input, not `-p`, and nothing
+the model, a file or a command writes. Stellarator runs nothing on a yes; the agent is told, and has to ask again.
+
+- "Once" allows the same request one time: the same kind, and the same exact command in the same folder, or the same
+  path (a write is allowed by its path: the card does not show what will be written, here as in Ask). It is gone
+  when used, at the end of the turn the agent was told of it in, on `esc` or an error, when the mode or the session
+  changes (`/clear`, `/resume`, `/fork`), and when you leave. For a git repository it means what it means on the
+  card in Ask: trusted for this session.
+- "Always" is offered where the card in Ask offers it, and is remembered and forgotten the same way.
+- A yes counts only while what it was given for is the same as when the card opened: what the card said, the outside
+  content the session has read, the file it is about, and for a command its program, the files it names, the files
+  right in its folder and in the folders it names, also by a pattern such as `bin/*.sh` (those a server keeps
+  writing, such as `*.log`, left out unless a pattern may name them), and the config and hooks of the git repository
+  there, `.husky` too. If any of it changed, Auto refuses again and says so. Not seen: a file deeper down that the
+  command does not name itself (`npm run deploy` that runs `scripts/deploy.js`, a program `npx` finds in
+  `node_modules`, a hooks folder only your own global git config names), and what a `git push` would send. Between
+  your yes and the agent's next try a command could change that one; in Ask the command runs as you answer.
+- What has no card in Ask cannot be allowed: a key store, a `.git` folder, Stellarator's own folder, a cloud metadata
+  address. Only Full access reaches those.
+
 What holds Auto to the sandbox is the operating system and Stellarator's own tools, never a reading of a command's
 text: key and password stores stay hidden from commands and refused to the `read` tool; commands write only in the
 folders listed under Writing; `write` and `edit` refuse every other path outside the folders; and nothing leaves
-the sandbox on Auto's say-so. The only ways out are the ones you opened: an "always" you gave on a card, a folder
-you added, a command you typed with `!`.
+the sandbox on Auto's say-so. The only ways out are the ones you opened: an "always" you gave on a card, what you
+allowed with `/allow`, a folder you added, a command you typed with `!`.
 
 - **Auto needs the sandbox.** Where the sandbox cannot run, Auto cannot be turned on, by key, by `/permissions`, by
   `--mode auto` or by the saved mode. The start says why and stays in Ask. With `-p --mode auto` and no sandbox,
@@ -109,7 +130,7 @@ you added, a command you typed with `!`.
   Ask or Auto, and a turn in a Full access session runs in Ask and says so. A `!command` from another device is
   refused: it runs outside the sandbox with your rights, so it is taken only from this terminal. "Always" is not
   offered on another device, and an `always` sent from one is refused; a card that offers nothing else can only be
-  refused there, and otherwise waits for this terminal. See [Your other devices](#your-other-devices).
+  refused there, and otherwise waits for this terminal. A card `/allow` opened is not shown there. See [Your other devices](#your-other-devices).
 
 What Auto does not protect against. None of it is new in kind; Auto makes some of it happen without a card.
 
@@ -142,6 +163,10 @@ saved with a session and never offered at the first start. It counts from the ne
 sandbox keeps it until it ends, a job started sandboxed stays sandboxed, and a job started in Full access stays
 outside after a switch back (the switch's line counts them). `-p --mode full` is `-p --no-sandbox`, and a folder
 answered "No" refuses both.
+
+The transcript marks each command there `outside the sandbox`, and each file the file tools opened outside the start
+folder and the folders you added, links resolved, `outside the project`. That is said after the step and stops
+nothing, and what a command itself opened or reached is not seen.
 
 What Full access does not protect against: anything. Every key store is readable, any file your user can write can
 be changed or deleted, any address is reached, key-shaped text in output is no longer masked by shape, and the
@@ -502,7 +527,8 @@ or write another project's *(macOS part unproven on macOS)*.
 ### Stepping outside
 
 **Stepping outside.** A command runs outside the sandbox only when the agent asks for it and you agree: on its card
-in Ask, or by an "always" you gave before. Auto never agrees for you. The card
+in Ask, on the same card after Auto refused it (`/allow`), or by an "always" you gave before. Auto never agrees for
+you. The card
 shows the exact command with control characters, non-ASCII and long runs of spaces escaped, and so are the other
 fields the model controls: the folder, the paths in a title and the sources. Every card names what it is about on
 a row of its own, in both views: `in <folder>` for a command outside the sandbox, `file <real path>` for a write
@@ -510,7 +536,10 @@ outside the project or a secret read, `host`, `repo`. What the answer depends on
 saying so: the card's sentence (how many of your files a command outside gets, that one over 16 MiB gets no copy,
 that a host is on this machine) is shown whole unless the screen is too short for it, the prefix "always" would
 remember and each file a `person_files` command may change are on rows of their own, and `ctrl+o` with a card
-prints the whole card. "Always" remembers a command prefix for this project, in Stellarator's own folder
+prints the rule that held it and the whole card. `ctrl+w` shows `/wall` with the card behind it: from that key on
+no other reaches the card, also while the list is read, opening a gate there does not answer it, and back on it the
+keys, `esc` too, wait 400 ms again.
+"Always" remembers a command prefix for this project, in Stellarator's own folder
 (never in the project, where a command could change it). It is offered only when the prefix starts with a program named bare (no path, no variable set
 before it). A remembered entry that could not have been offered (one put in the file by hand) never applies. The
 outside command runs only in the folder at the judged real path: if a link was swapped into that path after the
@@ -854,7 +883,7 @@ starts outside the sandbox.
   which still run and can stop them (`bash_output`), but cannot reach what they serve.
 - **No secret broker yet.** A command cannot use a token it is not allowed to see; work that needs one (`git push`,
   `gh`, a cloud CLI) has to run outside the sandbox, after you agree. In Auto such a command runs only if an
-  "always" of yours covers it.
+  "always" of yours covers it, or you allow it with `/allow` after it was refused.
 
 ## What the tests prove, and where
 

@@ -189,6 +189,24 @@ export function envRoutes(env: NodeJS.ProcessEnv): Route[] {
   })
 }
 
+/** The address a call was typed at: `--base-url` or the session's, else Anthropic's variable. */
+export const typedFor = (route: Route, url: string | undefined, env = process.env) =>
+  url || (route.id === 'anthropic' ? env.ANTHROPIC_BASE_URL || undefined : undefined)
+
+/**
+ * The host the calls of `model` go to with the person's own key, where `credentialOf` would send one: none for
+ * Polytrope and the scripted model.
+ */
+export function modelHost(model: string, url: string | undefined, saved?: string) {
+  const route = routeOf(model)
+  if (!route || route.id === 'polytrope') return undefined
+  const address =
+    route.baseUrl ??
+    typedFor(route, url) ??
+    (route.id === 'anthropic' ? 'https://api.anthropic.com' : saved)
+  return address && URL.canParse(address) ? new URL(address).host : undefined
+}
+
 /** Why a key may not be sent to `url`, in a few words; null when it may. */
 export function addressProblem(url: string): string | null {
   let u: URL

@@ -170,7 +170,7 @@ test('a step running is shown until it ends, and the text before it is flushed f
   await waitFor(store, (s) => !s.busy)
 })
 
-test('steps: an edit has its diff and line, a new file its line count, a read nothing', async () => {
+test('steps: an edit has its diff and line, a new file its line count, a read what it showed', async () => {
   await writeFile(join(work, 'total.ts'), 'a\nb\nreturn 1\nc\n')
   const { send } = scripted([
     [call('edit', { path: 'total.ts', old_string: 'return 1', new_string: 'return 2' })],
@@ -185,7 +185,7 @@ test('steps: an edit has its diff and line, a new file its line count, a read no
   expect(steps.map((s) => [s.name, s.result])).toEqual([
     ['edit', '+1 −1'],
     ['write', '+2'],
-    ['read', ''],
+    ['read', '2 lines'],
     ['bash', 'exit 3'],
   ])
   expect(steps[0]?.diff).toEqual({
@@ -785,9 +785,10 @@ test('the context meter is the last call over the compaction point; cost is the 
   await session.event({ type: 'model_call', inputTokens: 10, outputTokens: 1, cost: 0.5 })
   const { store } = await makeStore(send, { session })
   // The last call's 11 tokens are a sliver of 90,000: the meter rounds to 0, but it is that call.
-  expect(store.get().status).toEqual({
+  expect(store.get().status).toMatchObject({
     model: 'anthropic/claude-haiku-5-5',
     contextPct: 0,
+    context: { used: 11, window: null, cached: 0 },
     costUsd: 0.5,
     budgetUsd: null,
     balance: null,
@@ -941,7 +942,11 @@ test('a rewind, its undo or a compaction makes the calls before it no measure of
   // The cost still counts every call.
   expect(usageOf(session.dir).usd).toBe(0.01)
   await session.event({ type: 'model_call', inputTokens: 900, outputTokens: 100 })
-  expect(usageOf(session.dir).last).toEqual({ inputTokens: 900, outputTokens: 100 })
+  expect(usageOf(session.dir).last).toEqual({
+    inputTokens: 900,
+    cachedTokens: 0,
+    outputTokens: 100,
+  })
   await session.event({ type: 'compaction' })
   expect(usageOf(session.dir).last).toBeUndefined()
   // Undoing a rewind makes the conversation longer than the call before measured.
@@ -2348,6 +2353,49 @@ test.skipIf(!bwrap && !REQUIRED)(
   20_000,
 )
 
+// ---- a plan approved ----
+
+test('leaving plan mode by /plan leaves no plan to approve', async () => {
+  const { send } = scripted([[reply('1. Add the field (`src/form.js`)')]])
+  const { store } = await makeStore(send)
+  store.submit('/plan')
+  await waitFor(store, (s) => s.status.plan === true)
+  await run(store, 'plan it')
+  expect(store.get().planAt).not.toBeNull()
+  store.submit('/plan')
+  await waitFor(store, (s) => s.status.plan !== true)
+  expect(store.get().planAt).toBeNull()
+})
+
+test('a plan waits to be approved: enter leaves plan mode and sends the word to go on, once', async () => {
+  const { send, bodies } = scripted([
+    [reply('No steps yet: which form do you mean?')],
+    [reply('The form.\n\n1. Add the field (`src/form.js`)\n2. Test it (`test/form.test.js`)')],
+    [reply('Built.')],
+  ])
+  const { store } = await makeStore(send)
+  store.submit('/plan')
+  await waitFor(store, (s) => s.status.plan === true)
+  await run(store, 'plan it')
+  // An answer with no numbered steps is no plan: there is nothing to approve.
+  expect(store.get().planAt).toBeNull()
+  store.approvePlan()
+  expect(store.get().status.plan).toBe(true)
+  await run(store, 'the checkout form')
+  expect(store.get().planAt).not.toBeNull()
+  expect(store.get().items.some((i) => i.kind === 'text' && i.plan)).toBe(true)
+  store.approvePlan()
+  store.approvePlan()
+  await waitFor(
+    store,
+    (s) => !s.busy && s.items.some((i) => i.kind === 'text' && i.markdown === 'Built.'),
+  )
+  expect(store.get().status.plan).toBeFalsy()
+  expect(store.get().planAt).toBeNull()
+  expect(bodies).toHaveLength(3)
+  expect(JSON.stringify(bodies[2]?.input)).toContain('Go ahead with the plan.')
+})
+
 // ---- /btw ----
 
 test.skipIf(!bwrap && !REQUIRED)(
@@ -2383,6 +2431,7 @@ test.skipIf(!bwrap && !REQUIRED)(
       kind: 'aside',
       question: 'what does --frozen-lockfile do?',
       text: 'It installs exactly what the lockfile says.',
+      wall: { is: 'up' },
     })
     expect(store.get().busy).toBe(true)
     expect(JSON.stringify(session.state)).toBe(before)
@@ -3514,7 +3563,7 @@ describe('the mode: Ask and Auto', () => {
     expect(store.get().status.mode).toBe('auto')
     expect(lines(store.get()).slice(-2)).toEqual([
       '● Auto. Nothing asks: new sites are reached and .env files are read.',
-      '  What would leave the sandbox is refused and shown. shift+tab for Ask.',
+      '  What would leave the sandbox is refused; /allow permits it. shift+tab for Ask.',
     ])
     store.setMode('ask', 'local')
     expect(store.get().status.mode).toBe('ask')
@@ -3601,7 +3650,7 @@ describe('the mode: Ask and Auto', () => {
     expect(answer).toBe('once')
     expect(store.get().card).toBeNull()
     expect(autos(store.get())).toEqual([
-      { kind: 'auto', ok: true, title: 'reach api.github.com:443', lines: [] },
+      expect.objectContaining({ ok: true, title: 'reach api.github.com:443', lines: [] }),
     ])
   })
 
@@ -3809,7 +3858,7 @@ describe('Full access', () => {
     expect(store.get().status).toMatchObject({ full: false, mode: 'auto' })
     expect(lines(store.get()).slice(-2)).toEqual([
       '● Auto. Nothing asks: new sites are reached and .env files are read.',
-      '  What would leave the sandbox is refused and shown. shift+tab for Ask.',
+      '  What would leave the sandbox is refused; /allow permits it. shift+tab for Ask.',
     ])
   })
 
@@ -4060,6 +4109,7 @@ describe('Full access', () => {
       kind: 'notice',
       tone: 'warn',
       text: ['Full access is on.', ...BODY].join('\n'),
+      wall: { is: 'down' },
     })
   })
 

@@ -3,6 +3,7 @@ import {
   existsSync,
   lstatSync,
   readdirSync,
+  readFileSync,
   readlinkSync,
   realpathSync,
   rmSync,
@@ -14,7 +15,7 @@ import { basename, dirname, join, relative, resolve, sep } from 'node:path'
 import { ToolError } from '../engine/tool.js'
 import { openPermissions, type Remembered } from '../session/permissions.js'
 import { openSources } from '../session/sources.js'
-import type { AskAnswer, Asker, AskRequest } from './ask.js'
+import type { AskAnswer, Asker, AskRequest, Later } from './ask.js'
 import {
   folderState,
   type GitSettings,
@@ -120,6 +121,30 @@ export interface Guard {
   trustRepo(path: string, signal: AbortSignal): Promise<AskAnswer | 'refused'>
 }
 
+/**
+ * A reach out of the project in a turn, as it ended. A host is `open` only once a connection to it is, so one that
+ * was allowed and never made is not told. In Full access there is no guard, so nothing here sees those.
+ */
+export interface Crossing {
+  /** The host (`gateOf`), or what a command, a read or a write went past: `outside the sandbox`, `outside the project`. */
+  to: string
+  kind: 'host' | 'command' | 'file'
+  open: boolean
+  /**
+   * What answered: the person just now (`once`, `always`, `no`), Auto in their place (`auto`), a rule that stood
+   * already (`standing`: an "always" given before, a package registry), or plan mode (`plan`).
+   */
+  how: 'once' | 'always' | 'no' | 'auto' | 'standing' | 'plan'
+}
+
+/** In Full access nothing watches where a command goes: only that it ran with no wall is known. */
+export const WALL_DOWN: Crossing = {
+  to: 'outside the sandbox',
+  kind: 'command',
+  open: true,
+  how: 'standing',
+}
+
 export interface Containment {
   readonly sandbox: { platform: 'bwrap' | 'seatbelt' } | { unavailable: string }
   /**
@@ -146,11 +171,23 @@ export interface Containment {
    * and what the person answered "always" before), and a new host is refused without a card, so no "always"
    * is given during a plan; what would need more is refused without asking.
    */
-  turn(o: { asker: Asker; signal: AbortSignal; readOnly?: boolean }): Guard
+  turn(o: {
+    asker: Asker
+    signal: AbortSignal
+    readOnly?: boolean
+    /** Told each crossing and each refusal, once per call for one place. */
+    onCrossing?(c: Crossing): void
+  }): Guard
   /** What the person answered "always" to in this project, as its file holds it now. */
   remembered(): Readonly<Remembered>
   /** Forgets one "always" answer, in the file too: its request asks again. */
   forget(kind: keyof Remembered, value: string): Promise<void>
+  /**
+   * Opens a gate by the person's own hand (`/wall`): `host` or `host:port` (443 when left out), remembered as an
+   * "always" on its card is. Resolves with the entry; rejects with the person's line. An address on this machine or
+   * its network still asks: only its own card names it.
+   */
+  openGate(target: string): Promise<string>
   close(): Promise<void>
 }
 
@@ -176,11 +213,120 @@ const REGISTRIES = new Set(
 export const reachedWithoutAsking = (host: string, port: number): boolean =>
   port === 443 && REGISTRIES.has(host)
 
+/** A host as a crossing and `/wall` name it, from its entry in the permissions file: its port only when not 443. */
+export const gateOf = (entry: string): string =>
+  entry.replace(/ \(local .*\)$/, '').replace(/:443$/, '')
+
 /** A `.env` file that may hold secrets; the example and template copies do not. */
 const SECRET_FILE = /^\.env(\..+)?$|^\.envrc$|^\.dev\.vars(\..+)?$/
 const EXAMPLE_FILE = /\.(example|sample|template|dist)$/
 /** Whether a file of this name (a base name) may hold secrets: the read tool asks before reading it. */
 export const secretFile = (name: string) => SECRET_FILE.test(name) && !EXAMPLE_FILE.test(name)
+
+/**
+ * Which file is at `path` and when it last changed (a time a command cannot set); of a folder only which one, since
+ * its own time moves with each file made in it.
+ */
+const stampOf = (path: string): string => {
+  try {
+    const found = statSync(path, { bigint: true })
+    const which = `${found.dev}:${found.ino}:${found.birthtimeNs}`
+    return found.isDirectory() ? which : `${which}:${found.nlink}:${found.size}:${found.ctimeNs}`
+  } catch {
+    return 'none'
+  }
+}
+/** Files a server the agent left running writes to all the time: what a command does is not in them. */
+const KEEPS_CHANGING = /\.(log|out|pid|db|sqlite3?)(-\w+)?$/
+
+/**
+ * The paths a command run in `dir` may name, read roughly and with too many rather than too few: each word, also as
+ * the shell reads it unquoted, and what follows a one-letter option (`-fMakefile`). `patterns`: the folder before the
+ * first `*`, `{`, `$` or the like of a word, whose files the shell chooses from.
+ */
+export function pathsIn(command: string, dir: string): { paths: string[]; patterns: string[] } {
+  const home = homedir()
+  const shell = command
+    .replace(/\$(PWD\b|\{PWD\})/g, () => dir)
+    .replace(/\$(HOME\b|\{HOME\})/g, () => home)
+  const quoted = shell.match(/(?:"(?:\\[\s\S]|[^"\\])*"|'[^']*'|\\[\s\S]|[^\s;|&<>()"'\\])+/g) ?? []
+  const words = new Set([
+    ...shell.split(/[\s'"`;|&<>()=]+/),
+    ...quoted.flatMap((word) => {
+      const plain = word.replace(/\\([\s\S])|["']/g, '$1')
+      return [plain, plain.slice(plain.indexOf('=') + 1)]
+    }),
+  ])
+  for (const word of [...words]) if (/^-\w./.test(word)) words.add(word.slice(2))
+  words.delete('')
+  const paths = new Set<string>()
+  const patterns = new Set<string>()
+  for (const word of words) {
+    const path = word.replace(/^~(?=\/|$)/, () => home)
+    paths.add(resolve(dir, path))
+    const at = path.search(/[*?[{$`]/)
+    if (at >= 0) patterns.add(resolve(dir, path.slice(0, path.lastIndexOf('/', at) + 1)))
+  }
+  return { paths: [...paths], patterns: [...patterns] }
+}
+
+/** A small file's text, else none: a named pipe a command put there would never end. */
+const textOf = (path: string): string => {
+  try {
+    const found = statSync(path)
+    return found.isFile() && found.size <= 1_000_000 ? readFileSync(path, 'utf8') : ''
+  } catch {
+    return '' // Not there.
+  }
+}
+/** The `.git` git would find from `dir`, or none. */
+const gitAbove = (dir: string): string | undefined => {
+  for (let at = dir; ; at = dirname(at)) {
+    if (existsSync(join(at, '.git'))) return join(at, '.git')
+    if (dirname(at) === at) return undefined
+  }
+}
+/** The git folders behind a `.git`: itself, or the one its pointer names, and the common one of a worktree. */
+const gitFolders = (path: string): string[] => {
+  const pointer = /^gitdir: (.+)$/m.exec(textOf(path))?.[1]
+  const own = pointer === undefined ? path : resolve(dirname(path), pointer.trim())
+  const common = textOf(join(own, 'commondir')).trim()
+  return common ? [own, resolve(own, common)] : [own]
+}
+/** The hooks folder the repository's own config names, if it does; a relative one is from its top. */
+const hooksIn = (path: string): string | undefined => {
+  const named = gitFolders(path)
+    .flatMap((folder) => [textOf(join(folder, 'config')), textOf(join(folder, 'config.worktree'))])
+    .flatMap((config) => [...config.matchAll(/hookspath\s*=\s*"?([^"\n#;]+)/gi)])
+    .at(-1)?.[1]
+  return (
+    named &&
+    resolve(
+      dirname(path),
+      named.trim().replace(/^~(?=\/|$)/, () => homedir()),
+    )
+  )
+}
+/** What stands behind a `.git`: which entry it is, and what of it git runs or obeys. */
+const behindGit = (path: string): string =>
+  [path, ...gitFolders(path)]
+    .flatMap((folder) => {
+      let hooks: string[] = []
+      try {
+        hooks = readdirSync(join(folder, 'hooks'))
+      } catch {
+        // None, or a pointer.
+      }
+      const parts = [
+        'config',
+        'config.worktree',
+        'commondir',
+        ...hooks.map((h) => join('hooks', h)),
+      ]
+      return [folder, ...parts.map((part) => join(folder, part))]
+    })
+    .map((file) => `${file} ${stampOf(file)}`)
+    .join('\n')
 
 const ONCE_ALWAYS_NO = ['once', 'always', 'no'] as const
 const ONCE_NO = ['once', 'no'] as const
@@ -209,6 +355,34 @@ function realTarget(abs: string, depth = 0): string {
   const parent = dirname(abs)
   if (parent === abs) return abs
   return join(realTarget(parent, depth + 1), basename(abs))
+}
+
+/**
+ * What a step that ended in Full access went past, where no guard tells it: a command that ran had no wall, and a file
+ * tool's `path` is judged where its links lead. `inside` are the folders a file is inside of; the job logs in
+ * `shellDir`, this session's own, are read from there by design. A step that reached nothing went past nothing.
+ */
+export function unguarded(
+  step: { name: string; ok: boolean; output: string },
+  path: string | null,
+  inside: readonly string[],
+  shellDir: string,
+): Crossing | undefined {
+  if (step.name === 'bash')
+    return step.ok || step.output.startsWith('exit code') ? WALL_DOWN : undefined
+  // A missed edit shows the file's lines, so it was read; a read refused, or a file that is not there, was not.
+  if (path === null || (!step.ok && (step.name === 'read' || !existsSync(path)))) return undefined
+  const real = (at: string) => {
+    try {
+      return realTarget(at)
+    } catch {
+      return at
+    }
+  }
+  const file = real(path)
+  if (dirname(file) === real(shellDir) && /^job-\d+\.log$/.test(basename(file))) return undefined
+  if (inside.some((folder) => under(file, real(folder)))) return undefined
+  return { to: 'outside the project', kind: 'file', open: true, how: 'standing' }
 }
 
 export async function openContainment(o: {
@@ -248,17 +422,39 @@ export async function openContainment(o: {
     linkedReads: Set<string>
     /** Whether the note that a wide folder is read-only to commands was made in this turn. */
     wideNoted: boolean
+    /** What this call already told of, and how each host was answered in it. */
+    told: Set<string>
+    answered: Map<string, Crossing['how']>
+    onCrossing?(c: Crossing): void
   }
   let current: Turn | undefined
+
+  const tell = (turn: Turn | undefined, c: Crossing) => {
+    const key = `${c.to}\0${c.open}`
+    if (!turn || turn.signal.aborted || turn.told.has(key)) return
+    turn.told.add(key)
+    turn.onCrossing?.(c)
+  }
+  /** What the answer to a request counts as: Auto's word is not the person's. */
+  const answeredAs = (asker: Asker, answer: AskAnswer, id: string): Crossing['how'] =>
+    asker.auto && !asker.permitted?.(id) ? 'auto' : answer
 
   // Requests go to the person one at a time.
   let chain: Promise<unknown> = Promise.resolve()
   const ask = (
     asker: Asker,
-    request: Omit<AskRequest, 'sources' | 'id'> & { subject: string },
+    request: Omit<AskRequest, 'sources' | 'id' | 'later'> & {
+      subject: string
+      /** What an "always" keeps, for one given after Auto refused; none where the caller keeps it. */
+      keeps?: [kind: 'hosts' | 'commands' | 'writes' | 'reads', value: string]
+      /** The part of the title that only says why a remembered permission does not apply. */
+      lapse?: string
+      /** The files behind the request, as they are now: a change in them ends a yes not used yet. */
+      behind?(): string
+    },
     signal: AbortSignal,
   ): Promise<AskAnswer> => {
-    const { subject, ...rest } = request
+    const { subject, keeps, lapse = '', behind, ...rest } = request
     // What the model controls (a folder's name, a path, a source) is shown escaped, as the command is.
     const full: AskRequest = {
       id: requestId(request.kind, subject),
@@ -266,6 +462,17 @@ export async function openContainment(o: {
       ...(rest.target === undefined ? {} : { target: escapeCommand(rest.target) }),
       ...(rest.addDir === undefined ? {} : { addDir: escapeCommand(rest.addDir) }),
       sources: sources.list.map(escapeCommand),
+    }
+    // `rule` and `lapsed` only say why it is asked.
+    const {
+      lapsed: _lapsed,
+      rule: _rule,
+      ...depends
+    } = { ...rest, title: rest.title.replace(lapse, '') }
+    const later: Later = {
+      sources: () => sources.list.map(escapeCommand),
+      now: () => JSON.stringify([subject, depends, sources.list, behind?.()]),
+      ...(keeps && { always: () => permissions.add(...keeps) }),
     }
     const answer = chain.then(
       () =>
@@ -276,7 +483,7 @@ export async function openContainment(o: {
           signal.addEventListener('abort', aborted, { once: true })
           // Called inside a promise, so an asker that throws at once is a no like one that rejects.
           Promise.resolve()
-            .then(() => asker.ask(full, signal))
+            .then(() => asker.ask(asker.auto ? { ...full, later } : full, signal))
             .then(
               (a) => {
                 signal.removeEventListener('abort', aborted)
@@ -335,6 +542,7 @@ export async function openContainment(o: {
         )
       }
       turn.refused.add(subject)
+      tell(turn, { to: gateOf(target), kind: 'host', open: false, how: 'plan' })
       return false
     }
     if (turn.declined) {
@@ -345,6 +553,7 @@ export async function openContainment(o: {
         )
       }
       turn.refused.add(subject)
+      tell(turn, { to: gateOf(target), kind: 'host', open: false, how: 'no' })
       return false
     }
     const shown = local.length > 0 && addresses !== host ? `${target} (${addresses})` : target
@@ -361,14 +570,22 @@ export async function openContainment(o: {
             subject,
             kind: 'network_host',
             title: `Let a command of this session reach ${where}${local.length > 0 ? ', outside the sandbox' : ''}.`,
+            rule:
+              local.length > 0
+                ? 'network: an address on this machine or its network needs an answer of its own'
+                : "network: this host is not in this project's list",
             target: shown,
             options: local.length > 0 ? ALWAYS_NO : ONCE_ALWAYS_NO,
+            keeps: ['hosts', subject],
           },
           turn.signal,
         )
         // The answer is this connection's; it is kept for the call only while that call runs.
         const same = call === turn.call
+        const how = answeredAs(turn.asker, answer, id)
+        if (same) turn.answered.set(gateOf(target), how)
         if (answer === 'no') {
+          if (same) tell(turn, { to: gateOf(target), kind: 'host', open: false, how })
           // Refused in the person's place (Auto): other new hosts are still answered on their own.
           const words = turn.asker.refusal?.(id)
           if (same) {
@@ -414,6 +631,15 @@ export async function openContainment(o: {
   const started = await startProxy({
     listen: linux ? { path: proxySocketPath(runDir) } : { port: 0 },
     allow,
+    onConnect: (host, port) => {
+      const to = gateOf(`${host.includes(':') ? `[${host}]` : host}:${port}`)
+      tell(current, {
+        to,
+        kind: 'host',
+        open: true,
+        how: current?.answered.get(to) ?? 'standing',
+      })
+    },
   })
   let proxy: ProxyServer | undefined = started
   const opened = await openSandbox({
@@ -634,6 +860,53 @@ export async function openContainment(o: {
       return tmp !== undefined && under(path, tmp)
     })
 
+  let unread = 0
+  /**
+   * What stands behind a command that waits for the agent to try it again: the program it starts, each file it
+   * names, the files right in the folder it runs in and in the folders it names (a pattern such as `bin/*.sh` names
+   * `bin`), where a command could have changed them (a package.json, a Makefile), and what git would run there. A
+   * script that one of those calls further down is not seen. More than FILES_MAX of them is never the same twice, so
+   * no yes waits on what was not looked at.
+   */
+  const behindCommand = (command: string, dir: string): string => {
+    const reach = writableOf(project, o.home, folders())
+    const first = command.split(' ')[0] as string
+    const program = outsideProgram(first, outsideEnv(process.env, reach), reach)
+    const { paths, patterns } = pathsIn(command, dir)
+    if (paths.length > FILES_MAX) return `unread ${++unread}`
+    const files = new Set([...(program === undefined ? [] : [program]), dir, ...paths])
+    const looked = new Set<string>()
+    /** Adds the files right in `path`, where commands can write; `all`, those a server keeps writing too. */
+    const look = (path: string, all: boolean) => {
+      const real = realOr(path)
+      if (!reach.some((folder) => under(real, folder)) && !temporary(real)) return
+      try {
+        for (const name of readdirSync(real))
+          if (all || !KEEPS_CHANGING.test(name)) files.add(join(real, name))
+        looked.add(real)
+      } catch {
+        // Not a folder, or not there.
+      }
+    }
+    for (const path of patterns) look(path, true)
+    for (const path of [dir, ...paths]) {
+      look(path, false)
+      if (files.size > FILES_MAX) return `unread ${++unread}`
+    }
+    const repos = new Set([realOr(dir), ...looked].map(gitAbove))
+    const git = [...repos].flatMap((path) => {
+      if (path === undefined) return []
+      // Hooks kept in the project (`.husky/_`, which runs `.husky/pre-push`).
+      const hooks = hooksIn(path)
+      if (hooks !== undefined) {
+        look(hooks, true)
+        if (dirname(hooks) !== dirname(path)) look(dirname(hooks), true)
+      }
+      return [behindGit(path)]
+    })
+    return JSON.stringify([program, ...git, ...[...files].map((path) => [path, stampOf(path)])])
+  }
+
   return {
     sandbox: state,
     folder: { ...(wide && { wide }), ...(inKeys && { inKeys: true }) },
@@ -678,7 +951,7 @@ export async function openContainment(o: {
       else if (!run.includes(real)) run.push(real)
       return real
     },
-    turn({ asker, signal, readOnly }) {
+    turn({ asker, signal, readOnly, onCrossing }) {
       const turn: Turn = {
         asker,
         signal,
@@ -692,8 +965,18 @@ export async function openContainment(o: {
         pending: new Map(),
         linkedReads: new Set(),
         wideNoted: false,
+        told: new Set(),
+        answered: new Map(),
+        ...(onCrossing && { onCrossing }),
       }
       current = turn
+      const past = (what: 'command' | 'file', open: boolean, how: Crossing['how']) =>
+        tell(turn, {
+          to: what === 'command' ? 'outside the sandbox' : 'outside the project',
+          kind: what,
+          open,
+          how,
+        })
       const writable = (): Writable => writableOf(project, o.home, folders())
       /**
        * Whether git, run as the person's command in `dir` (a real path in a git tree), would find the repository
@@ -766,9 +1049,11 @@ export async function openContainment(o: {
               subject: path,
               kind: 'git_repo',
               title: `Trust the git repository at ${escapeCommand(path)}? It was not here when Stellarator first looked at this project, or Stellarator has run in a folder above it, so a sandboxed command may have made it, and git runs outside the sandbox.`,
+              rule: 'git: this repository is not the one trusted here',
               target: path,
               // An "always" given during a plan would outlast it.
               options: readOnly ? ONCE_NO : ONCE_ALWAYS_NO,
+              behind: () => behindGit(path),
             },
             callSignal,
           )
@@ -804,6 +1089,7 @@ export async function openContainment(o: {
                 kind: 'person_files',
                 title:
                   'Let this command change files that hold your uncommitted work? A copy of each is kept first, and /rewind of this turn puts the copies back.',
+                rule: 'your work: files with uncommitted changes are read-only to commands',
                 details: files,
                 command: escapeCommand(command),
                 options: ONCE_NO,
@@ -864,6 +1150,7 @@ export async function openContainment(o: {
                   : undefined
           // Without the sandbox every command asks, a remembered one too.
           if (sandbox && covered && !git && why === undefined && !danger && inside) {
+            past('command', true, 'standing')
             return 'outside'
           }
           const stored = plainPrefix(command, prefix)
@@ -872,9 +1159,8 @@ export async function openContainment(o: {
             ? 'Run a command outside the sandbox.'
             : `The sandbox cannot run here (${escapeCommand(unavailable)}): run this command without it?`
           const could = sandbox !== undefined && !git && !danger && inside
-          if (could && covered) {
-            title += ` A remembered permission does not apply: ${why}.`
-          }
+          const lapse = could && covered ? ` A remembered permission does not apply: ${why}.` : ''
+          title += lapse
           // Why a remembered permission does not apply, for an asker that answers in the person's place.
           const lapsed = !could
             ? undefined
@@ -906,12 +1192,22 @@ export async function openContainment(o: {
               }),
               command: escapeCommand(command),
               target: dir,
+              rule: !sandbox
+                ? 'commands: without the sandbox each one asks'
+                : covered || lapsed !== undefined
+                  ? 'commands: a permission you gave does not apply now'
+                  : 'commands: nothing you allowed always covers this one outside the sandbox',
               ...(lapsed !== undefined && { lapsed }),
               ...(namesStellarator(command) && { atMachine: true as const }),
               options: always ? ONCE_ALWAYS_NO : ONCE_NO,
+              keeps: ['commands', stored],
+              lapse,
+              behind: () => behindCommand(command, dir),
             },
             callSignal,
           )
+          const id = requestId('unsandboxed', `${dir}\0${command}`)
+          past('command', answer !== 'no', answeredAs(asker, answer, id))
           if (answer === 'no') {
             throw refusedBy(
               'unsandboxed',
@@ -943,6 +1239,8 @@ export async function openContainment(o: {
 
         callStarted() {
           turn.call++
+          turn.told.clear()
+          turn.answered.clear()
           turn.pending.clear()
           turn.once.clear()
           turn.refused.clear()
@@ -982,9 +1280,11 @@ export async function openContainment(o: {
                 subject: path,
                 kind: 'read_secret',
                 title: `Let the model read ${escapeCommand(path)}, which has other names (hard links) that may be where credentials are kept.`,
+                rule: 'files: one with other names may be where keys are kept',
                 target: path,
                 secret: 'linked',
                 options: ONCE_NO,
+                behind: () => stampOf(path),
               },
               callSignal,
             )
@@ -1028,11 +1328,14 @@ export async function openContainment(o: {
                 subject: path,
                 kind: 'read_secret',
                 title: `Let the model read ${escapeCommand(path)}, which may hold secrets.`,
+                rule: 'files: one with this name may hold secrets',
                 target: path,
                 ...(holder !== undefined
                   ? { secret: 'folder', inFolder: escapeCommand(relative(holder, path)) }
                   : { secret: 'outside', ...(addDir !== undefined && { addDir }) }),
                 options: ONCE_ALWAYS_NO,
+                keeps: ['reads', path],
+                behind: () => stampOf(path),
               },
               callSignal,
             )
@@ -1048,6 +1351,7 @@ export async function openContainment(o: {
           }
           if (holder === undefined) {
             await sources.add(`file: ${path}`)
+            past('file', true, 'standing')
             return { path, outside: true, dev, ino }
           }
           return { path, outside: false, dev, ino }
@@ -1102,6 +1406,7 @@ export async function openContainment(o: {
           if (title === undefined) return path
           const plain = links === 1
           if (plain && sources.list.length === 0 && permissions.remembered.writes.includes(path)) {
+            past('file', true, 'standing')
             return path
           }
           // Adding a folder answers a plain write outside; a file with other names asks wherever it is.
@@ -1112,12 +1417,20 @@ export async function openContainment(o: {
               subject: path,
               kind: 'write_outside',
               title,
+              rule: !plain
+                ? 'files: one with other names asks wherever it is'
+                : permissions.remembered.writes.includes(path)
+                  ? 'files: you allowed this one always, but content from outside was read since'
+                  : 'files: this one is outside the project and the folders you added',
               target: path,
               ...(addDir !== undefined && { addDir }),
               options: plain ? ONCE_ALWAYS_NO : ONCE_NO,
+              keeps: ['writes', path],
+              behind: () => stampOf(path),
             },
             callSignal,
           )
+          past('file', answer !== 'no', answeredAs(asker, answer, requestId('write_outside', path)))
           if (answer === 'no') {
             throw refusedBy(
               'write_outside',
@@ -1133,6 +1446,18 @@ export async function openContainment(o: {
     },
     remembered: () => permissions.remembered,
     forget: (kind, value) => permissions.remove(kind, value),
+    async openGate(target) {
+      const m = /^(\[[0-9a-f:.]+\]|[a-z0-9]([a-z0-9.-]*[a-z0-9])?)(?::(\d{1,5}))?$/.exec(
+        target.trim().toLowerCase(),
+      )
+      const port = Number(m?.[3] ?? 443)
+      if (!m || port < 1 || port > 65535) {
+        throw new Error('A gate is a host, such as api.example.com, or a host and a port.')
+      }
+      const entry = `${m[1]}:${port}`
+      await permissions.add('hosts', entry)
+      return entry
+    },
     async close() {
       current = undefined
       await sandbox?.close()

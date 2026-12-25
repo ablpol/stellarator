@@ -3,7 +3,7 @@ import xterm from '@xterm/headless'
 import type { ReactElement } from 'react'
 import { beforeAll, describe, expect, test, vi } from 'vitest'
 import type { AskRequest } from '../../src/safety/ask.js'
-import type { CardRequest, Item, State, Store } from '../../src/tui/store.js'
+import type { CardRequest, Item, Picker, State, Store } from '../../src/tui/store.js'
 import { width } from '../../src/tui/text.js'
 import { type Depth, makeTheme } from '../../src/tui/theme.js'
 import { decide, type KeyContext, type KeyPress, keysOf } from '../../src/tui/view/keys.js'
@@ -26,7 +26,9 @@ let ink: Ink
 let views: {
   itemLines: typeof import('../../src/tui/view/Transcript.js')['itemLines']
   paletteLines: typeof import('../../src/tui/view/Picker.js')['paletteLines']
-  statusLine: typeof import('../../src/tui/view/Composer.js')['statusLine']
+  bandLine: typeof import('../../src/tui/view/Chrome.js')['bandLine']
+  headerLines: typeof import('../../src/tui/view/Chrome.js')['headerLines']
+  keysNow: typeof import('../../src/tui/view/Composer.js')['keysNow']
   inputLines: typeof import('../../src/tui/view/Composer.js')['inputLines']
   COMMANDS: typeof import('../../src/tui/commands.js')['COMMANDS']
   fuzzy: typeof import('../../src/tui/fuzzy.js')['fuzzy']
@@ -42,7 +44,9 @@ beforeAll(async () => {
   views = {
     itemLines: transcript.itemLines,
     paletteLines: picker.paletteLines,
-    statusLine: composer.statusLine,
+    bandLine: (await import('../../src/tui/view/Chrome.js')).bandLine,
+    headerLines: (await import('../../src/tui/view/Chrome.js')).headerLines,
+    keysNow: composer.keysNow,
     inputLines: composer.inputLines,
     COMMANDS: (await import('../../src/tui/commands.js')).COMMANDS,
     fuzzy: (await import('../../src/tui/fuzzy.js')).fuzzy,
@@ -89,6 +93,12 @@ function stateOf(patch: Partial<State> = {}): State {
     draftImages: [],
     rewound: false,
     stopped: false,
+    turns: [],
+    gates: [],
+    planAt: null,
+    checks: [],
+    section: null,
+    race: null,
     exited: false,
     ...patch,
   }
@@ -105,13 +115,19 @@ function storeOf(state: State): Store {
     takeQueue: vi.fn(() => []),
     interrupt: vi.fn(),
     answer: vi.fn(() => true),
+    choose: vi.fn(() => true),
+    pushed: vi.fn(async () => null),
+    askLeft: vi.fn(async () => {}),
+    section: vi.fn(),
     answerRemote: vi.fn(() => true),
     stopJobs: vi.fn(async () => 0),
     reachable: vi.fn(),
     pick: vi.fn(),
+    approvePlan: vi.fn(),
     move: vi.fn(),
     setup: vi.fn(async () => {}),
     expandStep: vi.fn(),
+    wallOverCard: vi.fn(),
     command: vi.fn(),
     asker: { ask: vi.fn() },
     history: () => [],
@@ -141,6 +157,9 @@ function draw(
 const SGR = new RegExp(`${String.fromCharCode(27)}\\[[0-9;]*m`, 'g')
 const plain = (s: string) => s.replace(SGR, '')
 const rows = (s: string) => plain(s).split('\n')
+/** Rows of spans as text; `text`, without the field line. */
+const joined = (lines: { text: string }[][]) => lines.map((l) => l.map((s) => s.text).join(''))
+const text = (lines: { text: string }[][]) => joined(lines).map((row) => row.slice(6).trimEnd())
 const fg = (hex: string) =>
   `38;2;${[1, 3, 5].map((i) => Number.parseInt(hex.slice(i, i + 2), 16)).join(';')}m`
 const HALPHA = fg('#FF4D2E')
@@ -214,36 +233,38 @@ describe('the transcript', () => {
     const out = rows(draw({ items }))
     if (process.env.SHOW) console.log(out.join('\n'))
     const at = (start: string) => out.find((r) => r.startsWith(start)) ?? ''
-    expect(at('  $ cat notes.txt')).toMatch(/notes\.txt {2,}kept from the agent · exit 0$/)
-    expect(out).toContain('› fix the failing checkout test')
-    expect(out).toContain("  I'll run the tests first to see the failure.")
-    const bash = at('  ▸ bash   pnpm test checkout')
-    const editLine = at('  ▸ edit   src/checkout/total.ts')
-    expect(bash).toMatch(/pnpm test checkout {2,}4\.2 s · exit 1$/)
+    expect(at(' $    cat notes.txt')).toMatch(/notes\.txt {2,}kept from the agent · exit 0$/)
+    // A ring for what the person asked, the line on through the reply, a dot for each step.
+    expect(out).toContain(' ○    fix the failing checkout test')
+    expect(out).toContain(" │    I'll run the tests first to see the failure.")
+    const bash = at(' •    bash  pnpm test checkout')
+    const editLine = at(' •    edit  src/checkout/total.ts')
+    expect(bash).toMatch(/pnpm test checkout {2,}exit 1 · 4\.2 s$/)
     expect(editLine).toMatch(/total\.ts {2,}\+1 −1$/)
-    // The right-hand column starts at one place for every step.
-    expect(bash.indexOf('4.2 s')).toBe(editLine.indexOf('+1 −1'))
-    expect(at('  ▸ read   src/checkout/total.ts').trimEnd()).toBe(
-      '  ▸ read   src/checkout/total.ts',
+    // The right-hand side ends at one place for every step.
+    expect(bash.length).toBe(editLine.length)
+    expect(at(' •    read  src/checkout/total.ts').trimEnd()).toBe(
+      ' •    read  src/checkout/total.ts',
     )
-    expect(out).toContain('       41 − return items.reduce((s, i) => s + i.price, 0)')
-    expect(out).toContain('       41 + return items.reduce((s, i) => s + i.price * i.qty, 0)')
-    expect(out).toContain('  Fixed: the total ignored quantity. All 14 tests pass.')
-    expect(out).toContain('  haiku-5.5 · 6 steps · 41.8k in, 88% cached · 1.2k out · $0.006 · 19 s')
-    expect(out).toContain('› steer · use two spaces')
-    expect(at('  ▾ bash   pnpm test checkout')).not.toBe('')
-    expect(out).toContain('      FAIL checkout')
-    expect(out).toContain('  Earlier in this session')
-    expect(out).toContain('  ✓ Switched to haiku-5.5.')
-    expect(out).toContain('  ▲ Stopped at the step limit.')
-    expect(out).toContain('  ● ANTHROPIC_API_KEY is not set.')
-    expect(at('  $ git status')).toMatch(/exit 0$/)
-    expect(out).toContain('      On branch main')
-    expect(out).toContain('  ● network   registry.npmjs.org · allowed once')
-    // Steps sit together; everything else is spaced by one blank row.
+    const lines = out.map((r) => r.slice(6).trimEnd())
+    expect(lines).toContain('      41 − return items.reduce((s, i) => s + i.price, 0)')
+    expect(lines).toContain('      41 + return items.reduce((s, i) => s + i.price * i.qty, 0)')
+    expect(lines).toContain('Fixed: the total ignored quantity. All 14 tests pass.')
+    expect(at(' ├╴   haiku-5.5 · 6 steps · 41.8k in, 88% cached')).not.toBe('')
+    expect(out).toContain(' ○    steer · use two spaces')
+    expect(at(' ▾    bash  pnpm test checkout')).not.toBe('')
+    expect(lines).toContain('      FAIL checkout')
+    expect(out).toContain(' │    Earlier in this session')
+    expect(out).toContain(' ✓    Switched to haiku-5.5.')
+    expect(out).toContain(' ▲    Stopped at the step limit.')
+    expect(out).toContain(' ●    ANTHROPIC_API_KEY is not set.')
+    expect(at(' $    git status')).toMatch(/exit 0$/)
+    expect(lines).toContain('      On branch main')
+    expect(out).toContain(' ●    network  registry.npmjs.org · allowed once')
+    // Steps sit together; everything else is spaced by one row of the line alone.
     const i = out.indexOf(bash)
-    expect(out[i + 1]).toMatch(/^ {2}▸ read/)
-    expect(out[out.indexOf('› fix the failing checkout test') - 1]?.trim()).toBe('')
+    expect(out[i + 1]).toMatch(/^ • {4}read/)
+    expect(out[out.indexOf(' ○    steer · use two spaces') - 1]?.trim()).toBe('│')
     for (const row of out) expect(width(row)).toBeLessThanOrEqual(80)
   })
 
@@ -269,8 +290,8 @@ describe('the transcript', () => {
       text: `line ${n}`,
     }))
     const out = rows(draw({ items: [step({ name: 'write', result: '+34', diff: { lines } })] }))
-    expect(out.filter((r) => /^ {6}\+ line/.test(r))).toHaveLength(20)
-    expect(out).toContain('      … 14 more lines · ctrl+o shows all')
+    expect(out.filter((r) => /^ │ {10}\+ line/.test(r))).toHaveLength(20)
+    expect(out).toContain(' │          … 14 more lines · ctrl+o shows all')
   })
 
   test('a gap in a diff is one row, and the lines after it keep their numbers', () => {
@@ -287,7 +308,7 @@ describe('the transcript', () => {
     }
     const out = rows(draw({ items: [step({ name: 'write', result: '+2 −2', diff })] }))
     const at = out.findIndex((r) => r.includes('− line 5'))
-    expect(out.slice(at, at + 6).map((r) => r.trimEnd())).toEqual([
+    expect(out.slice(at, at + 6).map((r) => r.slice(6).trimEnd())).toEqual([
       '         2 − line 5',
       '         2 + five',
       '           … 2,978 unchanged lines',
@@ -335,10 +356,10 @@ describe('the transcript', () => {
     expect(plain(out)).toContain('echo ^[[2J^[]0;owned^G done')
   })
 
-  test('a failed step shows its result in warn with the word failed', () => {
+  test('a failed step shows its result in red with the word failed', () => {
     const out = draw({ items: [step({ ok: false, result: '', durationMs: 1500 })] })
-    expect(plain(out)).toMatch(/1\.5 s · failed/)
-    expect(out).toContain(`${fg('#F5C451')}failed`)
+    expect(plain(out)).toMatch(/failed · 1\.5 s/)
+    expect(out).toContain(`${HALPHA}failed`)
   })
 })
 
@@ -357,10 +378,13 @@ describe('colour', () => {
     expect(out).not.toContain('48;')
   })
 
-  test('halpha shows only on a card and a needs-you notice', () => {
-    expect(
-      draw({ items: SESSION, busy: true, queue: [{ text: 'next', steer: false }] }),
-    ).not.toContain(HALPHA)
+  test('halpha shows only on what waits for the person, runs now, failed or was taken out', () => {
+    const fine = SESSION.filter(
+      (item) => item.kind !== 'step' || !(item.step.result === 'exit 1' || item.step.diff),
+    )
+    expect(draw({ items: fine, queue: [{ text: 'next', steer: false }] })).not.toContain(HALPHA)
+    expect(draw({ items: fine, busy: true })).toContain(HALPHA)
+    expect(draw({ items: SESSION })).toContain(HALPHA)
     expect(draw({ items: SESSION, card: NETWORK, busy: true })).toContain(HALPHA)
     expect(
       draw({
@@ -375,33 +399,57 @@ describe('colour', () => {
 
   test('Day and Night give text1 different codes', () => {
     const items: Item[] = [{ kind: 'user', text: 'hello', images: 0 }]
-    expect(draw({ items }, { scheme: 'night' })).toContain(fg('#EEECE6'))
-    expect(draw({ items }, { scheme: 'day' })).toContain(fg('#0B0C0F'))
+    expect(draw({ items }, { scheme: 'night' })).toContain(
+      fg(makeTheme('night', 'truecolor').color('text1') ?? ''),
+    )
+    expect(draw({ items }, { scheme: 'day' })).toContain(
+      fg(makeTheme('day', 'truecolor').color('text1') ?? ''),
+    )
   })
 
   test('the store’s theme overrides the one found in the terminal', () => {
-    expect(draw({ items: SESSION, theme: 'day' }, { scheme: 'night' })).toContain(fg('#0B0C0F'))
+    expect(draw({ items: SESSION, theme: 'day' }, { scheme: 'night' })).toContain(
+      fg(makeTheme('day', 'truecolor').color('text1') ?? ''),
+    )
   })
 })
 
 describe('the card', () => {
   test('the box, the need, the command and the keys', () => {
     const out = rows(draw({ card: NETWORK, busy: true }))
-    const top = out.findIndex((r) => r.startsWith('  ┌ needs you ─'))
+    const top = out.findIndex((r) => r.startsWith(' ●   ╭─'))
     expect(top).toBeGreaterThan(-1)
-    expect(out[top + 1]).toMatch(
-      /^ {2}│ ● network {3}registry\.npmjs\.org is not allowed for this project +│$/,
-    )
-    // The target, what the answer is about, under the title.
-    expect(out[top + 2]).toMatch(/^ {2}│ {3}host {2}registry\.npmjs\.org +│$/)
-    expect(out[top + 3]).toMatch(/^ {2}│ {3}pnpm add zod +│$/)
-    expect(out[top + 4]).toMatch(
-      /^ {2}│ {3}y once · a always for this project · n no · tab no, say instead +│$/,
-    )
-    expect(out[top + 5]).toMatch(/^ {2}└─+┘$/)
+    const inside = out.slice(top + 1).map((r) => /^ {5}│ (.*) │$/.exec(r)?.[1]?.trimEnd())
+    expect(inside.slice(0, 8)).toEqual([
+      expect.stringMatching(/^needs you {2,}held 0:00 · nothing sent$/),
+      'network  registry.npmjs.org is not allowed for this project',
+      '',
+      // The target, what the answer is about, under the title.
+      'host  registry.npmjs.org',
+      '$ pnpm add zod',
+      '',
+      ' y  once  a  always for this project  n  no  tab  no, say instead',
+      undefined,
+    ])
+    expect(out[top + 8]).toMatch(/^ {5}╰─+╯$/)
     // Every row of the box has the same width.
-    const box = out.slice(top, top + 6).map(width)
+    const box = out.slice(top, top + 9).map(width)
     expect(new Set(box).size).toBe(1)
+  })
+
+  test('the step it holds runs up to the wall and stops at a shut gate', () => {
+    const header = { ...stateOf().header, sandbox: 'on' as const }
+    const running = { callId: 'c', name: 'bash', summary: 'pnpm add zod', startedAt: Date.now() }
+    const out = rows(
+      draw({ header, card: NETWORK, busy: true, running, gates: ['github.com:443'] }),
+    )
+    expect(
+      out.some((r) => /^ ● {4}bash {2}pnpm add zod ─+ registry\.npmjs\.org ─███$/.test(r)),
+    ).toBe(true)
+    expect(
+      out.some((r) => /^ {6}open gates {2}github\.com · package registries +▕⣿⣿$/.test(r)),
+    ).toBe(true)
+    expect(out.join('\n')).toContain('● waiting for you')
   })
 
   test('with sources, and without always', () => {
@@ -416,12 +464,17 @@ describe('the card', () => {
       }),
     )
     expect(
-      out.some((r) => /│ {3}after reading: example\.com\/setup, README of left-pad +│/.test(r)),
+      out.some((r) => /│ after reading: example\.com\/setup, README of left-pad +│/.test(r)),
     ).toBe(true)
-    expect(out.some((r) => /│ {3}y once · n no · tab no, say instead +│/.test(r))).toBe(true)
+    expect(out.some((r) => /│ {2}y {2}once {4}n {2}no {4}tab {2}no, say instead +│/.test(r))).toBe(
+      true,
+    )
     expect(out.join('\n')).not.toContain('always')
   })
 })
+
+/** A running row: the twist's three cells of braille over the line, then its text. */
+const TWIST = (then: string) => new RegExp(`^[\\u2800-\\u28ff ]{3} {3}${then}$`)
 
 describe('the live region', () => {
   test('the streaming block, the running step and the queue', () => {
@@ -438,10 +491,10 @@ describe('the live region', () => {
         ],
       }),
     )
-    expect(out).toContain('  Looking at the total now')
-    expect(out.some((r) => /^ {2}[◜◝◞◟] bash {3}pnpm test +0 s$/.test(r))).toBe(true)
-    expect(out).toContain('  steer   use two spaces  ↑ edits')
-    expect(out).toContain('  queued  then commit')
+    expect(out).toContain(' │    Looking at the total now')
+    expect(out.some((r) => TWIST('bash {2}pnpm test +running · 0 s').test(r))).toBe(true)
+    expect(out).toContain(' ┊    steer   use two spaces  ↑ edits')
+    expect(out).toContain(' ┊    queued  then commit')
   })
 
   test('while a card shows, the queue gives no ↑ hint: the card takes every key', () => {
@@ -459,9 +512,7 @@ describe('the live region', () => {
       diff: undefined,
       output,
     }
-    const out = views
-      .itemLines({ kind: 'expanded', step }, undefined, 80)
-      .map((l) => l.map((s) => s.text).join(''))
+    const out = text(views.itemLines({ kind: 'expanded', step }, undefined, 80))
     expect(out).toContain('      out 1')
     expect(out).toContain('      out 100')
     expect(out).not.toContain('      out 101')
@@ -473,9 +524,9 @@ describe('the live region', () => {
     expect(out.indexOf('      … 300 lines left out')).toBeLessThan(out.indexOf('      out 401'))
     // 200 rows or fewer: all of it.
     const short = Array.from({ length: 200 }, (_, i) => `out ${i + 1}`).join('\n')
-    const all = views
-      .itemLines({ kind: 'expanded', step: { ...step, output: short } }, undefined, 80)
-      .map((l) => l.map((s) => s.text).join(''))
+    const all = text(
+      views.itemLines({ kind: 'expanded', step: { ...step, output: short } }, undefined, 80),
+    )
     expect(all).toContain('      out 200')
     expect(all.join('\n')).not.toContain('left out')
   })
@@ -486,28 +537,24 @@ describe('the live region', () => {
       undefined,
       80,
     )
-    expect(lines.map((l) => l.map((s) => s.text).join(''))).toEqual([
-      '',
-      '  btw · what is -n?',
-      expect.stringMatching(/^ {2}It counts\.\^\[\[2J$/),
-    ])
+    expect(text(lines)).toEqual(['', 'btw · what is -n?', 'It counts.^[[2J'])
     for (const span of lines.flat().filter((s) => s.text.trim())) expect(span.tone).toBe('text3')
   })
 
   test('a thought is one dim line with its time; thinking is the spinner', () => {
-    const out = views
-      .itemLines({ kind: 'thought', ms: 12_000, text: 'why' }, undefined, 80)
-      .map((l) => l.map((s) => s.text).join(''))
-    expect(out).toEqual(['', '  ∴ thought for 12 s'])
+    const out = joined(
+      views.itemLines({ kind: 'thought', ms: 12_000, text: 'why' }, undefined, 80),
+    ).map((row) => row.trimEnd())
+    expect(out).toEqual([' │', ' ∴    thought for 12 s'])
     expect(
       rows(draw({ busy: true, thinking: Date.now() })).some((r) =>
-        /^ {2}[◜◝◞◟] thinking {2}0 s$/.test(r),
+        TWIST('thinking {2}0 s').test(r),
       ),
     ).toBe(true)
   })
 
   test('busy with nothing running or streaming says working', () => {
-    expect(rows(draw({ busy: true })).some((r) => /^ {2}[◜◝◞◟] working {2}0 s$/.test(r))).toBe(true)
+    expect(rows(draw({ busy: true })).some((r) => TWIST('working {2}0 s').test(r))).toBe(true)
   })
 
   test('while it waits, the spinner says why and counts down to the next try', () => {
@@ -515,7 +562,7 @@ describe('the live region', () => {
     const out = rows(draw({ busy: true, waiting }))
     expect(
       out.some((r) =>
-        /^ {2}[◜◝◞◟] rate limited \(429\) · trying again in 1[12] s · 2 of 6 {2}0 s$/.test(r),
+        TWIST('rate limited \\(429\\) · trying again in 1[12] s · 2 of 6 {2}0 s').test(r),
       ),
     ).toBe(true)
     const dropped = {
@@ -525,7 +572,7 @@ describe('the live region', () => {
     }
     expect(
       rows(draw({ busy: true, waiting: dropped })).some((r) =>
-        /^ {2}[◜◝◞◟] the reply stream dropped · asking again {2}0 s$/.test(r),
+        TWIST('the reply stream dropped · asking again {2}0 s').test(r),
       ),
     ).toBe(true)
   })
@@ -538,17 +585,28 @@ describe('the live region', () => {
     expect(out.some((r) => /… \d+ lines above/.test(r))).toBe(true)
   })
 
-  test('idle: the prompt and the status line, nothing else', () => {
-    const out = rows(draw({})).filter((r) => r.trim())
+  test('idle: the prompt on its ring, the keys and the band, with the header where it fits', () => {
+    const out = rows(draw({}, { rows: 24 })).map((r) => r.trimEnd())
     expect(out).toEqual([
-      '› ',
-      '  haiku-5.5 · ask · context ▓▓░░░░░░ 21% · $0.006 · sandbox off · / for commands',
+      ' │',
+      expect.stringMatching(/^ │ {2}╭─+╮$/),
+      expect.stringMatching(/^ ○ {2}│ +│$/),
+      expect.stringMatching(/^ {4}╰─+╯$/),
+      // The keys that do not fit go; `?`, which lists them all, stays.
+      '      / commands   esc esc rewind   shift+tab auto   /plan plan   ? keys',
+      expect.stringMatching(
+        /^ {2}▲ no wall · sandbox off {3}ask {3}haiku-5\.5 {3}context 21% +\$0\.006$/,
+      ),
     ])
+    // Taller, the header stands over the prompt, and says the context and the cost there.
+    const tall = rows(draw({}))
+    expect(tall.some((r) => /^ │ {4}\/tmp\/shop +context {2}\S/.test(r))).toBe(true)
+    expect(tall.some((r) => /spent {2}\$0\.006/.test(r))).toBe(true)
   })
 
   test('once the person has left, only the transcript remains', () => {
     const out = plain(draw({ items: SESSION, exited: true }))
-    expect(out).not.toContain('/ for commands')
+    expect(out).not.toContain('/ commands')
     expect(out).toContain('fix the failing checkout test')
   })
 })
@@ -560,8 +618,8 @@ describe('the palette, the status line and the input', () => {
       0,
       80,
     )
-    const text = lines.map((l) => l.map((s) => s.text).join(''))
-    expect(text[0]).toMatch(/^ {2}› \/model {2,}\[route\/model\] {2}Switch the model/)
+    const text = joined(lines)
+    expect(text[0]).toMatch(/^› \/model {2,}\[route\/model\] {2}Switch the model/)
     expect(lines[0]?.find((s) => s.text === '›')?.bold).toBe(true)
     const underlined = lines[0]
       ?.filter((s) => s.underline)
@@ -582,232 +640,176 @@ describe('the palette, the status line and the input', () => {
       .itemLines({ kind: 'user', text: 'fix the cart', images: 0 }, undefined, 80)
       .map((l) => l.map((s) => s.text).join(''))
     expect(mine.join('\n')).not.toContain('from')
-    const line = (remote: boolean) =>
-      views
-        .statusLine(
-          stateOf({ status: { ...stateOf().status, ...(remote && { remote: true as const }) } }),
-          100,
-        )
-        .map((s) => s.text)
-        .join('')
+    const line = (remote: boolean) => band({ ...(remote && { remote: true as const }) }, 100)
     expect(line(true)).toContain('remote on')
     expect(line(false)).not.toContain('remote')
   })
 
-  test("the status line names the sandbox's state; off and unavailable are in the warning tone", () => {
-    const spans = (sandbox: State['header']['sandbox']) =>
-      views.statusLine(stateOf({ header: { ...stateOf().header, sandbox } }), 100)
-    for (const state of ['off', 'unavailable'] as const) {
-      expect(spans(state).find((s) => s.text === `sandbox ${state}`)?.tone).toBe('warn')
-    }
-    expect(spans('on').find((s) => s.text === 'sandbox on')?.tone).toBe('text3')
-    expect(
-      spans('on')
-        .map((s) => s.text)
-        .join(''),
-    ).toBe('  haiku-5.5 · ask · context ▓▓░░░░░░ 21% · $0.006 · sandbox on · / for commands')
+  /** The band's text for a status, its parts apart by three spaces and more. */
+  const bandOf = (state: State, cols: number, o: { branch?: string; context?: boolean } = {}) =>
+    joined([views.bandLine(state, cols, { context: true, ...o })])[0] ?? ''
+  const band = (status: Partial<State['status']>, cols: number, o = {}) =>
+    bandOf(stateOf({ status: { ...stateOf().status, ...status } }), cols, o)
+  const withSandbox = (sandbox: State['header']['sandbox'], patch: Partial<State> = {}) =>
+    stateOf({ header: { ...stateOf().header, sandbox }, ...patch })
+
+  test('the band says after the branch what is pushed, and drops that before the branch', () => {
+    const o = { branch: 'cart-schema', pushed: '2 to push' }
+    expect(band({ files: 2 }, 120, o)).toContain('cart-schema · 2 to push · 2 files changed')
+    const widths = Array.from({ length: 80 }, (_, i) => band({ files: 2 }, 40 + i, o))
+    expect(widths.some((l) => l.includes('cart-schema') && !l.includes('to push'))).toBe(true)
+    expect(widths.some((l) => l.includes('to push') && !l.includes('cart-schema'))).toBe(false)
+    // A branch may hold a space that does not break, and must not say it is pushed by its name.
+    const forged = 'main\u00a0·\u00a0pushed'
+    expect(band({}, 120, { branch: forged })).toContain('main_·_pushed')
+    expect(joined(views.headerLines(stateOf(), 120, { branch: forged })).join()).toContain(
+      'main_·_pushed',
+    )
+    expect(band({}, 120, { pushed: 'pushed' })).not.toContain('pushed')
   })
 
-  test('in plan mode the status line says plan · read-only after the model, and keeps it when narrow', () => {
-    const plan = stateOf({ status: { ...stateOf().status, plan: true } })
-    expect(
-      views
-        .statusLine(plan, 100)
-        .map((s) => s.text)
-        .join(''),
-    ).toBe(
-      '  haiku-5.5 · ask · plan · read-only · context ▓▓░░░░░░ 21% · $0.006 · sandbox off · / for commands',
+  test('the band says the wall is up only when the sandbox holds', () => {
+    const first = (state: State) => views.bandLine(state, 100).find((span) => span.text.trim())
+    expect(first(withSandbox('on'))).toMatchObject({ text: '● wall up', tone: 'ok' })
+    expect(first(withSandbox('starting'))?.text).toBe('○ sandbox starting')
+    for (const state of ['off', 'unavailable'] as const)
+      expect(first(withSandbox(state))).toMatchObject({
+        text: `▲ no wall · sandbox ${state}`,
+        tone: 'text1',
+      })
+    expect(bandOf(withSandbox('on'), 80)).toMatch(
+      /^ {2}● wall up {3}ask {3}haiku-5\.5 {3}context 21% +\$0\.006 {2}$/,
     )
-    expect(
-      views
-        .statusLine(plan, 40)
-        .map((s) => s.text)
-        .join(''),
-    ).toContain('plan · read-only')
   })
 
-  test('the status line has the mode after the model and never drops it', () => {
-    const text = (s: State, cols: number, branch?: string) =>
-      views
-        .statusLine(s, cols, null, branch)
-        .map((x) => x.text)
-        .join('')
-    expect(text(stateOf(), 100, 'main')).toBe(
-      '  haiku-5.5 · ask · main · context ▓▓░░░░░░ 21% · $0.006 · sandbox off · / for commands',
+  test('in plan mode the band says the writes are sealed, in amber, and keeps it when narrow', () => {
+    const plan = withSandbox('on', { status: { ...stateOf().status, plan: true } })
+    expect(views.bandLine(plan, 100).find((s) => s.text === '◇ plan · writes sealed')?.tone).toBe(
+      'warn',
     )
-    const auto = stateOf({ status: { ...stateOf().status, mode: 'auto' } })
-    for (const cols of [60, 30, 24]) {
-      const line = text(auto, cols, 'main')
+    expect(bandOf(plan, 40)).toContain('◇ plan · writes sealed   ask')
+    // With no sandbox nothing seals a command: it runs none, and the band claims no wall.
+    expect(band({ plan: true }, 100)).toContain('◇ plan · read-only, no sandbox')
+    // The running turn's say, while one runs.
+    const running = { ...plan, status: { ...plan.status, turnPlan: false } }
+    expect(bandOf(running, 100)).toContain('● wall up')
+  })
+
+  test('the band never drops the wall, the mode or remote on, and never wraps', () => {
+    for (const cols of [100, 60, 34, 24]) {
+      const line = bandOf(
+        withSandbox('on', { status: { ...stateOf().status, mode: 'auto' } }),
+        cols,
+      )
+      expect(line).toContain('wall up')
       expect(line).toContain('auto')
       expect(width(line)).toBeLessThanOrEqual(cols)
     }
-    // The model is the first to go when even the mode and plan mode do not leave it room.
-    const plan = stateOf({ status: { ...stateOf().status, mode: 'auto', plan: true } })
-    expect(text(plan, 100)).toContain('haiku-5.5 · auto · plan · read-only · context')
-    expect(text(plan, 30)).toBe('  auto · plan · read-only')
+    const far = withSandbox('on', { status: { ...stateOf().status, remote: true } })
+    expect(bandOf(far, 34)).toContain('remote on')
   })
 
-  test('with --demo the status line has no mode part', () => {
-    const demo = stateOf({ header: { ...stateOf().header, demo: true } })
-    const line = views
-      .statusLine(demo, 100)
-      .map((x) => x.text)
-      .join('')
-    expect(line).not.toMatch(/ask|auto/)
+  test('with --demo the band says demo in place of a mode, and the wall as it is', () => {
+    const demo = (sandbox: State['header']['sandbox']) =>
+      bandOf(stateOf({ header: { ...stateOf().header, sandbox, demo: true } }), 100)
+    expect(demo('on')).toMatch(/^ {2}● wall up {3}demo {3}haiku-5\.5/)
+    expect(demo('unavailable')).toMatch(/^ {2}▲ no wall · sandbox unavailable {3}demo {3}/)
+    expect(demo('on')).not.toMatch(/ask|auto/)
   })
 
-  test('on Polytrope the status line shows the balance left after the cost, low in the warning tone', () => {
-    const spans = (low: boolean) =>
-      views.statusLine(
-        stateOf({ status: { ...stateOf().status, balance: { leftUsd: 12.3, low } } }),
-        100,
-      )
-    expect(
-      spans(false)
-        .map((s) => s.text)
-        .join(''),
-    ).toBe(
-      '  haiku-5.5 · ask · context ▓▓░░░░░░ 21% · $0.006 · $12.30 left · sandbox off · / for commands',
-    )
-    expect(spans(false).find((s) => s.text === '$12.30 left')?.tone).toBe('text3')
-    expect(spans(true).find((s) => s.text === '$12.30 left')?.tone).toBe('warn')
+  test('on Polytrope the band shows the balance left after the cost, low in the warning tone', () => {
+    const spans = (balance: State['status']['balance']) =>
+      views.bandLine(stateOf({ status: { ...stateOf().status, balance } }), 100)
+    const left = (low: boolean) => spans({ leftUsd: 12.3, low })
+    expect(joined([left(false)])[0]).toMatch(/ \$0\.006 · \$12\.30 left {2}$/)
+    expect(left(false).find((s) => s.text === '$12.30 left')?.tone).toBe('text3')
+    expect(left(true).find((s) => s.text === '$12.30 left')?.tone).toBe('warn')
+    // A plan that pays shows its meter instead of the credits, and both when the credits are its fallback.
+    const plan = joined([spans({ leftUsd: 0, low: false, planPct: 42 })])[0]
+    expect(plan).toMatch(/\$0\.006 · plan 42% used {2}$/)
+    const both = spans({ leftUsd: 0.4, low: true, planPct: 88 })
+    expect(both.find((s) => s.text === 'plan 88% used · $0.400 left')?.tone).toBe('warn')
   })
 
-  test('on Polytrope a plan that pays shows its meter instead of the credits', () => {
-    const line = views
-      .statusLine(
-        stateOf({
-          status: { ...stateOf().status, balance: { leftUsd: 0, low: false, planPct: 42 } },
-        }),
-        100,
-      )
-      .map((s) => s.text)
-      .join('')
-    expect(line).toContain('$0.006 · plan 42% used · sandbox')
-    expect(line).not.toContain('left')
+  test('the band: a budget, a context not known, the branch, what changed, the jobs, an effort', () => {
+    expect(band({ budgetUsd: 2 }, 100)).toMatch(/ \$0\.006 of \$2\.00 {2}$/)
+    expect(band({ costUsd: null, budgetUsd: 2 }, 100)).toContain('cost unknown of $2.00')
+    expect(band({ contextPct: null }, 100)).toContain('context unknown')
+    expect(band({ files: 4 }, 100, { branch: 'main' })).toContain('main · 4 files changed')
+    expect(band({ files: 1 }, 100)).toContain('1 file changed')
+    expect(band({ jobs: 2 }, 120)).toContain('   2 jobs')
+    expect(band({ effort: 'high' }, 100)).toContain('haiku-5.5 high')
+    // A HEAD file can hold anything: the name is drawn inert.
+    expect(band({}, 100, { branch: 'x\x1b]0;t\x07' })).not.toContain('\x1b')
+    // What it can do without goes when there is no room, the model last.
+    expect(band({}, 50, { branch: 'main' })).toMatch(
+      /^ {2}▲ no wall · sandbox off {3}ask {3}haiku-5\.5 +$/,
+    )
   })
 
-  test('on Polytrope a plan with credits as the fallback shows both, the credits in the warning tone when low', () => {
-    const spans = views.statusLine(
-      stateOf({
-        status: { ...stateOf().status, balance: { leftUsd: 0.4, low: true, planPct: 88 } },
-      }),
-      100,
-    )
-    expect(spans.map((s) => s.text).join('')).toContain(
-      '$0.006 · plan 88% used · $0.400 left · sandbox',
-    )
-    expect(spans.find((s) => s.text === 'plan 88% used · $0.400 left')?.tone).toBe('warn')
-  })
-
-  test('the status line at 80, busy, queued, with a budget, and at 30', () => {
-    const text = (s: State, cols: number) =>
-      views
-        .statusLine(s, cols)
-        .map((x) => x.text)
-        .join('')
-    expect(text(stateOf(), 80)).toBe(
-      '  haiku-5.5 · ask · context ▓▓░░░░░░ 21% · $0.006 · sandbox off · / for commands',
-    )
-    expect(text(stateOf({ busy: true }), 80)).toMatch(/· esc interrupts$/)
-    // The mode takes a part of the line: 90 columns, where 80 held this one before.
-    expect(text(stateOf({ busy: true, queue: [{ text: 'x', steer: false }] }), 90)).toMatch(
-      /· enter again steers$/,
-    )
+  test('the keys under the prompt are what can be done now', () => {
+    const keys = (patch: Partial<State>, note = false, empty = true) =>
+      views.keysNow(stateOf(patch), note, empty).map(([key, words]) => `${key} ${words}`)
+    expect(keys({})).toContain('/ commands')
+    expect(keys({})).toContain('shift+tab auto')
+    expect(keys({ busy: true })[0]).toBe('esc interrupts')
+    expect(keys({ busy: true, queue: [{ text: 'x', steer: false }] })[0]).toBe('enter again steers')
     // A queued message with a picture cannot be a steer: enter would do nothing.
     const picture = { path: 'shot.png', mediaType: 'image/png', base64: '' }
-    expect(
-      text(stateOf({ busy: true, queue: [{ text: 'x', steer: false, images: [picture] }] }), 80),
-    ).toMatch(/· esc interrupts$/)
-    expect(text(stateOf({ busy: true, card: NETWORK }), 120)).toMatch(
-      /· esc answers no · ctrl\+c interrupts$/,
+    expect(keys({ busy: true, queue: [{ text: 'x', steer: false, images: [picture] }] })[0]).toBe(
+      'esc interrupts',
     )
-    // Jobs the agent left running are counted.
-    const jobs = stateOf({ status: { ...stateOf().status, jobs: 2 } })
-    expect(text(jobs, 120)).toContain(' · 2 jobs · sandbox')
+    expect(keys({ busy: true, card: NETWORK }).slice(0, 2)).toEqual([
+      'esc answers no',
+      'ctrl+o shows it all',
+    ])
+    // In Full access the wall can be put back while a turn runs, which keeps none until it ends; once done, no more.
+    const { status } = stateOf()
+    const inFull = { busy: true, status: { ...status, full: true, turnFull: true } }
+    expect(keys(inFull).slice(0, 2)).toEqual([
+      'esc interrupts',
+      '/wall up the wall back after this turn',
+    ])
+    expect(
+      keys({ busy: true, status: { ...status, full: false, turnFull: true } }).join(),
+    ).not.toContain('/wall up')
     // A hosted agent's card: esc decides nothing.
     const agent = { ...NETWORK, kind: 'agent' as const, options: ['once', 'no'] as const }
-    expect(text(stateOf({ busy: true, card: agent }), 120)).toMatch(/· esc stops following$/)
-    expect(
-      text(
-        stateOf({
-          status: {
-            ...stateOf().status,
-            model: MODEL,
-            contextPct: 50,
-            costUsd: 0.006,
-            budgetUsd: 2,
-          },
-        }),
-        80,
-      ),
-    ).toContain('▓▓▓▓░░░░ 50% · $0.006 of $2.00')
-    // After a rewind or a fork the meter does not know, and says so rather than show a stale share.
-    expect(
-      text(
-        stateOf({
-          status: {
-            ...stateOf().status,
-            model: MODEL,
-            contextPct: null,
-            costUsd: 0.006,
-            budgetUsd: null,
-          },
-        }),
-        80,
-      ),
-    ).toContain('haiku-5.5 · ask · context – · $0.006 ·')
-    // The branch goes after the model, and drops before it when the terminal is narrow.
-    const withBranch = (s: State, cols: number, branch: string) =>
-      views
-        .statusLine(s, cols, null, branch)
-        .map((x) => x.text)
-        .join('')
-    expect(withBranch(stateOf(), 100, 'main')).toBe(
-      '  haiku-5.5 · ask · main · context ▓▓░░░░░░ 21% · $0.006 · sandbox off · / for commands',
-    )
-    expect(withBranch(stateOf(), 30, 'main')).toBe('  haiku-5.5 · ask · main')
-    // A HEAD file can hold anything: the name is drawn inert.
-    expect(withBranch(stateOf(), 100, 'x\x1b]0;t\x07')).not.toContain('\x1b')
-    const narrow = text(stateOf(), 30)
-    expect(width(narrow)).toBeLessThanOrEqual(30)
-    expect(narrow).toBe('  haiku-5.5 · ask')
-    expect(text(stateOf({ header: { ...stateOf().header, demo: true } }), 100)).toContain(
-      '· demo ·',
-    )
-    // An effort set for the session follows the model.
-    expect(
-      text(
-        stateOf({
-          status: {
-            ...stateOf().status,
-            model: MODEL,
-            contextPct: 21,
-            costUsd: 0.006,
-            budgetUsd: null,
-            effort: 'high',
-          },
-        }),
-        80,
-      ),
-    ).toMatch(/^ {2}haiku-5\.5 high · ask · context/)
+    expect(keys({ busy: true, card: agent })[0]).toBe('esc stops following')
+    // A plan is approved with enter only while nothing is typed.
+    expect(keys({ planAt: 1 })[0]).toBe('enter approve and run')
+    expect(keys({ planAt: 1 }, false, false)).toContain('/ commands')
+    expect(keys({ header: { ...stateOf().header, demo: true } }).join()).not.toContain('shift+tab')
   })
 
   test('the input wraps by width, keeps the last eight rows and places the cursor', () => {
     const one = views.inputLines({ text: 'hello', cursor: 5 }, 80)
-    expect(one.lines.map((l) => l.map((s) => s.text).join(''))).toEqual(['› hello'])
-    expect([one.row, one.col]).toEqual([0, 7])
+    expect(one.lines.map((l) => l.map((s) => s.text).join(''))).toEqual(['hello'])
+    expect([one.row, one.col]).toEqual([0, 5])
     const text = Array.from({ length: 12 }, (_, n) => `line ${n}`).join('\n')
     const many = views.inputLines({ text, cursor: text.length }, 80)
     const shown = many.lines.map((l) => l.map((s) => s.text).join(''))
-    expect(shown[0]).toBe('  … 4 lines above')
-    expect(shown.at(-1)).toBe('  line 11')
+    expect(shown[0]).toBe('… 4 lines above')
+    expect(shown.at(-1)).toBe('line 11')
     expect(many.row).toBe(8)
     // A wide character at the edge goes to the next row whole; the cursor follows it.
-    const wide = views.inputLines({ text: `${'a'.repeat(6)}全`, cursor: 7 }, 10)
-    expect(wide.lines.map((l) => l.map((s) => s.text).join(''))).toEqual(['› aaaaaa', '  全'])
-    expect([wide.row, wide.col]).toEqual([1, 4])
+    const wide = views.inputLines({ text: `${'a'.repeat(6)}全`, cursor: 7 }, 8)
+    expect(wide.lines.map((l) => l.map((s) => s.text).join(''))).toEqual(['aaaaaa', '全'])
+    expect([wide.row, wide.col]).toEqual([1, 2])
   })
+})
+
+test('a row whose text is empty still takes its row', async () => {
+  const { Rows } = await import('../../src/tui/view/Spans.js')
+  const lines = [[{ text: 'a' }], [{ text: '' }], [], [{ text: '' }, { text: '' }], [{ text: 'b' }]]
+  const app = <Rows lines={lines} theme={makeTheme('night', 'truecolor')} />
+  expect(rows(ink.renderToString(app, { columns: 20 })).map((r) => r.trim())).toEqual([
+    'a',
+    '',
+    '',
+    '',
+    'b',
+  ])
 })
 
 describe('keys', () => {
@@ -849,12 +851,10 @@ describe('keys', () => {
     expect(key('', { return: true }, { text: 'a\\', backslash: true })).toBe('continue')
   })
 
-  test('an Auto entry is drawn as its lines, ✓ in the ok tone and ▲ in the warning tone', () => {
+  test('an Auto entry is drawn as its lines, ✓ in the ok tone and ▲ for a refusal', () => {
     const rows = (item: Item) => views.itemLines(item, undefined, 80)
     const ok = rows({ kind: 'auto', ok: true, title: 'reach api.github.com:443', lines: [] })
-    expect(ok.map((l) => l.map((s) => s.text).join('')).join('\n')).toContain(
-      '✓ auto · reach api.github.com:443',
-    )
+    expect(joined(ok)).toContain(' ✓    auto · reach api.github.com:443')
     expect(ok.flat().find((s) => s.text === '✓')?.tone).toBe('ok')
     const no = rows({
       kind: 'auto',
@@ -862,21 +862,14 @@ describe('keys', () => {
       title: 'write /etc/x',
       lines: [
         'It is outside this folder and the folders you added.',
-        'shift+tab for Ask and it will ask',
+        '/allow or ctrl+t to allow it',
       ],
     })
-    const shown = no.map((l) =>
-      l
-        .map((s) => s.text)
-        .join('')
-        .trimEnd(),
-    )
-    expect(shown.filter(Boolean)).toEqual([
-      '  ▲ auto refused · write /etc/x',
-      '    It is outside this folder and the folders you added.',
-      '    shift+tab for Ask and it will ask',
+    expect(joined(no).slice(1)).toEqual([
+      ' ▲    auto refused · write /etc/x',
+      ' │    It is outside this folder and the folders you added.',
+      ' │    /allow or ctrl+t to allow it',
     ])
-    expect(no.flat().find((s) => s.text === '▲')?.tone).toBe('warn')
   })
 
   test('shift+tab switches the mode; a plain tab never does', () => {
@@ -905,6 +898,15 @@ describe('keys', () => {
     expect(key('p', { meta: true }, { busy: true })).toBe('command')
     expect(key('p', { meta: true }, { open: 'picker' })).toBe('none')
     expect(key('p', { meta: true }, { card: ['once', 'no'] })).toBe('none')
+  })
+
+  test('ctrl+t opens what Auto refused, never past a card or in a picker, and answers nothing', () => {
+    expect(decide('t', { ctrl: true }, ctx({ text: 'half a message', busy: true }))).toEqual({
+      type: 'command',
+      name: '/allow',
+    })
+    expect(key('t', { ctrl: true }, { open: 'picker' })).toBe('none')
+    expect(key('t', { ctrl: true }, { card: ['once', 'no'] })).toBe('none')
   })
 
   test('esc closes what is open, else interrupts, else clears, else twice opens rewind', () => {
@@ -1177,7 +1179,7 @@ describe('review fixes', () => {
     const text = cardLines(NETWORK, 20, 40)
       .map((line) => line.map((s) => s.text).join(''))
       .join('\n')
-    for (const words of ['y once', 'a always', 'n no']) expect(text).toContain(words)
+    for (const words of [' y  once', ' a  always', ' n  no']) expect(text).toContain(words)
     for (const row of text.split('\n')) expect(width(row)).toBeLessThanOrEqual(20)
   })
 
@@ -1186,12 +1188,12 @@ describe('review fixes', () => {
     const plain = (lines: ReturnType<typeof cardLines>) =>
       lines.map((line) => line.map((s) => s.text).join('')).join('\n')
     expect(plain(cardLines(NETWORK, 100, 40))).toContain(
-      'y once · a always for this project · n no · tab no, say instead',
+      ' y  once    a  always for this project    n  no    tab  no, say instead',
     )
     const noting = plain(cardLines(NETWORK, 100, 40, { text: 'use pnpm', cursor: 8 }))
     expect(noting).toContain('instead › use pnpm')
     expect(noting).toContain('enter refuses and says this · esc goes back')
-    expect(noting).not.toContain('y once')
+    expect(noting).not.toContain(' y  once')
   })
 
   test("a hosted agent's card offers y approve and n deny, no note, and esc stops following", async () => {
@@ -1210,7 +1212,7 @@ describe('review fixes', () => {
       .map((line) => line.map((s) => s.text).join(''))
       .join('\n')
     expect(text).toContain('agent')
-    expect(text).toContain('y approve · n deny · esc stop following')
+    expect(text).toContain(' y  approve    n  deny    esc  stop following')
     expect(text).not.toContain('tab')
   })
 
@@ -1232,7 +1234,7 @@ describe('review fixes', () => {
       .map((line) => line.map((s) => s.text).join(''))
       .join('\n')
     expect(text).toContain('your files')
-    expect(text).toContain('y once · n no · tab no, say instead')
+    expect(text).toContain(' y  once    n  no    tab  no, say instead')
     expect(text).not.toContain('always')
   })
 
@@ -1323,7 +1325,7 @@ describe('review fixes', () => {
     expect(short.split('\n').length).toBeLessThanOrEqual(12)
     expect(flat(short)).not.toContain('16MiB')
     expect(short).toMatch(/… \d+ more lines? · ctrl\+o prints it all/)
-    expect(short).toContain('y once · n no')
+    expect(short).toContain(' y  once    n  no')
     expect(short).toContain('git clean -fdx')
   })
 
@@ -1464,7 +1466,7 @@ describe('review fixes', () => {
   })
 
   test('the live tail: under the running step, indented, inert, and only with room to spare', async () => {
-    const { liveParts } = await import('../../src/tui/view/Live.js')
+    const { liveParts, spinnerLines } = await import('../../src/tui/view/Live.js')
     const running = { callId: 'c1', name: 'bash', summary: 'pnpm test', startedAt: 0 }
     const tail = ['ok 1 \x1b[2J', 'ok 2']
     const parts = liveParts(
@@ -1474,12 +1476,14 @@ describe('review fixes', () => {
       undefined,
       2,
     )
-    expect(parts.tail.map((line) => line.map((span) => span.text).join(''))).toEqual([
-      '    ok 1 ^[[2J',
-      '    ok 2',
+    const drawn = spinnerLines(parts.spinner as NonNullable<typeof parts.spinner>, 0, 3, 80)
+    expect(text(drawn).slice(0, 3)).toEqual([
+      expect.stringMatching(/^bash {2}pnpm test {2,}running · 3 s$/),
+      '      ok 1 ^[[2J',
+      '      ok 2',
     ])
     expect(
-      parts.tail.every((line) => line.every((span) => !span.tone || span.tone === 'text3')),
+      drawn.slice(1).every((line) => line.every((s) => !s.text.trim() || s.tone !== 'text1')),
     ).toBe(true)
     // Fewer than 8 rows to spare: the step line alone.
     const tight = liveParts(
@@ -1489,7 +1493,7 @@ describe('review fixes', () => {
       undefined,
       2,
     )
-    expect(tight.tail).toEqual([])
+    expect(tight.spinner?.tail).toEqual([])
     // Nothing runs: nothing to tail, whatever is left over.
     const idle = liveParts(
       { streaming: '', running: null, busy: false, card: null, queue: [], tail },
@@ -1498,7 +1502,7 @@ describe('review fixes', () => {
       undefined,
       2,
     )
-    expect(idle.tail).toEqual([])
+    expect(idle.spinner).toBeNull()
   })
 
   test('a long open code block streams in time that does not grow with its length', async () => {
@@ -1540,7 +1544,7 @@ describe('review fixes', () => {
     const text = long.parts.stream.map((line) => line.map((s) => s.text).join('')).join('\n')
     expect(text).toContain('const value5999 = 5999')
     // Still code: indented under the fence opened 6,000 lines above.
-    expect(text).toMatch(/^ {4}const value5999/m)
+    expect(text).toMatch(/^ │ {6}const value5999/m)
     expect(text).toMatch(/… \d+ lines above/)
   })
 
@@ -1578,8 +1582,8 @@ describe('review fixes', () => {
       text: 'ANTHROPIC_API_KEY is not set. Set it and start again.',
     }
     const rows = views.itemLines(notice, undefined, 20).map((l) => l.map((s) => s.text).join(''))
-    for (const row of rows.slice(2)) expect(row.startsWith('    ')).toBe(true)
-    for (const row of rows.slice(2)) expect(row.startsWith('     ')).toBe(false)
+    expect(rows.length).toBeGreaterThan(3)
+    for (const row of rows.slice(2)) expect(row).toMatch(/^│ \S/)
   })
 })
 
@@ -1813,7 +1817,7 @@ test('a steered message keeps every word, its first row narrower by the steer la
   const lines = views.itemLines({ kind: 'user', text, images: 0, steered: true }, undefined, 60)
   const shown = lines.map((l) => l.map((s) => s.text).join(''))
   for (const row of shown) expect(width(row)).toBeLessThanOrEqual(60)
-  expect(shown.join(' ').replace(/\s+/g, ' ')).toContain(text)
+  expect(shown.join(' ').replace(/[│\s]+/g, ' ')).toContain(text)
 })
 
 test('two escapes read in one chunk are two escape keys, as two presses are', () => {
@@ -1983,8 +1987,8 @@ describe('the queue taken back', () => {
     expect(t.screen()).toContain('↑ edits')
     await t.keys(UP)
     const screen = t.screen()
-    expect(screen).toMatch(/^› use pnpm\s*$/m)
-    expect(screen).toMatch(/^ {2}and see \[image 1: shot\.png\]\s*$/m)
+    expect(screen).toMatch(/^ ○ {2}│ use pnpm +│$/m)
+    expect(screen).toMatch(/^ {4}│ and see \[image 1: shot\.png\] +│$/m)
     expect(screen).not.toContain('queued')
     expect(screen).not.toContain('an old message')
     await t.set({ busy: false })
@@ -2031,7 +2035,7 @@ describe('a double press that stops a turn', () => {
       draftImages: [{ ...shot, stand: '[image 1: shot.png]' }],
     })
     await t.keys('\x03')
-    expect(t.screen()).toMatch(/^› and run the tests \[image 1: shot\.png\]\s*$/m)
+    expect(t.screen()).toMatch(/^ ○ {2}│ and run the tests \[image 1: shot\.png\] +│$/m)
     await t.keys('\r')
     expect(t.store.submit).toHaveBeenCalledWith('and run the tests [image 1: shot.png]', [
       { ...shot, stand: '[image 1: shot.png]' },
@@ -2049,13 +2053,13 @@ describe('ctrl+r', () => {
       .screen()
       .split('\n')
       .map((row) => row.trimEnd())
-    const first = screen.indexOf('  › fix the  2 lines')
+    const first = screen.findIndex((row) => row.endsWith('› fix the  2 lines'))
     expect(first).toBeGreaterThan(-1)
     expect(screen.slice(first + 1).filter((row) => row.includes('fix the cart'))).toHaveLength(1)
     expect(screen.join('\n')).not.toContain('add a test')
     await t.keys('\x12')
     await t.keys('\r')
-    expect(t.screen()).toContain('› fix the cart')
+    expect(t.screen()).toContain('○  │ fix the cart')
     expect(t.store.submit).not.toHaveBeenCalled()
     t.done()
   })
@@ -2067,7 +2071,7 @@ describe('ctrl+r', () => {
     expect(t.screen()).toContain('fix the cart')
     await t.keys('\x1b')
     await t.read()
-    expect(t.screen()).toMatch(/^› fi\s*$/m)
+    expect(t.screen()).toMatch(/^ ○ {2}│ fi +│$/m)
     expect(t.screen()).not.toContain('fix the cart')
     t.done()
     const empty = await typing()
@@ -2086,6 +2090,158 @@ describe('ctrl+r', () => {
     expect(t.screen()).toContain('Nothing matches to take: change the search, or esc to leave it')
     expect(t.store.submit).not.toHaveBeenCalled()
     t.done()
+  })
+})
+
+test('a card /allow opened holds no step: the same box, without the one running and without a wait', async () => {
+  const { liveParts } = await import('../../src/tui/view/Live.js')
+  const running = { callId: 'c', name: 'bash', summary: 'pnpm test', startedAt: 0 }
+  const parts = (card: CardRequest) =>
+    liveParts({ ...stateOf(), busy: true, card, running }, 100, 40, undefined, 2, null, {
+      held: 9_000,
+    })
+      .after.map((line) => line.map((span) => span.text).join(''))
+      .join('\n')
+  const asked = parts(NETWORK)
+  const opened = parts({ ...NETWORK, permit: 'reach x' })
+  expect(asked).toContain('pnpm test')
+  expect(asked).toContain('held ')
+  expect(opened).not.toContain('pnpm test')
+  expect(opened).not.toContain('held ')
+  expect(opened).toContain('nothing sent')
+  expect(opened).toContain('always for this project')
+})
+
+test('@ in the jobs closes them and begins a message; after a filter it is part of the filter', async () => {
+  const jobs: Picker = {
+    kind: 'jobs',
+    screen: 'jobs',
+    title: 'Jobs',
+    headings: ['', 'command', 'state', 'age', 'last line'],
+    rows: [
+      {
+        id: '0',
+        label: 'job 1 · npx a@1',
+        detail: '',
+        cells: { live: 2, columns: ['1', 'npx a@1', 'running', '2 min', 'ready'] },
+      },
+      {
+        id: '1',
+        label: 'job 2 · npm run build',
+        detail: '',
+        cells: { columns: ['2', 'npm run build', 'exit 1', '4 s ago', 'dist'] },
+      },
+    ],
+    keys: [{ key: 'x', words: 'stop it' }],
+  }
+  const t = await typing({ picker: jobs })
+  await vi.waitFor(() => expect(t.screen()).toContain('exit 1'))
+  // At 80 columns the arrows go, not what the screen does nor the way out.
+  expect(t.screen()).toContain('@ message an agent')
+  expect(t.screen()).toContain('esc back')
+  await t.keys('a')
+  await t.keys('@')
+  expect(t.store.pick).not.toHaveBeenCalled()
+  await t.keys('\x7f')
+  await t.keys('\x7f')
+  await t.keys('@')
+  expect(t.store.pick).toHaveBeenCalledExactlyOnceWith(null)
+  await t.set({ picker: null })
+  await vi.waitFor(() => expect(t.screen()).toContain('@'))
+  await t.keys('scout')
+  await vi.waitFor(() => expect(t.screen()).toContain('@scout'))
+  t.done()
+})
+
+describe('/wall over a card', () => {
+  const wallPicker = (over?: number): Picker => ({
+    kind: 'sandbox',
+    screen: 'wall',
+    title: 'Gates',
+    headings: ['gate', 'since', 'crossings', 'last'],
+    rows: [
+      {
+        id: 'a',
+        label: 'a.example',
+        detail: '',
+        cells: { columns: ['a.example', 'always', '1', ''] },
+      },
+      {
+        id: 'b',
+        label: 'b.example',
+        detail: '',
+        cells: { columns: ['b.example', 'always', '1', ''] },
+      },
+    ],
+    keys: [{ key: 'x', words: 'close it' }],
+    ...(over !== undefined && { over }),
+  })
+
+  test('ctrl+w opens it, no key reaches the card behind it, and esc brings the card back', async () => {
+    const header = { ...stateOf().header, sandbox: 'on' as const }
+    const card = { ...NETWORK, rule: 'network: not in the list' }
+    const t = await typing({ header, card, cardSeq: 3, busy: true })
+    expect(t.screen()).toContain('ctrl+o the rule that held it')
+    expect(t.screen()).toContain('ctrl+w every gate')
+    await t.read()
+    await t.keys('\x17')
+    expect(t.store.wallOverCard).toHaveBeenCalledTimes(1)
+    await t.set({ picker: wallPicker(3) })
+    await vi.waitFor(() => expect(t.screen()).toContain('b.example'))
+    expect(t.screen()).toContain('esc back to the card')
+    expect(t.screen()).toContain('waiting for you')
+    expect(t.screen()).not.toContain('needs you')
+    await t.read()
+    for (const key of ['y', 'a', 'n', '\t', '\x1b[Z']) await t.keys(key)
+    await t.paste('y')
+    expect(t.store.answer).not.toHaveBeenCalled()
+    expect(t.store.setMode).not.toHaveBeenCalled()
+    await t.keys('\x1b')
+    expect(t.store.pick).toHaveBeenLastCalledWith(null)
+    // Back on the card: what was pressed for the wall, esc too, still answers nothing for a moment.
+    await t.set({ picker: null })
+    await t.keys('\x1b')
+    expect(t.store.answer).not.toHaveBeenCalled()
+    await t.read()
+    expect(t.screen()).toContain('needs you')
+    // The wait it says counts the time behind the wall too.
+    expect(t.screen()).toMatch(/held 0:0[1-9]/)
+    await t.keys('y')
+    expect(t.store.answer).toHaveBeenCalledWith('once', undefined, 3)
+    t.done()
+  })
+
+  test('another card takes the window back from it', async () => {
+    const t = await typing({ card: NETWORK, cardSeq: 3, busy: true, picker: wallPicker(3) })
+    expect(t.screen()).not.toContain('needs you')
+    await t.set({ card: { ...NETWORK, id: 'net:next', title: 'the next one' }, cardSeq: 4 })
+    expect(t.screen()).toContain('the next one')
+    t.done()
+  })
+
+  test('ctrl+w waits as an answer does, cuts a word in a note, and esc waits once the card is back', () => {
+    const at = (input: string, key: Parameters<typeof decide>[1], over: object) =>
+      decide(input, key, {
+        text: '',
+        first: true,
+        last: true,
+        card: ['once', 'no'],
+        cardSince: 0,
+        open: null,
+        note: null,
+        now: 10_000,
+        ...over,
+      } as unknown as KeyContext).type
+    expect(at('w', { ctrl: true }, {})).toBe('wall')
+    expect(at('w', { ctrl: true }, { cardSince: 9_700 })).toBe('none')
+    expect(at('w', { ctrl: true }, { note: 'two words' })).toBe('noteEdit')
+    // A second esc right after the one that closed the wall is still the wall's; on a new card esc works at once.
+    const back = { cardBack: true, cardSince: 9_700 }
+    expect(at('', { escape: true }, back)).toBe('none')
+    expect(at('y', {}, back)).toBe('none')
+    expect(at('c', { ctrl: true }, back)).toBe('interrupt')
+    expect(at('', { escape: true }, { cardSince: 9_700 })).toBe('answer')
+    expect(at('', { escape: true }, { ...back, cardSince: 9_600 })).toBe('answer')
   })
 })
 
@@ -2151,7 +2307,7 @@ describe('a card and the note on it', () => {
     await t.keys('\r')
     expect(t.store.answer).not.toHaveBeenCalled()
     await t.set({ card: null })
-    expect(t.screen()).toContain('› use pnpm please')
+    expect(t.screen()).toContain('○  │ use pnpm please')
     expect(t.screen()).not.toContain('instead ›')
     t.done()
   })
@@ -2166,7 +2322,7 @@ describe('ctrl+g', () => {
       'info',
       'The draft opens in your editor once the agent stops; esc stops it.',
     )
-    expect(t.screen()).toContain('› draft')
+    expect(t.screen()).toContain('○  │ draft')
     await t.set({ busy: false })
     await t.keys('\x07')
     expect(external.editDraft).toHaveBeenCalledWith('draft', process.env, undefined, '/tmp/shop')
@@ -2182,7 +2338,7 @@ describe('the keys panel', () => {
     expect(open).toContain('Keys · ? or esc closes this')
     expect(open).toContain('ctrl+g opens the input in $VISUAL')
     expect(open).toContain('ctrl+_ undoes the last edit')
-    expect(open).not.toMatch(/› \?/)
+    expect(open).not.toMatch(/│ \? +│/)
     await t.keys('?')
     expect(
       t
@@ -2191,7 +2347,7 @@ describe('the keys panel', () => {
         .filter((row) => row.includes('Keys · ?')),
     ).toHaveLength(0)
     await t.keys('why?')
-    expect(t.screen()).toContain('› why?')
+    expect(t.screen()).toContain('○  │ why?')
     expect(t.screen()).not.toContain('Keys · ?')
     t.done()
   })
@@ -2200,7 +2356,7 @@ describe('the keys panel', () => {
     const { keysLines } = await import('../../src/tui/view/Picker.js')
     const lines = keysLines(80, 6).map((line) => line.map((s) => s.text).join(''))
     expect(lines).toHaveLength(6)
-    expect(lines.at(-1)).toMatch(/^ {2}… \d+ more lines · \/help lists every key$/)
+    expect(lines.at(-1)).toMatch(/^… \d+ more lines · \/help lists every key$/)
   })
 })
 
@@ -2245,20 +2401,23 @@ describe('reduced motion', () => {
       vi.useRealTimers()
     }
   }
-  const glyphs = (frames: string[]) => new Set(frames.map((f) => /([◜◝◞◟]) bash/.exec(f)?.[1]))
+  const glyphs = (frames: string[]) =>
+    new Set(frames.map((f) => /([\u2800-\u28ff ]{3}) {3}bash/.exec(f)?.[1]))
   const seconds = (frames: string[]) => frames.map((f) => /(\d+) s/.exec(f)?.[1]).at(-1)
 
-  test('one still glyph, and the seconds still count, once a second', async () => {
+  test('one still twist, and the seconds still count, once a second', async () => {
     const frames = await spinning(true, 3100)
-    expect(glyphs(frames)).toEqual(new Set(['◜']))
+    expect(glyphs(frames)).toEqual(new Set([glyphs(frames).values().next().value]))
     expect(seconds(frames)).toBe('3')
     // A frame a second, not one a tick.
     expect(frames.length).toBeLessThanOrEqual(6)
   })
 
-  test('without it the orbit turns', async () => {
+  test('without it the twist turns, at most eight times a second', async () => {
     const frames = await spinning(false, 1100)
-    expect(glyphs(frames).size).toBe(4)
+    expect(glyphs(frames).size).toBeGreaterThan(4)
+    // Nine ticks in 1.1 s, and the first frames.
+    expect(frames.length).toBeLessThanOrEqual(12)
     expect(seconds(frames)).toBe('1')
   })
 })
@@ -2303,7 +2462,7 @@ describe('alt+p', () => {
       picker: { kind: 'model', title: 'Model', rows: [{ id: 'm', label: 'm', detail: '' }] },
     })
     await t.set({ picker: null })
-    expect(t.screen()).toContain('› half a message')
+    expect(t.screen()).toContain('○  │ half a message')
     t.done()
   })
 })
@@ -2490,46 +2649,31 @@ describe('Full access in the view', () => {
       header: { ...stateOf().header, sandbox },
       status: { ...stateOf().status, ...patch },
     })
-  const text = (s: State) =>
-    views
-      .statusLine(s, 120)
-      .map((x) => x.text)
-      .join('')
+  const text = (s: State, cols = 120) => joined([views.bandLine(s, cols)])[0] ?? ''
 
-  test('the status line says full access and sandbox off, both in the warning tone', () => {
-    const spans = views.statusLine(status({ full: true }), 120)
-    expect(spans.map((s) => s.text).join('')).toBe(
-      '  haiku-5.5 · full access · context ▓▓░░░░░░ 21% · $0.006 · sandbox off · / for commands',
+  test('the band is filled red and says the wall is down, for as long as full access lasts', () => {
+    const spans = views.bandLine(status({ full: true }), 120)
+    expect(text(status({ full: true }))).toMatch(
+      /^ {2}■ WALL DOWN · full access this session {3}haiku-5\.5 +\$0\.006 {2}$/,
     )
-    expect(spans.find((s) => s.text === 'full access')?.tone).toBe('warn')
-    expect(spans.find((s) => s.text === 'sandbox off')?.tone).toBe('warn')
+    expect(spans.every((span) => span.ground === 'alarm')).toBe(true)
     // Never dropped for room.
-    expect(
-      views
-        .statusLine(status({ full: true }), 30)
-        .map((s) => s.text)
-        .join(''),
-    ).toContain('full access')
+    expect(text(status({ full: true }), 44)).toContain('■ WALL DOWN · full access')
   })
 
-  test('leaving during a turn keeps full access and sandbox off on the status line until it ends', () => {
+  test('leaving during a turn keeps the wall down on the band until it ends', () => {
     const left = status({ full: false, turnFull: true, mode: 'ask' })
-    const spans = views.statusLine(left, 120)
-    expect(text(left)).toBe(
-      '  haiku-5.5 · full access until this turn ends · context ▓▓░░░░░░ 21% · $0.006 · sandbox off · / for commands',
-    )
-    expect(spans.find((s) => s.text === 'full access until this turn ends')?.tone).toBe('warn')
-    expect(spans.find((s) => s.text === 'sandbox off')?.tone).toBe('warn')
-    expect(text(left)).not.toMatch(/ask ·.*sandbox on/)
+    expect(text(left)).toContain('■ WALL DOWN · full access until this turn ends')
+    expect(text(left)).not.toContain('wall up')
     // Once it ends, the mode it left for.
     expect(text(status({ full: false, turnFull: null, mode: 'ask' }))).toMatch(
-      /^ {2}haiku-5\.5 · ask · .* · sandbox on · /,
+      /^ {2}● wall up {3}ask {3}haiku-5\.5/,
     )
   })
 
-  test('entering during a turn: the status line keeps the running turn’s mode', () => {
+  test('entering during a turn: the band keeps the running turn’s mode', () => {
     expect(text(status({ full: true, turnFull: false, mode: 'ask' }))).toMatch(
-      /^ {2}haiku-5\.5 · ask · .* · sandbox on · /,
+      /^ {2}● wall up {3}ask {3}/,
     )
   })
 
@@ -2553,7 +2697,7 @@ describe('Full access in the view', () => {
     // Wrapped to the card's width: the words, in order, inside its borders.
     const words = shown.replace(/[│┌┐└┘─]/g, ' ').replace(/\s+/g, ' ')
     expect(words).toContain((CONFIRM.details ?? []).join(' '))
-    expect(shown).toContain('y turn it on · n stay in ask')
+    expect(shown).toContain(' y  turn it on    n  stay in ask')
     expect(shown).not.toContain('tab')
     expect(shown).not.toContain('y once')
   })
@@ -2582,5 +2726,187 @@ describe('Full access in the view', () => {
     expect(decide('n', {}, c)).toEqual({ type: 'answer', answer: 'no' })
     expect(decide('a', {}, c).type).toBe('none')
     expect(decide('', { tab: true }, c).type).toBe('none')
+  })
+})
+
+describe('the screens that take the whole window', () => {
+  const gates = (over: Partial<Picker> = {}): Picker => ({
+    kind: 'sandbox',
+    screen: 'wall',
+    title: 'Gates',
+    headings: ['gate', 'since', 'crossings', 'last'],
+    keys: [{ key: 'x', words: 'close it' }],
+    foot: ['inside the wall', '  ~/shop   read, write, run'],
+    rows: [
+      {
+        id: 'a.example',
+        label: 'a.example',
+        detail: 'always',
+        cells: { columns: ['a.example', 'always', '2', 'curl a.example'], crossed: 'a.example' },
+      },
+      {
+        id: 'b.example',
+        label: 'b.example',
+        detail: 'refused once',
+        cells: { columns: ['b.example', 'refused once', '0', 'curl b.example'], shut: true },
+      },
+    ],
+    ...over,
+  })
+  const REWIND: Picker = {
+    kind: 'rewind',
+    screen: 'rewind',
+    title: 'Rewind to before',
+    keys: [
+      { key: 'f', words: 'fork there' },
+      { key: 'd', words: 'diff' },
+    ],
+    // As the store gives it: keeping everything first, then the newest turn.
+    rows: [
+      { id: 'keep', label: 'Keep everything as it is', detail: 'nothing changes' },
+      {
+        id: '2',
+        label: 'install zod',
+        detail: 'just now',
+        cells: {
+          columns: ['2', 'install zod', '+3 −0', '$0.009'],
+          under: '1 step',
+          crossed: 'registry.npmjs.org',
+          turn: true,
+        },
+      },
+      {
+        id: '1',
+        label: 'fix the test',
+        detail: '2 min ago',
+        cells: { columns: ['1', 'fix the test', '+1 −1', '$0.006'], under: '4 steps', turn: true },
+      },
+    ],
+  }
+  const on = { ...stateOf().header, sandbox: 'on' as const }
+
+  test('a gate’s line goes through the wall, a refused one stops at it, and the window is filled', () => {
+    for (const [cols, height] of [
+      [112, 34],
+      [80, 24],
+      [40, 16],
+    ] as const) {
+      const out = rows(draw({ header: on, picker: gates() }, { cols, rows: height }))
+      for (const row of out) expect(width(row)).toBeLessThanOrEqual(cols)
+      expect(out.length).toBeLessThanOrEqual(height)
+      if (cols < 80) continue
+      expect(
+        out.some((row) => /^ │ {4}a\.example +always +2 +curl a\.example[ ─]+─$/.test(row)),
+      ).toBe(true)
+      expect(out.some((row) => /b\.example +refused once .*━━━$/.test(row))).toBe(true)
+      expect(out.some((row) => row.includes('ctrl+x close it'))).toBe(true)
+      expect(out.some((row) => row.includes('● wall up'))).toBe(true)
+    }
+  })
+
+  test('the rewind stands oldest first with now at the foot, opened on keeping everything', async () => {
+    const t = await typing({ header: on, picker: REWIND })
+    const order = () => {
+      const screen = t.screen().split('\n')
+      return ['fix the test', 'install zod', 'Keep everything'].map((words) =>
+        screen.findIndex((row) => row.includes(words)),
+      )
+    }
+    expect(order()).toEqual([...order()].sort((a, b) => a - b))
+    // Up the line to the newest turn, then the ctrl keys act on it; letters are the filter's.
+    await t.keys('\x1b[A')
+    await t.keys('\x06')
+    expect(t.store.pick).toHaveBeenLastCalledWith('2', undefined, 'f')
+    await t.keys('fix')
+    await t.keys('\r')
+    expect(t.store.pick).toHaveBeenLastCalledWith('1')
+    t.done()
+  })
+
+  test('App switches to the alternate screen while one is open, and back when it closes', async () => {
+    const { rerender, onAlt, done } = await (async () => {
+      const onAlt = vi.fn()
+      let state = stateOf({ header: on, items: SESSION })
+      const listeners = new Set<() => void>()
+      const store: Store = {
+        ...storeOf(state),
+        get: () => state,
+        subscribe: (l) => {
+          listeners.add(l)
+          return () => listeners.delete(l)
+        },
+      }
+      const stdout = Object.assign(new PassThrough(), { isTTY: true, columns: 80, rows: 40 })
+      const stdin = Object.assign(new PassThrough(), {
+        isTTY: true,
+        setRawMode: () => {},
+        ref: () => {},
+        unref: () => {},
+      })
+      const app = ink.render(
+        <App store={store} theme={makeTheme('night', 'none')} cols={80} rows={40} onAlt={onAlt} />,
+        {
+          stdin: stdin as unknown as NodeJS.ReadStream,
+          stdout: stdout as unknown as NodeJS.WriteStream,
+          interactive: true,
+          patchConsole: false,
+        },
+      )
+      return {
+        onAlt,
+        done: () => app.unmount(),
+        rerender: async (patch: Partial<State>) => {
+          state = { ...state, ...patch }
+          for (const l of listeners) l()
+          await new Promise((resolve) => setTimeout(resolve, 60))
+        },
+      }
+    })()
+    await rerender({})
+    expect(onAlt).not.toHaveBeenCalled()
+    await rerender({ picker: gates() })
+    expect(onAlt.mock.calls).toEqual([[true]])
+    // A list that takes no window stays under the transcript.
+    await rerender({ picker: { ...gates(), screen: undefined } })
+    expect(onAlt.mock.calls).toEqual([[true], [false]])
+    done()
+  })
+})
+
+describe('keys of the screens and of a plan', () => {
+  const c = (over: Partial<KeyContext>): KeyContext =>
+    ({
+      text: '',
+      first: true,
+      last: true,
+      backslash: false,
+      busy: false,
+      queued: false,
+      queuedAny: false,
+      card: null,
+      cardSince: 0,
+      note: null,
+      open: null,
+      now: 10_000,
+      lastEscape: 0,
+      lastCtrlC: 0,
+      lastInterrupt: 0,
+      asking: false,
+      ...over,
+    }) as KeyContext
+
+  test('a screen’s own ctrl keys act in it alone; its letters filter', () => {
+    const open = { open: 'picker' as const, keys: ['x'] }
+    expect(decide('x', { ctrl: true }, c(open))).toEqual({ type: 'key', key: 'x' })
+    expect(decide('x', {}, c(open)).type).not.toBe('key')
+    expect(decide('n', { ctrl: true }, c(open)).type).not.toBe('key')
+    expect(decide('x', { ctrl: true }, c({ keys: ['x'] })).type).not.toBe('key')
+  })
+
+  test('enter approves a plan only with nothing typed and nothing running', () => {
+    expect(decide('', { return: true }, c({ plan: true }))).toEqual({ type: 'approve' })
+    expect(decide('', { return: true }, c({ plan: true, text: 'no' })).type).toBe('submit')
+    expect(decide('', { return: true }, c({ plan: true, busy: true })).type).not.toBe('approve')
+    expect(decide('', { return: true }, c({})).type).toBe('none')
   })
 })

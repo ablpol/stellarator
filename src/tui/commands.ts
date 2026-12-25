@@ -1,12 +1,13 @@
 import { chmod, readFile, stat, writeFile } from 'node:fs/promises'
 import { homedir } from 'node:os'
 import { dirname, join, relative, resolve } from 'node:path'
-import { readConfig, SETUP, writeConfig } from '../config.js'
+import { readConfig, SETUP, savedAddress, writeConfig } from '../config.js'
 import { estimateTokens, outputCallId } from '../engine/index.js'
 import { PolytropeError } from '../polytrope/api.js'
 import { CANCELLED, TOKEN_REACH } from '../polytrope/commands.js'
 import { instructionFiles, projectInstructions, systemPrompt } from '../prompt.js'
 import { heldOf as held, keepKey, removeKey, savedIn } from '../providers/keep.js'
+import { type Model, PAYG_MARKUP } from '../providers/polytrope.js'
 import {
   defaultModel,
   GATEWAY_MODEL,
@@ -19,17 +20,21 @@ import {
   addressProblem,
   envRoutes,
   keyLine,
+  modelHost,
   ROUTES,
   type Route,
   routeOf,
   storeId,
 } from '../providers/routes.js'
 import { compactAt, costText, tokens, usageText } from '../run.js'
-import { AddRefused } from '../safety/containment.js'
+import { AddRefused, gateOf, reachedWithoutAsking } from '../safety/containment.js'
+import { CAP, hands, heldBefore } from '../safety/hands.js'
 import type { Mode } from '../safety/mode.js'
 import { tilde } from '../safety/sandbox.js'
+import { changedBy } from '../section/laps.js'
+import { addCrossings, type CrossingRecord, gateUse, readCrossings } from '../session/crossings.js'
 import { exportSession } from '../session/export.js'
-import type { Remembered } from '../session/permissions.js'
+import { openPermissions, type Remembered, storedModel } from '../session/permissions.js'
 import {
   forkSession,
   listSessions,
@@ -50,11 +55,19 @@ import {
   fullNow,
   type Item,
   type NoticeTone,
+  openGates,
+  type Picker,
   type Picture,
+  POLYTROPE_HOST,
+  planNow,
+  REGISTRY_GATE,
+  type ScreenCells,
   shellWord,
   type Theme,
+  unmeasured,
 } from './store.js'
 import { truncate } from './text.js'
+import { filesOf, saveTurn, type TurnRecord, turnRecords } from './turns.js'
 
 /** The palette's rows. */
 export const COMMANDS: { name: string; summary: string; args?: string }[] = [
@@ -81,6 +94,12 @@ export const COMMANDS: { name: string; summary: string; args?: string }[] = [
     summary: 'Put the conversation and the files back to before a turn, or undo the last rewind',
   },
   { name: '/fork', summary: 'Go on in a new session, from here or from before a turn' },
+  {
+    name: '/race',
+    args: '[2|3] [what should be true]',
+    summary:
+      'Give the open checks to 2 or 3 models at once, each in its own git worktree; keep one',
+  },
   {
     name: '/btw',
     args: '<question>',
@@ -113,6 +132,12 @@ export const COMMANDS: { name: string; summary: string; args?: string }[] = [
     summary: 'What is allowed here, and the mode',
   },
   { name: '/sandbox', summary: 'Another name for /permissions' },
+  { name: '/allow', summary: 'Open what Auto refused as a card, to allow it once or always' },
+  {
+    name: '/wall',
+    args: '[up]',
+    summary: 'The hosts commands may reach, and each time one was; up ends Full access',
+  },
   {
     name: '/add-dir',
     args: '<folder>',
@@ -171,28 +196,36 @@ const REMEMBERED: Record<keyof Remembered, string> = {
 
 /** Every key of the interface: /help lists them, and so does ? on an empty input. */
 export const KEYS = [
-  'enter sends; while the agent works it queues the message, and enter on an empty line turns the whole queue into steers, in order (a message with a picture waits for the next turn)',
-  '↑ on an empty input while messages are queued takes them all back into the input, steers and pictures too, to edit or drop',
-  'alt+enter, ctrl+j or \\ then enter starts a new line; so does shift+enter in a terminal that speaks the kitty keyboard protocol',
-  'esc stops the agent and any /btw being answered, asking its commands to end; ctrl+c again while it stops kills them; esc twice, when it is idle, opens /rewind on keeping everything as it is',
+  'enter sends; while the agent works it queues the message, and on an empty line turns the queue into steers, in order (a message with a picture waits for the next turn)',
+  '↑ on an empty input takes the queued messages back into it, to edit or drop',
+  'alt+enter, ctrl+j or \\ then enter starts a new line; so does shift+enter in a terminal with the kitty keyboard protocol',
+  'esc stops the agent and any /btw, asking its commands to end; ctrl+c again kills them; esc twice, when idle, opens /rewind',
   'ctrl+c stops the agent, or clears the input; twice leaves; ctrl+d leaves',
-  '↑ and ↓ on the first or last line go through what you sent before; the same message sent twice in a row is kept once',
-  'ctrl+r lists what you sent before that matches the input, newest first; ctrl+r again or ↑ and ↓ move, enter or tab puts the one chosen in the input, esc leaves the input as it was',
-  'alt+p opens /model over what you are typing, which stays in the input',
-  'ctrl+a and ctrl+e go to the start and end of the line; alt+b and alt+f a word back and on; ctrl+l draws the screen again',
+  'enter on an empty input approves a plan just written; typing changes it',
+  '/rewind, /wall, /model and /jobs take the whole window: type to filter, enter does what its row says, the ctrl keys are named under the list, esc comes back',
+  '↑ and ↓ on the first or last line go through what you sent before',
+  'ctrl+_ undoes the last edit; ctrl+k, ctrl+u, ctrl+w cut, ctrl+y puts it back',
+  'ctrl+g opens the input in $VISUAL, else $EDITOR, else vi, long pastes written out; after a plan, on an empty input, the plan itself',
+  'ctrl+r searches what you sent before, newest first: ctrl+r or ↑ and ↓ move, enter or tab takes one, esc leaves the input as it was',
+  'alt+p opens /model over what you are typing, which stays',
+  'ctrl+a, ctrl+e: start, end of the line; alt+b, alt+f: a word back, on; ctrl+l draws the screen again',
   '? on an empty input shows these keys; ? or esc closes them',
-  'a card ignores y, a, n and tab for a moment after it appears, so typing does not answer it',
-  'tab on a card opens a line to say what to do instead: enter refuses with it and the agent reads it next; esc goes back to the card (plain mode: n and the words)',
-  'ctrl+o lists every step and thought, newest first; type to filter, enter prints the one picked whole (a long output its first and last 100 rows); with a card showing, the whole card',
-  'a long paste or a picture shows as one stand-in, which edits as one unit',
-  'ctrl+_ undoes the last edit; ctrl+k, ctrl+u and ctrl+w cut, and ctrl+y puts back what they cut',
-  'after esc or ctrl+c clears the input, ↑ on the empty input brings it back',
-  'ctrl+g opens the input in $VISUAL, else $EDITOR, else vi, with long pastes written out whole; what you save becomes the input',
-  'ctrl+z, while the agent is idle, stops the interface and hands the terminal to the shell; fg brings it back drawn again, and commands it started go on running (not on Windows)',
-  'ctrl+v pastes a picture; @ finds a file, which goes with the message as read gives it; !command runs a command yourself, and its output goes to the agent with your next message; !!command keeps it from the agent',
+  'a card ignores y, a, n and tab for a moment after it appears',
+  'ctrl+s opens the Section, the run seen along its axis: a mark is a lap (edits, then the checks), the angle its folder, the distance from the centre what is still open; ctrl+s again comes back. It needs a project with a test, typecheck or lint command and a window of 100 × 30',
+  'in the Section, on an empty input: ← → walk the laps, enter unfolds the one chosen (at rest: closes every open check), then r rewinds to it, c copies its change, o opens its file; tab aims at a folder; esc steps back',
+  'when laps only go round, the run holds and asks: x goes back to the lap before, k sends it elsewhere, m changes the model, l gives it 2 more laps, tab answers in words',
+  '/race: 1 2 3 choose a line, ← → walk its laps, enter keeps it and drops the others, d compares it with the best other, w waits for the next to land, esc stops them all; what you type goes to the line chosen',
+  'tab on a card says what to do instead: enter refuses with it, esc goes back (plain mode: n and the words)',
+  'ctrl+o lists every step and thought; enter prints one whole (of a long output its first and last 100 rows); on a card, the rule that held it and the whole card',
+  'ctrl+w on a card opens /wall over it: the card waits, no key answers it there, and esc brings it back',
+  'a long paste or a picture shows as one stand-in, edited as one unit',
+  'after esc or ctrl+c clears the input, ↑ brings it back',
+  'ctrl+z, when idle, hands the terminal to the shell; fg brings it back, and commands it started go on (not on Windows)',
+  'ctrl+v pastes a picture; @ finds a file to send; !command runs a command yourself and tells the agent, !!command keeps it from the agent',
   'while a step or a !command runs, its last 5 lines show under it',
   "a hosted agent's card: y approves, n denies; esc stops following, deciding nothing",
   'shift+tab switches between Ask and Auto, not while a card or a list is open: in Auto nothing asks, new sites are reached and .env files are read, and what would leave the sandbox is refused and shown',
+  'ctrl+t, or /allow, opens what Auto refused: the card Ask would have shown, answered once or always, and the agent is told to try again',
 ]
 
 const INIT_PROMPT =
@@ -476,6 +509,10 @@ const say = (ctx: CommandContext, check: Check) =>
 
 /** True when nothing runs; else says why `name` waits. */
 function idle(ctx: CommandContext, name: string): boolean {
+  if (ctx.state().race) {
+    ctx.notice('info', `${name} waits for the race: enter keeps a line, esc stops them all.`)
+    return false
+  }
   if (!ctx.state().busy) return true
   ctx.notice(
     'warn',
@@ -507,8 +544,26 @@ async function chooseModel(ctx: CommandContext, model: string): Promise<boolean>
     await writeConfig(ctx.home, { model, routes: { [route.id]: { model: bareModel(model) } } })
   } catch (error) {
     ctx.notice('warn', `The choice could not be remembered: ${messageOf(error)}`)
+    return true
   }
+  // The last choice counts here too, so a default of the project's own does not come back at the next start.
+  if (storedModel(ctx.home, ctx.cwd) !== undefined) await setProjectModel(ctx, undefined)
   return true
+}
+
+/** Keeps `model` as the one new sessions in this project start with, or with undefined takes that back. */
+async function setProjectModel(ctx: CommandContext, model: string | undefined): Promise<void> {
+  try {
+    await (await openPermissions(ctx.home, ctx.cwd)).setModel(model)
+  } catch (error) {
+    return ctx.notice('warn', `The project's default could not be changed: ${messageOf(error)}`)
+  }
+  ctx.notice(
+    'ok',
+    model
+      ? `New sessions in this project start with ${model}.`
+      : 'This project has no default model of its own now.',
+  )
 }
 
 /** What `route` holds here: a key, `'unreadable'`, or null when it is not set up. */
@@ -681,15 +736,141 @@ function promptOf(message: unknown, first: string): { text: string; images: Pict
   return { text, images }
 }
 
-/** Rewinds to before turn `n` and says what was put back, what was left and why. */
-async function rewindTo(ctx: CommandContext, n: number): Promise<void> {
+/** A turn's row on the rewind screen: what it changed, cost and reached, and what going back to before it does. */
+function turnCells(n: number, records: readonly TurnRecord[], now: number): ScreenCells {
+  const turn = records.find((t) => t.n === n)
+  const done = turn?.done
+  const hosts = (of: TurnRecord) => [
+    ...new Set((of.done?.crossings ?? []).filter((c) => c.open).map((c) => c.to)),
+  ]
+  const out = turn ? hosts(turn) : []
+  const inside =
+    out.length > 0 ? '' : done?.full ? ', in full access' : done ? ', nothing left the project' : ''
+  const under = [
+    done?.plan && 'plan mode',
+    done ? `${count(done.steps, 'step')}${inside}` : 'no record of its steps',
+    turn && ago(now - turn.at),
+  ]
+  const later = records.filter((t) => t.n >= n)
+  const forgets =
+    later.length === 1
+      ? `turn ${n}`
+      : later.length === 2
+        ? `turns ${n} and ${later[1]?.n}`
+        : `turns ${n} to ${later.at(-1)?.n}`
+  const files = filesOf(later).length
+  const known = later.every((t) => t.done)
+  const back = !known
+    ? 'puts back the files its edits changed'
+    : files === 0
+      ? 'changes no file'
+      : `puts back ${count(files, 'file')} the agent edited`
+  const says: NonNullable<ScreenCells['says']> = [
+    { label: 'going back', text: `to before ${n} ${back} and forgets ${forgets}` },
+  ]
+  const crossed = later.filter((t) => hosts(t).length > 0)
+  if (crossed.length > 0) {
+    const what = crossed.map((t) => `turn ${t.n} to ${hosts(t).join(', ')}`).join('; ')
+    says.push({ label: 'stays done', text: `What went out is not unsent: ${what}.`, alarm: true })
+  }
+  return {
+    turn: true,
+    columns: [
+      String(n),
+      turn?.prompt ?? '',
+      done ? `+${done.added} −${done.removed}` : '',
+      done && done.usd !== null ? costText(done.usd) : '',
+    ],
+    under: under.filter(Boolean).join(' · '),
+    ...(out.length > 0 && { crossed: out.join(' · ') }),
+    says,
+  }
+}
+
+/** Goes on in a new session, from here (`here`) or from before a turn. */
+async function forkFrom(ctx: CommandContext, id: string): Promise<void> {
+  if (!idle(ctx, '/fork')) return
+  const fork = await forkSession({
+    home: ctx.home,
+    cwd: ctx.cwd,
+    from: ctx.session(),
+    ...(ctx.local && { local: true as const }),
+    ...(id !== 'here' && { turn: Number(id) }),
+  })
+  // A fork from an earlier turn holds less than the screen shows: its conversation is shown.
+  await ctx.switchTo(
+    fork,
+    `Forked into session ${fork.id}. The files on disk stay as they are; this session can rewind only to its own turns.`,
+    id !== 'here',
+  )
+  // The parent's jobs run on in its sandbox; the fork has their pid files (forkSession), not their network.
+  const jobs = runningJobs(join(fork.dir, 'shell'))
+  if (jobs.length > 0) {
+    const which =
+      jobs.length === 1
+        ? `Job ${jobs[0]}`
+        : `Jobs ${jobs.slice(0, -1).join(', ')} and ${jobs.at(-1)}`
+    ctx.notice(
+      'info',
+      `${which} of the session this was forked from still ${jobs.length === 1 ? 'runs' : 'run'}: this session can stop ${jobs.length === 1 ? 'it' : 'them'} (bash_output), but not reach what ${jobs.length === 1 ? 'it serves' : 'they serve'}, which is in that session's sandbox.`,
+    )
+  }
+  keepBudgetPossible(ctx)
+}
+
+/**
+ * Rewinds to before turn `n`, or to the place lap `lap` marked there: when it would leave changes of the person's, it
+ * says so and asks first. `then` runs once it has gone back.
+ */
+export async function rewindAsk(
+  ctx: CommandContext,
+  n: number,
+  lap?: number,
+  then?: () => void,
+): Promise<void> {
+  if (!idle(ctx, '/rewind')) return
+  const go = async () => {
+    await rewindTo(ctx, n, lap)
+    then?.()
+  }
+  // The person hears of their own changes it will leave before anything is written.
+  const { restored, changed, why } = await ctx.session().rewind(n, { preview: true })
+  if (changed.length === 0) return go()
+  ctx.notice(
+    'warn',
+    `${count(changed.length, 'file')} changed after the agent's last edit (by you or a command) and will not be restored: ${leftNames(changed, why)}.`,
+  )
+  ctx.picker(
+    {
+      kind: 'rewind',
+      title: 'Rewind anyway?',
+      rows: [
+        {
+          id: 'go',
+          label: 'Rewind',
+          detail: `puts back the conversation and ${count(restored.length, 'file')}`,
+        },
+        { id: 'cancel', label: 'Cancel', detail: 'nothing changes' },
+      ],
+    },
+    async (choice) => {
+      if (choice === 'go' && idle(ctx, '/rewind')) await go()
+    },
+  )
+}
+
+/** What the turn that brought a race's work in is called: no words of the person's. */
+export const KEPT = '/race: kept '
+
+/** Rewinds to before turn `n` (to lap `lap`) and says what was put back, what was left and why. */
+async function rewindTo(ctx: CommandContext, n: number, lap?: number): Promise<void> {
   const was = ctx.session().state.messages
   const { restored, yours, between, changed, why, copies, unrestorable, partial, skipped, prompt } =
     await ctx.session().rewind(n)
   const now = ctx.session().state.messages
   // The message that began the turn follows what the turn began with.
   const whole = Array.isArray(was) && Array.isArray(now) ? promptOf(was[now.length], prompt) : null
-  const parts = [`Rewound to before: ${prompt}.`]
+  const parts = [lap === undefined ? `Rewound to before: ${prompt}.` : `Rewound to lap ${lap}.`]
   if (restored.length > 0) {
     parts.push(`Restored ${count(restored.length, 'file')}: ${names(restored)}.`)
   } else if (changed.length === 0) {
@@ -729,12 +910,35 @@ async function rewindTo(ctx: CommandContext, n: number): Promise<void> {
   ctx.notice(warn ? 'warn' : 'ok', parts.join(' '))
   // The last call measured the conversation as it was: unknown until the next call.
   ctx.set({
-    draft: whole?.text ?? prompt,
-    draftImages: whole?.images ?? [],
-    rewound: true,
-    stopped: false,
-    status: { ...ctx.state().status, contextPct: null },
+    // A lap was not asked for, nor a race's work: there is no message to give back.
+    ...(lap === undefined &&
+      !prompt.startsWith(KEPT) && {
+        draft: whole?.text ?? prompt,
+        draftImages: whole?.images ?? [],
+        rewound: true,
+        stopped: false,
+      }),
+    status: unmeasured(ctx.state().status),
   })
+  if (lap !== undefined) await endAtLap(ctx, lap)
+  await ctx.turnsChanged()
+}
+
+/** The turn a rewind went back into ends at lap `lap` now: its record holds what the laps up to there did. */
+async function endAtLap(ctx: CommandContext, lap: number): Promise<void> {
+  const kept = ctx.state().section?.laps.filter((l) => l.n <= lap) ?? []
+  const turn = ctx.state().turns.find((t) => t.n === kept.at(-1)?.turn)
+  if (!turn?.done) return
+  const own = kept.filter((l) => l.turn === turn.n)
+  await saveTurn(ctx.session(), turn.n, {
+    ...turn.done,
+    ...changedBy(own),
+    steps: own.reduce((sum, l) => sum + l.steps.length, 0),
+    usd: own.reduce<number | null>(
+      (sum, l) => (sum === null || l.usd === null ? null : sum + l.usd),
+      0,
+    ),
+  }).catch(() => {})
 }
 
 /** Undoes the last rewind, saying first what it will leave; then what it put back and what it left. */
@@ -782,7 +986,8 @@ async function undone(ctx: CommandContext): Promise<void> {
   parts.push('If the input still holds the prompt, esc clears it.')
   ctx.notice(changed.length > 0 ? 'warn' : 'ok', parts.join(' '))
   // The conversation is longer than the last call measured: unknown until the next call.
-  ctx.set({ status: { ...ctx.state().status, contextPct: null } })
+  ctx.set({ status: unmeasured(ctx.state().status) })
+  await ctx.turnsChanged()
 }
 
 /** The replies so far as their Markdown source, newest first: the text after each message. */
@@ -868,7 +1073,8 @@ async function status(ctx: CommandContext): Promise<void> {
   const session = ctx.session()
   const state = ctx.state()
   const model = ctx.model()
-  const first = (await session.turns())[0]?.prompt
+  const turns = await session.turns()
+  const first = turns[0]?.prompt
   const began = startOf(session.id)
   const lines = [
     [
@@ -877,7 +1083,7 @@ async function status(ctx: CommandContext): Promise<void> {
       // One line, cut to fit, as the resume picker shows it: the whole message may be pages long.
       truncate(first?.trim().split('\n')[0] ?? '', 60) || '(no message yet)',
       ...(began === null ? [] : [`started ${ago(ctx.now() - began)}`]),
-      count(session.turn, 'turn'),
+      count(turns.length, 'turn'),
     ].join(' · '),
     `Model ${model} · effort: ${session.meta.effort ?? 'the provider default'}`,
     (state.header.demo
@@ -1474,6 +1680,7 @@ async function permissions(ctx: CommandContext, args: string): Promise<void> {
       const [kind, value] = JSON.parse(id) as [keyof Remembered | 'run', string]
       if (kind === 'run') return
       await containment.forget(kind, value)
+      ctx.gatesChanged()
       ctx.notice(
         'ok',
         kind === 'folders'
@@ -1484,117 +1691,470 @@ async function permissions(ctx: CommandContext, args: string): Promise<void> {
   )
 }
 
+/** `today 08:44`, `12 Dec`, on this machine's clock. */
+function when(at: number, now: number): string {
+  const d = new Date(at)
+  const two = (n: number) => String(n).padStart(2, '0')
+  if (d.toDateString() === new Date(now).toDateString())
+    return `today ${two(d.getHours())}:${two(d.getMinutes())}`
+  return `${d.getDate()} ${d.toLocaleString('en-US', { month: 'short' })}`
+}
+
+/** Every record of one gate, newest first. */
+function crossingsOf(ctx: CommandContext, gate: string, log: CrossingRecord[]): void {
+  const now = ctx.now()
+  const said: Record<CrossingRecord['how'], string> = {
+    once: 'you said once',
+    always: 'you said always',
+    no: 'you said no',
+    auto: 'Auto',
+    standing: 'already open',
+    plan: 'plan mode',
+    hand: 'you opened it here',
+  }
+  const of = log.filter((r) => r.to === gate).reverse()
+  ctx.picker(
+    {
+      kind: 'sandbox',
+      screen: 'wall',
+      title: `${gate} · ${count(of.length, 'record')}, newest first`,
+      enter: 'back to the gates',
+      headings: ['when', 'command', 'answer'],
+      rows: of.map((r, i) => {
+        const answer = r.open || r.how === 'hand' ? said[r.how] : `refused, ${said[r.how]}`
+        return {
+          id: String(i),
+          label: `${when(r.at, now)} · ${firstLine(r.command, 200)}`,
+          detail: answer,
+          cells: {
+            columns: [when(r.at, now), firstLine(r.command, 200), answer],
+            ...(!r.open && r.how !== 'hand' && { shut: true as const }),
+          },
+        }
+      }),
+    },
+    () => wall(ctx, ''),
+    () => wall(ctx, ''),
+  )
+}
+
+/** `/wall`'s one field: a host to open, for good, by hand. */
+function newGate(ctx: CommandContext): void {
+  const back = () => wall(ctx, '')
+  ctx.picker(
+    {
+      kind: 'sandbox',
+      screen: 'wall',
+      title:
+        'New gate: a host commands here may always reach, such as api.example.com or db.example.com:5432',
+      input: 'plain',
+      rows: [],
+    },
+    async (_id, typed = '') => {
+      const containment = await ctx.containment()
+      if (!containment) return
+      try {
+        const gate = gateOf(await containment.openGate(typed))
+        ctx.gatesChanged()
+        await addCrossings(ctx.home, ctx.cwd, [
+          {
+            at: ctx.now(),
+            to: gate,
+            kind: 'host',
+            open: false,
+            how: 'hand',
+            command: '/wall',
+            session: ctx.session().id,
+          },
+        ]).catch(() => {})
+        ctx.notice(
+          'ok',
+          `Opened a gate to ${gate}: commands in this project reach it without asking.`,
+        )
+      } catch (error) {
+        ctx.notice('info', messageOf(error))
+      }
+      await wall(ctx, '')
+    },
+    back,
+  )
+}
+
+/**
+ * The person's uncommitted files commands may not write, as `/wall` says them: listed again as the next command
+ * would list them, or while a turn works, whose commands keep that list, as the last one did. None outside git.
+ */
+async function uncommitted(ctx: CommandContext, busy: boolean): Promise<string[]> {
+  const stateDir = join(ctx.session().dir, 'shell')
+  const said = (files: number, more: string) => [
+    ...(files > 0
+      ? [
+          `  ${count(files, 'uncommitted file')}   read-only to commands, edits go through the edit tool`,
+        ]
+      : []),
+    ...(more ? [`  ${more}   not held: commands can write`] : []),
+  ]
+  if (busy) {
+    const files = await heldBefore(stateDir)
+    // How many it left out is not kept: past the most that are held, that there may be some is said.
+    return said(files.length, files.length < CAP ? '' : 'any more of them')
+  }
+  const held = await hands({ project: ctx.cwd, stateDir, home: ctx.home })
+    .person()
+    .catch((error: Error) => ({ files: [], unheld: 0, off: error.message }))
+  const { files, unheld } = held
+  if (files.length > 0 || unheld > 0)
+    return said(
+      files.length,
+      unheld > 0
+        ? count(unheld, files.length > 0 ? 'more uncommitted file' : 'uncommitted file')
+        : '',
+    )
+  if (held.off === undefined || held.off === 'not a git project') return []
+  return [`  your uncommitted files   not held: ${firstLine(held.off, 200)}`]
+}
+
+/** `/wall`: the open gates, what went through them and what is held; `/wall up` ends Full access. */
+async function wall(ctx: CommandContext, args: string): Promise<void> {
+  if (args && args !== 'up') return ctx.notice('info', '/wall takes nothing, or up.')
+  const containment = await ctx.containment()
+  const state = ctx.state()
+  const full = fullNow(state)
+  const sandbox = containment?.sandbox
+  if (!containment || !sandbox || 'unavailable' in sandbox) {
+    const why = sandbox && 'unavailable' in sandbox ? `: ${sandbox.unavailable}` : ''
+    return ctx.notice('warn', `There is no wall here, since the sandbox cannot run${why}.`)
+  }
+  if (args === 'up') {
+    if (!full && !state.status.full) return ctx.notice('info', 'The wall is up.')
+    if (!state.status.full)
+      return ctx.notice('info', 'The wall is back up as soon as this turn ends.')
+    // As shift+tab leaves Full access; it says what of a running turn or a job stays outside.
+    return ctx.setMode('ask', ctx.origin)
+  }
+  const now = ctx.now()
+  const log = readCrossings(ctx.home, ctx.cwd)
+  // The registries' records are the one gate they count as, each naming the registry it reached.
+  const hosts = log
+    .filter((r) => r.kind === 'host')
+    .map((r) => {
+      const [host = '', port = '443'] = r.to.split(':')
+      return reachedWithoutAsking(host, Number(port))
+        ? { ...r, to: REGISTRY_GATE, command: `${firstLine(r.command, 200)} · ${r.to}` }
+        : r
+    })
+  const kept = containment.remembered().hosts
+  const { gates: open, any } = openGates(state)
+  // What every other host does now: Auto still refuses an address of this machine or its network.
+  const else_ = planNow(state) ? 'refused in plan mode' : any ? 'asks in Ask' : 'asks each time'
+  type Gate = { gate: string; since: string; open: boolean; shut?: true }
+  const gates: Gate[] = open.map((gate) => {
+    const { since } = gateUse(hosts, gate)
+    if (gate === REGISTRY_GATE) return { gate, since: 'always open', open: true }
+    return { gate, since: since === undefined ? 'always' : when(since, now), open: true }
+  })
+  for (const gate of [...new Set(hosts.map((r) => r.to))].reverse()) {
+    if (open.includes(gate)) continue
+    const of = hosts.filter((r) => r.to === gate)
+    const last = of.at(-1)
+    // Reached by Stellarator itself: a command that wants it asks.
+    if (gate === POLYTROPE_HOST && last?.how === 'standing')
+      gates.push({ gate, since: 'when you @ an agent', open: false })
+    else if (last && !last.open && last.how !== 'hand') {
+      const times = of.filter((r) => !r.open && r.how !== 'hand').length
+      const said = times === 1 ? 'refused once' : `refused ${times} times`
+      gates.push({ gate, since: said, open: false, shut: true })
+    } else gates.push({ gate, since: else_, open: false })
+  }
+  const outside = log.filter((r) => r.kind === 'command' && r.open).length
+  const wide = containment.folder.wide
+  const here = ctx.piped || ctx.plain || ctx.origin === 'remote'
+  // In a wide folder commands write nothing at all, and in Full access nothing is held.
+  const held = full || wide ? [] : await uncommitted(ctx, state.busy)
+  const host = modelHost(ctx.model(), ctx.urlFor(ctx.model()), savedAddress(readConfig(ctx.home)))
+  const model = host ? ['', 'not through a gate', `  ${host}   the model, with your key`] : []
+  ctx.picker(
+    {
+      kind: 'sandbox',
+      screen: 'wall',
+      title: full
+        ? 'Gates: the wall is down, every host is reached without one'
+        : any
+          ? 'Gates: in Auto, any site is reached without asking'
+          : 'Gates: the hosts commands in this project reach without asking',
+      headings: ['gate', 'since', 'crossings', 'last'],
+      keys: [
+        ...(kept.length > 0 ? [{ key: 'x', words: 'close it' }] : []),
+        ...(here ? [] : [{ key: 'n', words: 'new gate' }]),
+      ],
+      rows: gates.map(({ gate, since, open, shut }) => {
+        const use = gateUse(hosts, gate)
+        const last = shut ? hosts.findLast((r) => r.to === gate) : use.last
+        const command = last ? firstLine(last.command, 60) : 'not used yet'
+        return {
+          id: gate,
+          label: gate,
+          detail: [since, count(use.crossings, 'crossing'), command].join(' · '),
+          cells: {
+            columns: [gate, since, String(use.crossings), command],
+            ...(open && !full && { crossed: gate }),
+            ...(shut && { shut }),
+          },
+        }
+      }),
+      foot: full
+        ? [
+            `Full access is on: nothing here is held until ${state.status.full ? '/wall up' : 'this turn ends'}.`,
+            ...model,
+          ]
+        : [
+            'inside the wall',
+            `  ${tilde(ctx.cwd)}   ${wide || planNow(state) ? 'read only' : 'read, write, run'}`,
+            ...containment.folders().map((folder) => `  ${tilde(folder)}   read, write, run`),
+            ...held,
+            ...model,
+            '',
+            'while the wall is up, never',
+            `  ~/.ssh · ~/.aws · the other places keys are kept · writes inside .git from a command`,
+            ...(outside > 0
+              ? [
+                  '',
+                  `${count(outside, 'command')} went outside the sandbox: each asked, or ran in Full access.`,
+                ]
+              : []),
+          ],
+    },
+    async (gate, _typed, key) => {
+      if (key === 'n') return newGate(ctx)
+      if (key === 'x') {
+        const entries = kept.filter((entry) => gateOf(entry) === gate)
+        for (const entry of entries) await containment.forget('hosts', entry)
+        if (entries.length > 0)
+          ctx.notice('ok', `Closed the gate to ${gate}; it asks again next time.`)
+        else if (gate)
+          ctx.notice(
+            'info',
+            gate === REGISTRY_GATE
+              ? 'The package registries are always open.'
+              : `${gate} has no gate of yours to close.`,
+          )
+        ctx.gatesChanged()
+        return wall(ctx, '')
+      }
+      if (gate) crossingsOf(ctx, gate, hosts)
+    },
+  )
+}
+
+/** What is known of a model a route offers. */
+interface Offered {
+  inPerM?: number | null | undefined
+  outPerM?: number | null | undefined
+  contextLength?: number | null | undefined
+  note?: string
+}
+
+/**
+ * The models that can run here, by route: what each route offers, the model chosen on it, the ones used in this
+ * folder; then the ways not set up yet. `credits`: the account's models are listed, at their provider's prices.
+ */
+async function modelList(
+  ctx: CommandContext,
+): Promise<{ rows: Picker['rows']; off: Picker['rows']; other: Picker['rows']; credits: boolean }> {
+  const routes = ctx.routes
+  const own = storedModel(ctx.home, ctx.cwd)
+  /** One model of a route; its detail starts with the route's label. */
+  const row = (id: string, { note: said, ...o }: Offered = {}) => {
+    const current = id === ctx.model()
+    const label = routeOf(id)?.label
+    const { inPerM: i, outPerM: out, contextLength: context } = o
+    const known = typeof i === 'number' && typeof out === 'number'
+    // What its name or its price says for certain; nothing here is measured, so none is called strong or fast.
+    const free = id.endsWith(':free') || (known && i === 0 && out === 0)
+    const kind =
+      bareModel(id) === 'openrouter/auto' ? 'picks per task' : free && 'free, may be busy'
+    const note = id === own ? 'project default' : kind || said
+    return {
+      id,
+      label: id,
+      detail: [label, prices(i, out), note, current && 'in use'].filter(Boolean).join(' · '),
+      cells: {
+        columns: [
+          id,
+          context ? tokens(context).replace('.0', '') : '',
+          !known ? '' : i === 0 && out === 0 ? 'free' : `$${i.toFixed(2)} / $${out.toFixed(2)}`,
+          // The note first: a narrow window cuts the end, and the name says the route already.
+          [!current || id === own ? note : undefined, current ? 'current' : label]
+            .filter(Boolean)
+            .join(' · '),
+        ],
+        ...(current && { live: 3 }),
+      } as ScreenCells,
+    }
+  }
+  /** Why `model`'s provider cannot be built here, its first sentence; else false. */
+  const unreachable = async (model: string) => {
+    try {
+      await ctx.sendFor(model)
+      return false
+    } catch (error) {
+      return messageOf(error).split('. ')[0]?.replace(/\.$/, '') || 'unavailable'
+    }
+  }
+  // The account's models on Polytrope; null when not signed in, none in the demo.
+  let account: Awaited<ReturnType<CommandContext['accountModels']>> = []
+  try {
+    account = await ctx.accountModels()
+  } catch (error) {
+    ctx.notice('warn', `Polytrope's models could not be listed: ${messageOf(error)}`)
+  }
+  // The models this folder's sessions used, by route; an openai-chat one only at the address in
+  // use, since its key goes to that address.
+  const used = new Map<string, string[]>()
+  for (const s of await listSessions({ home: ctx.home, cwd: ctx.cwd }).catch(() => [])) {
+    const id = s.model
+    const route = id && routeOf(id)
+    if (!id || !route || id.startsWith('demo/')) continue
+    if (route.id === 'openai-chat' && (!s.baseUrl || s.baseUrl !== ctx.urlFor(id))) continue
+    used.set(route.id, [...(used.get(route.id) ?? []), bareModel(id)])
+  }
+  const config = readConfig(ctx.home)
+  /** A route's section: what it offers, the model chosen on it, the ones used here. */
+  const section = (route: Route, offered: ({ name: string } & Offered)[]) => {
+    const names = new Map<string, Offered>(offered.map((m) => [m.name, m]))
+    const chosen = config.routes?.[route.id]?.model
+    if (chosen && !names.has(chosen)) names.set(chosen, { note: 'chosen before' })
+    if (own && routeOf(own) === route && !names.has(bareModel(own))) names.set(bareModel(own), {})
+    for (const name of used.get(route.id) ?? [])
+      if (!names.has(name)) names.set(name, { note: 'used here before' })
+    return [...names].map(([name, offer]) => row(`${route.id}/${name}`, offer))
+  }
+  const polytrope = ROUTES.find((r) => r.id === 'polytrope') as Route
+  /** What a token in and one out cost together; undefined where a price is not known, or is nothing. */
+  const paid = (m: Model) => {
+    const { promptPerMillion: i, completionPerMillion: out } = m.pricing
+    return i !== null && out !== null && i + out > 0 ? i + out : undefined
+  }
+  const costs = (account ?? []).map(paid).filter((cost) => cost !== undefined)
+  // Of one there is nothing to compare.
+  const cheapest = costs.length > 1 ? Math.min(...costs) : Number.NaN
+  const rows: Picker['rows'] =
+    account === null
+      ? []
+      : section(
+          polytrope,
+          account.map((m) => ({
+            name: m.id,
+            inPerM: m.pricing.promptPerMillion,
+            outPerM: m.pricing.completionPerMillion,
+            contextLength: m.contextLength,
+            ...(paid(m) === cheapest && { note: 'cheapest paid' }),
+          })),
+        )
+  const off: { id: string; label: string; detail: string }[] =
+    account === null
+      ? [
+          {
+            id: 'polytrope',
+            label: 'Polytrope',
+            detail: 'not signed in: /login signs in, then its models are listed here',
+          },
+        ]
+      : []
+  // Without stored keys (an agent's command) only what the environment holds runs; the demo
+  // answers every model alike, so it holds no key for any route. In parallel: a locked keychain
+  // can take 10 s for each entry.
+  const keyRoutes = ROUTES.filter((r) => r.kind === 'key')
+  const readies = await Promise.all(
+    keyRoutes.map(async (route) =>
+      routes
+        ? (await heldOf(ctx, routes, route)) !== null
+        : !ctx.state().header.demo &&
+          !(await unreachable(`${route.id}/${route.suggested ?? 'model'}`)),
+    ),
+  )
+  for (const [i, route] of keyRoutes.entries()) {
+    if (readies[i])
+      rows.push(
+        ...section(
+          route,
+          route.id === 'anthropic'
+            ? KNOWN_MODELS.map((name) => {
+                const price = priceOf(name, 0)
+                return { name, inPerM: price?.inPerM, outPerM: price?.outPerM }
+              })
+            : route.suggested
+              ? [{ name: route.suggested, note: 'suggested' }]
+              : [],
+        ),
+      )
+    else if (routes)
+      off.push({
+        id: route.id,
+        label: route.label,
+        detail: 'not set up: enter adds a key',
+      })
+  }
+  // The model in use is always there to go back to, whatever its provider.
+  const other = rows.some((r) => r.id === ctx.model()) ? [] : [row(ctx.model())]
+  return { rows, off, other, credits: Boolean(account?.length) }
+}
+
+/** A race's models, one list after the other: the model in use stands first, and one may run twice. */
+export async function chooseModels(
+  ctx: CommandContext,
+  lines: number,
+  done: (models: string[]) => Promise<void>,
+): Promise<void> {
+  const { rows, other } = await modelList(ctx)
+  const first = rows.filter((r) => r.id === ctx.model())
+  const all = [...other, ...first, ...rows.filter((r) => r.id !== ctx.model())]
+  const ask = (chosen: string[]): void =>
+    ctx.picker(
+      {
+        kind: 'model',
+        title: `The race: which model runs line ${chosen.length + 1} of ${lines}?`,
+        ...(chosen.length > 0 && { body: [`with ${chosen.join(', ')}`] }),
+        rows: all.map(({ id, label, detail }) => ({ id, label, detail })),
+      },
+      async (id) => {
+        const models = [...chosen, id]
+        if (models.length < lines) ask(models)
+        else await done(models)
+      },
+    )
+  ask([])
+}
+
 const RUN: Record<string, (ctx: CommandContext, args: string) => Promise<void> | void> = {
   async '/model'(ctx, args) {
     if (args) {
       await chooseModel(ctx, args)
       return
     }
-    const routes = ctx.routes
-    /** One model of a route; its detail starts with the route's label. */
-    const row = (id: string, ...detail: (string | false)[]) => ({
-      id,
-      label: id,
-      detail: [routeOf(id)?.label, ...detail, id === ctx.model() && 'in use']
-        .filter(Boolean)
-        .join(' · '),
-    })
-    /** Why `model`'s provider cannot be built here, its first sentence; else false. */
-    const unreachable = async (model: string) => {
-      try {
-        await ctx.sendFor(model)
-        return false
-      } catch (error) {
-        return messageOf(error).split('. ')[0]?.replace(/\.$/, '') || 'unavailable'
-      }
-    }
-    // The account's models on Polytrope; null when not signed in, none in the demo.
-    let account: Awaited<ReturnType<CommandContext['accountModels']>> = []
-    try {
-      account = await ctx.accountModels()
-    } catch (error) {
-      ctx.notice('warn', `Polytrope's models could not be listed: ${messageOf(error)}`)
-    }
-    // The models this folder's sessions used, by route; an openai-chat one only at the address in
-    // use, since its key goes to that address.
-    const used = new Map<string, string[]>()
-    for (const s of await listSessions({ home: ctx.home, cwd: ctx.cwd }).catch(() => [])) {
-      const id = s.model
-      const route = id && routeOf(id)
-      if (!id || !route || id.startsWith('demo/')) continue
-      if (route.id === 'openai-chat' && (!s.baseUrl || s.baseUrl !== ctx.urlFor(id))) continue
-      used.set(route.id, [...(used.get(route.id) ?? []), bareModel(id)])
-    }
-    const config = readConfig(ctx.home)
-    /** A route's section: what it offers, the model chosen on it, the ones used here. */
-    const section = (route: Route, offered: { name: string; detail: (string | false)[] }[]) => {
-      const names = new Map(offered.map((m) => [m.name, m.detail]))
-      const chosen = config.routes?.[route.id]?.model
-      if (chosen && !names.has(chosen)) names.set(chosen, ['chosen before'])
-      for (const name of used.get(route.id) ?? [])
-        if (!names.has(name)) names.set(name, ['used here before'])
-      return [...names].map(([name, detail]) => row(`${route.id}/${name}`, ...detail))
-    }
-    const polytrope = ROUTES.find((r) => r.id === 'polytrope') as Route
-    const rows =
-      account === null
-        ? []
-        : section(
-            polytrope,
-            account.map((m) => ({
-              name: m.id,
-              detail: [prices(m.pricing.promptPerMillion, m.pricing.completionPerMillion)],
-            })),
-          )
-    const off: { id: string; label: string; detail: string }[] =
-      account === null
-        ? [
-            {
-              id: 'polytrope',
-              label: 'Polytrope',
-              detail: 'not signed in: /login signs in, then its models are listed here',
-            },
-          ]
-        : []
-    // Without stored keys (an agent's command) only what the environment holds runs; the demo
-    // answers every model alike, so it holds no key for any route. In parallel: a locked keychain
-    // can take 10 s for each entry.
-    const keyRoutes = ROUTES.filter((r) => r.kind === 'key')
-    const readies = await Promise.all(
-      keyRoutes.map(async (route) =>
-        routes
-          ? (await heldOf(ctx, routes, route)) !== null
-          : !ctx.state().header.demo &&
-            !(await unreachable(`${route.id}/${route.suggested ?? 'model'}`)),
-      ),
-    )
-    for (const [i, route] of keyRoutes.entries()) {
-      if (readies[i])
-        rows.push(
-          ...section(
-            route,
-            route.id === 'anthropic'
-              ? KNOWN_MODELS.map((name) => {
-                  const price = priceOf(name, 0)
-                  return { name, detail: [prices(price?.inPerM, price?.outPerM)] }
-                })
-              : route.suggested
-                ? [{ name: route.suggested, detail: ['suggested'] }]
-                : [],
-          ),
-        )
-      else if (routes)
-        off.push({
-          id: route.id,
-          label: route.label,
-          detail: `${route.label} · not set up: enter adds a key`,
-        })
-    }
-    rows.push(...off)
-    // The model in use is always there to go back to, whatever its provider.
-    if (!rows.some((r) => r.id === ctx.model())) rows.push(row(ctx.model()))
+    const { rows: models, off, other, credits } = await modelList(ctx)
+    const rows = [...models, ...off, ...other]
     const again = () => void RUN['/model']?.(ctx, '')
-    ctx.picker({ kind: 'model', title: 'Model', rows }, async (id) => {
+    const screen: Picker = {
+      kind: 'model',
+      screen: 'model',
+      title: 'Model',
+      headings: ['model', 'context', 'in / out per 1M', 'note'],
+      keys: [
+        { key: 't', words: 'this session only' },
+        // Nothing is kept for the demo, nor under an agent's command.
+        ...(ctx.routes ? [{ key: 'd', words: 'project default' }] : []),
+      ],
+      rows,
+      foot: [
+        credits
+          ? `Prices are the provider's; credits pay ${Math.round((PAYG_MARKUP - 1) * 100)}% more on Polytrope's.`
+          : "Prices are the provider's.",
+        'your own key',
+        '  /login adds one   --model <route/model> --base-url <url> starts with an address of your own',
+      ],
+    }
+    ctx.picker(screen, async (id, _typed, key) => {
       // Polytrope's row when not signed in starts the sign-in, as /login does.
       if (id === 'polytrope' && ctx.account) {
         if (!idle(ctx, '/login')) return
@@ -1605,7 +2165,13 @@ const RUN: Record<string, (ctx: CommandContext, args: string) => Promise<void> |
       if (way) return addKey(ctx, { route: way, back: again, done: again })
       const hint = id.includes('/') ? undefined : rows.find((r) => r.id === id)
       if (hint) return ctx.notice('needsYou', `${hint.label}: ${hint.detail}.`)
-      await chooseModel(ctx, id)
+      if (key === 't') await switchModel(ctx, id)
+      // The project's own default again: taken back, and the model in use stays.
+      else if (key === 'd' && id === storedModel(ctx.home, ctx.cwd))
+        await setProjectModel(ctx, undefined)
+      else if (key === 'd') {
+        if (await switchModel(ctx, id)) await setProjectModel(ctx, id)
+      } else await chooseModel(ctx, id)
     })
   },
 
@@ -1663,9 +2229,15 @@ const RUN: Record<string, (ctx: CommandContext, args: string) => Promise<void> |
       return
     }
     const now = ctx.now()
+    const records = await turnRecords(ctx.session())
     ctx.picker(
       {
         kind: 'rewind',
+        screen: 'rewind',
+        keys: [
+          { key: 'f', words: 'fork there' },
+          { key: 'd', words: 'diff' },
+        ],
         title: 'Rewind to before',
         // First, so esc esc then enter does nothing.
         rows: [
@@ -1679,39 +2251,20 @@ const RUN: Record<string, (ctx: CommandContext, args: string) => Promise<void> |
                 },
               ]
             : []),
-          ...[...turns]
-            .reverse()
-            .map((t) => ({ id: String(t.n), label: t.prompt, detail: ago(now - t.at) })),
+          ...[...turns].reverse().map((t) => ({
+            id: String(t.n),
+            label: t.prompt,
+            detail: ago(now - t.at),
+            cells: turnCells(t.n, records, now),
+          })),
         ],
       },
-      async (id) => {
+      async (id, _typed, key) => {
+        if (key === 'd') return diff(ctx)
+        if (key === 'f') return forkFrom(ctx, id === 'keep' || id === 'undo' ? 'here' : id)
         if (id === 'keep' || !idle(ctx, '/rewind')) return
         if (id === 'undo') return undoRewind(ctx)
-        const n = Number(id)
-        // The person hears of their own changes it will leave before anything is written.
-        const { restored, changed, why } = await ctx.session().rewind(n, { preview: true })
-        if (changed.length === 0) return rewindTo(ctx, n)
-        ctx.notice(
-          'warn',
-          `${count(changed.length, 'file')} changed after the agent's last edit (by you or a command) and will not be restored: ${leftNames(changed, why)}.`,
-        )
-        ctx.picker(
-          {
-            kind: 'rewind',
-            title: 'Rewind anyway?',
-            rows: [
-              {
-                id: 'go',
-                label: 'Rewind',
-                detail: `puts back the conversation and ${count(restored.length, 'file')}`,
-              },
-              { id: 'cancel', label: 'Cancel', detail: 'nothing changes' },
-            ],
-          },
-          async (choice) => {
-            if (choice === 'go' && idle(ctx, '/rewind')) await rewindTo(ctx, n)
-          },
-        )
+        await rewindAsk(ctx, Number(id))
       },
     )
   },
@@ -1733,36 +2286,12 @@ const RUN: Record<string, (ctx: CommandContext, args: string) => Promise<void> |
           })),
         ],
       },
-      async (id) => {
-        if (!idle(ctx, '/fork')) return
-        const fork = await forkSession({
-          home: ctx.home,
-          cwd: ctx.cwd,
-          from: ctx.session(),
-          ...(ctx.local && { local: true as const }),
-          ...(id !== 'here' && { turn: Number(id) }),
-        })
-        // A fork from an earlier turn holds less than the screen shows: its conversation is shown.
-        await ctx.switchTo(
-          fork,
-          `Forked into session ${fork.id}. The files on disk stay as they are; this session can rewind only to its own turns.`,
-          id !== 'here',
-        )
-        // The parent's jobs run on in its sandbox; the fork has their pid files (forkSession), not their network.
-        const jobs = runningJobs(join(fork.dir, 'shell'))
-        if (jobs.length > 0) {
-          const which =
-            jobs.length === 1
-              ? `Job ${jobs[0]}`
-              : `Jobs ${jobs.slice(0, -1).join(', ')} and ${jobs.at(-1)}`
-          ctx.notice(
-            'info',
-            `${which} of the session this was forked from still ${jobs.length === 1 ? 'runs' : 'run'}: this session can stop ${jobs.length === 1 ? 'it' : 'them'} (bash_output), but not reach what ${jobs.length === 1 ? 'it serves' : 'they serve'}, which is in that session's sandbox.`,
-          )
-        }
-        keepBudgetPossible(ctx)
-      },
+      (id) => forkFrom(ctx, id),
     )
+  },
+
+  '/race'(ctx, args) {
+    return ctx.race(args)
   },
 
   '/btw'(ctx, args) {
@@ -1794,10 +2323,13 @@ const RUN: Record<string, (ctx: CommandContext, args: string) => Promise<void> |
     showBudget(ctx)
   },
 
-  '/cost'(ctx) {
+  async '/cost'(ctx) {
     const u = ctx.usage()
     const cost = costText(u.known ? u.usd : null)
-    ctx.notice('info', `${count(ctx.session().turn, 'turn')} · ${usageText(u)} · ${cost}`)
+    ctx.notice(
+      'info',
+      `${count((await ctx.session().turns()).length, 'turn')} · ${usageText(u)} · ${cost}`,
+    )
   },
 
   async '/copy'(ctx, args) {
@@ -2003,19 +2535,62 @@ const RUN: Record<string, (ctx: CommandContext, args: string) => Promise<void> |
     const jobs = ctx.jobs()
     if (jobs.length === 0) return ctx.notice('info', 'No job is running.')
     const name = (job: (typeof jobs)[number]) => `job ${job.number} · ${firstLine(job.command, 60)}`
+    const stop = async (job: (typeof jobs)[number]) => {
+      if (await ctx.stopJob(job.id)) ctx.notice('ok', `Stopped job ${job.number}.`)
+      else ctx.notice('info', `Job ${job.number} had already ended.`)
+    }
+    const show = (job: (typeof jobs)[number]) => {
+      const lines = ctx.jobTail(job.id, JOB_LINES)
+      ctx.print({
+        kind: 'expanded',
+        step: {
+          callId: '',
+          name: `job ${job.number}`,
+          summary: job.command,
+          durationMs: 0,
+          ok: true,
+          result: '',
+          output: lines.length
+            ? lines.join('\n')
+            : job.over
+              ? '(nothing printed)'
+              : '(nothing printed yet)',
+        },
+      })
+    }
+    /** How long it runs, or how long ago it ended. */
+    const when = ({ started, over }: (typeof jobs)[number]) =>
+      over ? `${age(ctx.now() - over.at)} ago` : age(ctx.now() - started)
     ctx.picker(
       {
         kind: 'jobs',
+        screen: 'jobs',
+        headings: ['', 'command', 'state', 'age', 'last line'],
+        ...(jobs.some((job) => !job.over) && { keys: [{ key: 'x', words: 'stop it' }] }),
         title: 'Jobs the agent left running',
         rows: jobs.map((job) => ({
           id: job.id,
           label: name(job),
-          detail: age(ctx.now() - job.started),
+          detail: job.over ? `${job.over.how}, ${when(job)}` : when(job),
+          cells: {
+            ...(!job.over && { live: 2 }),
+            columns: [
+              String(job.number),
+              firstLine(job.command, 60),
+              job.over?.how ?? 'running',
+              when(job),
+              ctx.jobTail(job.id, 1)[0] ?? '',
+            ],
+          },
         })),
+        foot: ['A hosted agent runs outside this machine: @name and your message reach one.'],
       },
-      async (id) => {
+      async (id, _typed, key) => {
         const job = jobs.find((j) => j.id === id)
         if (!job) return
+        if (key === 'x') return stop(job)
+        // A line typed has no ctrl+x: plain mode asks which of the two.
+        if (!ctx.plain || job.over) return show(job)
         ctx.picker(
           {
             kind: 'job',
@@ -2025,24 +2600,7 @@ const RUN: Record<string, (ctx: CommandContext, args: string) => Promise<void> |
               { id: 'stop', label: 'Stop it', detail: '' },
             ],
           },
-          async (what) => {
-            if (what === 'show') {
-              const lines = ctx.jobTail(id, JOB_LINES)
-              ctx.print({
-                kind: 'expanded',
-                step: {
-                  callId: '',
-                  name: `job ${job.number}`,
-                  summary: job.command,
-                  durationMs: 0,
-                  ok: true,
-                  result: '',
-                  output: lines.length ? lines.join('\n') : '(nothing printed yet)',
-                },
-              })
-            } else if (await ctx.stopJob(id)) ctx.notice('ok', `Stopped job ${job.number}.`)
-            else ctx.notice('info', `Job ${job.number} had already ended.`)
-          },
+          async (what) => (what === 'show' ? show(job) : stop(job)),
         )
       },
     )
@@ -2097,6 +2655,8 @@ const RUN: Record<string, (ctx: CommandContext, args: string) => Promise<void> |
 
   '/permissions': permissions,
   '/sandbox': permissions,
+  '/allow': (ctx) => ctx.allow(),
+  '/wall': wall,
 
   async '/add-dir'(ctx, args) {
     if (!args) return ctx.notice('info', '/add-dir takes a folder: /add-dir ~/code/app')
@@ -2184,7 +2744,8 @@ const RUN: Record<string, (ctx: CommandContext, args: string) => Promise<void> |
   async '/plan'(ctx) {
     const state = ctx.state()
     const plan = state.status.plan !== true
-    ctx.set({ status: { ...state.status, plan } })
+    // A plan that waited is no longer approved by enter: this was the other answer to it.
+    ctx.set({ status: { ...state.status, plan }, planAt: null })
     const sandbox = fullNow(state) ? 'off' : state.header.sandbox
     const commands =
       sandbox === 'on' || sandbox === 'starting'

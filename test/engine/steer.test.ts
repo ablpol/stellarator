@@ -104,6 +104,18 @@ test('steer goes in after the round outputs and before the next request, and is 
   expect(saved).toContainEqual({ role: 'user', content: 'use pnpm' })
 })
 
+test('a call made again after the person spoke is no repeat; without a word the third in a row is', async () => {
+  const again = JSON.stringify({ text: 'hi' })
+  const same = (n: number) => [{ ...call(n), arguments: again }]
+  const answers = [same(1), same(2), same(3), [REPLY]]
+  const spoken = [[], ['do it again, I allow it'], [], []]
+  const steered = await run(answers, { steer: () => spoken.shift() ?? [] })
+  const silent = await run(answers, { steer: () => [] })
+  const last = (r: Awaited<ReturnType<typeof run>>) => JSON.stringify(r.inputs.at(-1))
+  expect(last(steered)).not.toContain('was called the same way')
+  expect(last(silent)).toContain('was called the same way')
+})
+
 test('without steer the requests are what they were', async () => {
   const plain = await run([[call(1)], [REPLY]])
   const empty = await run([[call(1)], [REPLY]], { steer: () => [] })

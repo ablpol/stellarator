@@ -1,6 +1,8 @@
+import { homedir } from 'node:os'
+import { join } from 'node:path'
 import { expect, test } from 'vitest'
 import type { AskRequest } from '../../src/safety/ask.js'
-import { BELL_AFTER_MS, bell, bellAfter, rings } from '../../src/tui/index.js'
+import { BELL_AFTER_MS, bell, bellAfter, rings, titleOf } from '../../src/tui/index.js'
 
 const card = { id: 'c', title: 't', options: ['once', 'no'] } as unknown as AskRequest
 const idle = { busy: false, card: null }
@@ -46,4 +48,12 @@ test('the threshold from the environment is used only when it is a positive fini
   expect(bellAfter('50')).toBe(50)
   for (const bad of [undefined, '', '0', '-5', 'abc', 'Infinity', 'NaN'])
     expect(bellAfter(bad)).toBe(BELL_AFTER_MS)
+})
+
+test('the window title is the folder, with what steers a terminal left out of its name, and says a card waits', () => {
+  expect(titleOf(join(homedir(), 'code', 'shop'), false)).toBe('stellarator — ~/code/shop')
+  expect(titleOf('/srv/a', true)).toBe('needs you · stellarator — /srv/a')
+  // The end of a title (BEL, ESC \\, its C1 twin), a new line, and a mark that turns the text round.
+  const evil = '/srv/x\x07\x1b\\\x1b]52;c;aGk=\x07y\x9c\n\u202ez\x7f'
+  expect(titleOf(evil, false)).toBe('stellarator — /srv/x\\]52;c;aGk=yz')
 })

@@ -18,11 +18,13 @@ function styleOf(span: Span, theme: Theme) {
     bold: span.bold === true,
     italic: span.italic === true,
     underline: span.underline === true,
+    ...(span.ground && theme.ground(span.ground)),
   }
 }
 
 export const Row = memo(function Row({ line, theme }: { line: Line; theme: Theme }) {
-  if (line.length === 0) return <Text> </Text>
+  // A text with nothing in it takes no row at all.
+  if (line.every((span) => span.text === '')) return <Text> </Text>
   return (
     <Text wrap="truncate-end">
       {line.map((span, i) => (
@@ -79,9 +81,6 @@ export function clip(line: Line, cols: number): Line {
 
 /** `n` spaces as a span. */
 export const gap = (n: number): Span => ({ text: ' '.repeat(Math.max(0, n)) })
-
-/** Content width for a terminal `cols` wide: two columns of margin each side, at most 100. */
-export const contentWidth = (cols: number): number => Math.max(1, Math.min(cols - 4, 100))
 
 /** `0.4 s`, `4.2 s`, `19 s`, `2 min 5 s`. */
 export function seconds(ms: number): string {

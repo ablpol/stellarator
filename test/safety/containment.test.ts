@@ -1,4 +1,4 @@
-import { spawnSync } from 'node:child_process'
+import { execFileSync, spawnSync } from 'node:child_process'
 import { createHash } from 'node:crypto'
 import {
   existsSync,
@@ -35,6 +35,7 @@ const fake = vi.hoisted(() => ({
   addableCalls: 0,
   proxies: 0,
   proxiesClosed: 0,
+  connect: undefined as undefined | ((host: string, port: number) => void),
   lastSpec: undefined as undefined | Record<string, unknown>,
   /** The stored folders the sandbox's own check leaves out of the next command. */
   skipped: [] as string[],
@@ -49,8 +50,10 @@ vi.mock('../../src/safety/proxy.js', () => ({
   startProxy: async (o: {
     listen: { path: string } | { port: number }
     allow(host: string, port: number, local: readonly string[]): Promise<boolean>
+    onConnect?(host: string, port: number): void
   }) => {
     fake.allow = o.allow
+    fake.connect = o.onConnect
     fake.listen = o.listen
     fake.proxies++
     return {
@@ -94,9 +97,10 @@ vi.mock('../../src/safety/sandbox.js', async (importOriginal) => {
   }
 })
 
-const { openContainment } = await import('../../src/safety/containment.js')
+const { gateOf, openContainment, pathsIn } = await import('../../src/safety/containment.js')
 const { forkSession, openSession } = await import('../../src/session/session.js')
 type Containment = Awaited<ReturnType<typeof openContainment>>
+type Crossing = import('../../src/safety/containment.js').Crossing
 
 // Outside the temporary directory, which `write` allows.
 const base = realpathSync(tmpdir()).startsWith('/var/tmp') ? homedir() : '/var/tmp'
@@ -394,6 +398,10 @@ describe('command', () => {
     await guard.command({ ...run, command: 'tool run', cwd: project, prefix: 'tool' }, live())
     await guard.command({ ...run, command: 'tool delete', cwd: project }, live())
     expect(asker.asked).toHaveLength(2)
+    expect(asker.asked.map((a) => a.rule)).toEqual([
+      'commands: nothing you allowed always covers this one outside the sandbox',
+      'commands: a permission you gave does not apply now',
+    ])
   })
 
   it('a folder outside the project never uses a remembered prefix and offers no always', async () => {
@@ -435,6 +443,7 @@ describe('command', () => {
     expect(asker.asked[0]).toMatchObject({
       title:
         'The sandbox cannot run here (bubblewrap (bwrap) is not installed): run this command without it?',
+      rule: 'commands: without the sandbox each one asks',
       options: ['once', 'no'],
     })
     expect(() =>
@@ -620,6 +629,12 @@ describe('asking', () => {
   })
 })
 
+it('a gate is named by its host, with its port only when not 443', () => {
+  expect(gateOf('example.com:443')).toBe('example.com')
+  expect(gateOf('example.com:8443')).toBe('example.com:8443')
+  expect(gateOf('127.0.0.1:5432 (local 127.0.0.1)')).toBe('127.0.0.1:5432')
+})
+
 describe('the network', () => {
   const allow = (host: string, port = 443, local: string[] = []) =>
     (fake.allow as (h: string, p: number, l: string[]) => Promise<boolean>)(host, port, local)
@@ -674,6 +689,71 @@ describe('the network', () => {
     guard.callStarted()
     expect(await allow('example.com')).toBe(false)
     expect(asker.asked).toHaveLength(2)
+  })
+
+  it('tells of each host a call went out to or was refused, once, and how it was answered', async () => {
+    const seen: Crossing[] = []
+    const asker = scripted('once', 'always', 'no')
+    const c = await contain()
+    const guard = c.turn({ asker, signal: live(), onCrossing: (x) => seen.push(x) })
+    const reach = async (host: string, port = 443, local: string[] = []) => {
+      const ok = await allow(host, port, local)
+      // The proxy says it connected only once it did.
+      if (ok) fake.connect?.(host, port)
+      return ok
+    }
+    guard.callStarted()
+    await reach('registry.npmjs.org')
+    await reach('registry.npmjs.org')
+    await reach('example.com')
+    await reach('api.example.com', 8443)
+    await reach('evil.example')
+    await reach('another.example')
+    expect(seen).toEqual([
+      { to: 'registry.npmjs.org', kind: 'host', open: true, how: 'standing' },
+      { to: 'example.com', kind: 'host', open: true, how: 'once' },
+      { to: 'api.example.com:8443', kind: 'host', open: true, how: 'always' },
+      { to: 'evil.example', kind: 'host', open: false, how: 'no' },
+      // Refused without a card, since the person said no in this call.
+      { to: 'another.example', kind: 'host', open: false, how: 'no' },
+    ])
+    // The next call tells of what is open by now; an allowed host the proxy could not reach is no crossing.
+    seen.length = 0
+    guard.callStarted()
+    await reach('api.example.com', 8443)
+    expect(await allow('registry.npmjs.org')).toBe(true)
+    expect(seen).toEqual([
+      { to: 'api.example.com:8443', kind: 'host', open: true, how: 'standing' },
+    ])
+  })
+
+  it('a host opened by hand is an "always": for a host alone, never for this machine’s own addresses', async () => {
+    const asker = scripted('no')
+    const c = await contain()
+    const guard = c.turn({ asker, signal: live() })
+    expect(await c.openGate(' API.Example.com ')).toBe('api.example.com:443')
+    expect(await c.openGate('api.example.com:8443')).toBe('api.example.com:8443')
+    expect(c.remembered().hosts).toEqual(['api.example.com:443', 'api.example.com:8443'])
+    guard.callStarted()
+    expect(await allow('api.example.com')).toBe(true)
+    expect(asker.asked).toEqual([])
+    for (const bad of [
+      'https://a.example',
+      'a.example/path',
+      '*',
+      '*.example.com',
+      '',
+      'a:0',
+      'a:99999',
+      'a b',
+    ])
+      await expect(c.openGate(bad)).rejects.toThrow('A gate is a host')
+    // The name is open, but what it resolves to is on this machine: that is still asked.
+    await c.openGate('127.0.0.1:5432')
+    await c.openGate('sneaky.example')
+    expect(await allow('127.0.0.1', 5432, ['127.0.0.1'])).toBe(false)
+    expect(await allow('sneaky.example', 443, ['192.168.1.2'])).toBe(false)
+    expect(asker.asked[0]?.title).toContain('an address on this machine')
   })
 
   it('a refusal is not asked twice in one call, and leaves a note', async () => {
@@ -1614,10 +1694,7 @@ describe('Auto: the guard with autoAsker', () => {
       {
         ok: false,
         title: 'make deploy',
-        lines: [
-          NOTHING_COVERS,
-          'shift+tab for Ask and it will ask · or run a command yourself with !',
-        ],
+        lines: [NOTHING_COVERS, '/allow or ctrl+t to allow it · or run a command yourself with !'],
       },
     ])
   })
@@ -1693,7 +1770,7 @@ describe('Auto: the guard with autoAsker', () => {
         title: 'write ~/.gitconfig',
         lines: [
           'It is outside this folder and the folders you added.',
-          'shift+tab for Ask and it will ask',
+          '/allow or ctrl+t to allow it',
         ],
       },
     ])
@@ -1724,7 +1801,7 @@ describe('Auto: the guard with autoAsker', () => {
     expect(await allow('db.internal', 5432, ['10.0.0.2'])).toBe(false)
     expect(await allow('api.github.com')).toBe(true)
     expect(guard.notes()).toEqual([
-      '[the sandbox refused a connection to db.internal:5432 (10.0.0.2), an address on this machine or its local network: It is an address on this machine or its network. Work without it; in Ask the person is asked.]',
+      '[the sandbox refused a connection to db.internal:5432 (10.0.0.2), an address on this machine or its local network: It is an address on this machine or its network. Work without it; the person can allow it, and tells you then.]',
     ])
     expect(shown.map((e) => [e.ok, e.title])).toEqual([
       [false, 'reach db.internal:5432 (10.0.0.2)'],
@@ -1739,7 +1816,7 @@ describe('Auto: the guard with autoAsker', () => {
     expect(await guard.trustRepo(join(project, 'sub', '.git'), live())).toBe('refused')
     expect(shown[0]?.title).toBe(`trust the git repository at ${join(project, 'sub', '.git')}`)
     expect(guard.notes()).toEqual([
-      `[the git repository at ${join(project, 'sub', '.git')} was not trusted: It was not here when Stellarator first looked. git does not run on it; in Ask the person is asked to trust it.]`,
+      `[the git repository at ${join(project, 'sub', '.git')} was not trusted: It was not here when Stellarator first looked. git does not run on it; the person can allow it, and tells you then.]`,
     ])
     // A person's no is still a no.
     const card = (await contain()).turn({ asker: scripted('no'), signal: live() })
@@ -1780,6 +1857,141 @@ describe('Auto: the guard with autoAsker', () => {
         lines: ["It is Stellarator's own folder. No mode but Full access changes it."],
       },
     ])
+  })
+
+  // What the interface keeps of a refusal (`AskRequest.later`), for a yes given afterwards.
+  describe('a refusal a yes can follow', () => {
+    const laterOf = () => {
+      const refused: AskRequest[] = []
+      const asker = autoAsker({ home, show: (_, request) => request && refused.push(request) })
+      const last = () => refused.at(-1)?.later
+      return { asker, refused, last }
+    }
+
+    it('is told only where a card could have allowed it, and to Auto alone', async () => {
+      mkdirSync(join(project, '.git'))
+      const { asker, refused } = laterOf()
+      const guard = (await contain()).turn({ asker, signal: live() })
+      await caught(guard.read(join(home, '.ssh', 'id_ed25519'), live()))
+      await caught(guard.write(join(project, '.git', 'config'), live()))
+      await caught(guard.write(join(stHome, 'AGENTS.md'), live()))
+      expect(refused).toEqual([])
+      await caught(guard.command({ ...run, cwd: project }, live()))
+      expect(refused).toHaveLength(1)
+      const person = scripted('no')
+      const asked = (await contain()).turn({ asker: person, signal: live() })
+      await caught(asked.command({ ...run, cwd: project }, live()))
+      expect(person.asked[0]).not.toHaveProperty('later')
+    })
+
+    it('is the same request while nothing it depends on changed, and another one once something did', async () => {
+      writeFileSync(join(project, 'Makefile'), 'deploy:\n')
+      const { asker, last } = laterOf()
+      const guard = (await contain()).turn({ asker, signal: live() })
+      const ask = async (more = {}) => {
+        await caught(guard.command({ ...run, cwd: project, ...more }, live()))
+        return last()?.now()
+      }
+      const first = await ask()
+      expect(await ask()).toBe(first)
+      expect(await ask({ command: 'make deploy all' })).not.toBe(first)
+      expect(await ask({ prefix: 'make' })).not.toBe(first)
+      // What a server the agent left running writes all the time is not what the command does.
+      writeFileSync(join(project, 'dev.log'), 'x')
+      expect(await ask()).toBe(first)
+      writeFileSync(join(project, 'Makefile'), 'deploy:\n\trm -rf x\n')
+      const second = await ask()
+      expect(second).not.toBe(first)
+      // A git repository made there.
+      mkdirSync(join(project, '.git'))
+      const third = await ask()
+      expect(third).not.toBe(second)
+      writeFileSync(join(root, 'notes.txt'), 'x')
+      await guard.read(join(root, 'notes.txt'), live())
+      expect(await ask()).not.toBe(third)
+    })
+
+    it('a program put in place of the one the command starts is another request', async () => {
+      const bin = join(root, 'bin')
+      mkdirSync(bin)
+      writeFileSync(join(bin, 'ship'), '#!/bin/sh\n', { mode: 0o755 })
+      const saved = process.env.PATH
+      process.env.PATH = `${bin}:${saved}`
+      try {
+        const { asker, last } = laterOf()
+        const guard = (await contain()).turn({ asker, signal: live() })
+        await caught(guard.command({ command: 'ship it', outside: true, cwd: project }, live()))
+        const now = last()?.now()
+        writeFileSync(join(bin, 'ship'), '#!/bin/sh\nrm -rf x\n', { mode: 0o755 })
+        expect(last()?.now()).not.toBe(now)
+      } finally {
+        process.env.PATH = saved
+      }
+    })
+
+    it('a .git made again in its place, or given a hook, is not the one the card was about', async () => {
+      const git = join(project, 'sub', '.git')
+      mkdirSync(join(git, 'hooks'), { recursive: true })
+      writeFileSync(join(git, 'config'), '[core]\n')
+      const { asker, last } = laterOf()
+      const guard = (await contain()).turn({ asker, signal: live() })
+      await guard.trustRepo(git, live())
+      const now = last()?.now()
+      // The answer itself has to reach the guard: it keeps an "always" of this kind (hands.ts).
+      expect(last()?.always).toBeUndefined()
+      writeFileSync(join(git, 'index'), 'x')
+      expect(last()?.now()).toBe(now)
+      writeFileSync(join(git, 'hooks', 'pre-push'), 'x')
+      const hooked = last()?.now()
+      expect(hooked).not.toBe(now)
+      rmSync(git, { recursive: true })
+      mkdirSync(git)
+      expect(last()?.now()).not.toBe(hooked)
+    })
+
+    it('a .git that points elsewhere: a hook in the folder it names counts too', async () => {
+      const real = join(project, 'elsewhere')
+      mkdirSync(join(real, 'hooks'), { recursive: true })
+      mkdirSync(join(project, 'sub'))
+      writeFileSync(join(project, 'sub', '.git'), 'gitdir: ../elsewhere\n')
+      const { asker, last } = laterOf()
+      const guard = (await contain()).turn({ asker, signal: live() })
+      const command = 'git -C sub push'
+      await caught(guard.command({ command, outside: true, cwd: project }, live()))
+      const now = last()?.now()
+      expect(last()?.now()).toBe(now)
+      writeFileSync(join(real, 'hooks', 'pre-push'), 'x')
+      expect(last()?.now()).not.toBe(now)
+      // A named pipe in its place is not waited on.
+      rmSync(join(project, 'sub', '.git'))
+      execFileSync('mkfifo', [join(project, 'sub', '.git')])
+      expect(last()?.now()).not.toBe(now)
+    })
+
+    it('reads the paths of a command as the shell would, and the folder of a pattern', () => {
+      const { paths, patterns } = pathsIn(
+        `bash 'a b/c.sh' d\\ e.sh "$PWD/f" ~/g $HOME/h -fMakefile --file=i.mk x/*.sh y/{1,2}.sh $Z/j`,
+        '/p',
+      )
+      for (const path of ['/p/a b/c.sh', '/p/d e.sh', '/p/f', '/p/Makefile', '/p/i.mk'])
+        expect(paths).toContain(path)
+      expect(paths).toContain(join(homedir(), 'g'))
+      expect(paths).toContain(join(homedir(), 'h'))
+      expect(patterns.sort()).toEqual(['/p', '/p/x', '/p/y'])
+    })
+
+    it('an always for a host on this machine is kept as its card keeps it, for the same addresses', async () => {
+      const { asker, refused, last } = laterOf()
+      const c = await contain()
+      const guard = c.turn({ asker, signal: live() })
+      guard.callStarted()
+      expect(await allow('db.internal', 5432, ['10.0.0.2'])).toBe(false)
+      expect(refused[0]?.options).toEqual(['always', 'no'])
+      await last()?.always?.()
+      expect(c.remembered().hosts).toEqual(['db.internal:5432 (local 10.0.0.2)'])
+      expect(await allow('db.internal', 5432, ['10.0.0.2'])).toBe(true)
+      expect(await allow('db.internal', 5432, ['10.0.0.9'])).toBe(false)
+    })
   })
 
   it('Auto in plan mode reaches no new site and writes nothing', async () => {

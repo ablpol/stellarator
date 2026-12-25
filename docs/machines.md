@@ -10,7 +10,7 @@ You choose which folders are reachable. A session is on your device only if it w
 
 ## Turning it on
 
-On a device you already use: Settings › Account › Devices › Set up.
+On a device you already use: Settings › Security › Devices › Set up.
 
 At the machine:
 
@@ -18,7 +18,7 @@ At the machine:
 stellarator machine setup
 ```
 
-It signs you in when you are not, asks for a folder to work in (leave it empty to add one later), and shows a six-digit code. Type that code on the device, in Settings › Account › Devices. Last, it asks whether the service starts with the machine.
+It signs you in when you are not, asks for a folder to work in (leave it empty to add one later), and shows a six-digit code. Type that code on the device, in Settings › Security › Devices. Last, it asks whether the service starts with the machine.
 
 To add another phone or browser, choose Pair this device on it. It shows a code. Type the code on a device that is already paired, or here:
 
@@ -47,7 +47,7 @@ unpair                 Remove this machine from your devices and wipe its keys.
 
 ## What can be reached
 
-A session started in an approved folder, or below one. It is the same session as the one at the terminal: its status line says `remote on`, and a message from another device is marked with that device's name.
+A session started in an approved folder, or below one. It is the same session as the one at the terminal: its band says `remote on`, and a message from another device is marked with that device's name.
 
 `stellarator --local` keeps one session off: it is never listed. A `-p` run is never steered; it is listed once it has ended, unless it ran with `--local`.
 
@@ -80,7 +80,8 @@ A session started from afar in a folder you never trusted runs without that fold
 - signing the machine in or out;
 - a session's mode;
 - a folder's trust;
-- allowing a command that names Stellarator: only at the machine. From afar it can be refused.
+- allowing a command that names Stellarator: only at the machine. From afar it can be refused;
+- allowing what Auto refused (`/allow`): its card is shown and answered only at the machine.
 
 ## The service
 
@@ -94,7 +95,7 @@ The log holds events, ids, codes and numbers, never what a session says. `status
 
 ## Removing
 
-At the machine, `stellarator machine unpair`: it removes the machine from your devices, takes its unit away and wipes its keys. On a device, Remove in Settings › Account › Devices. When no paired device is left, Start over there, which asks for a code sent to your email.
+At the machine, `stellarator machine unpair`: it removes the machine from your devices, takes its unit away and wipes its keys. On a device, Remove in Settings › Security › Devices. When no paired device is left, Start over there, which asks for a code sent to your email.
 
 ## Platforms
 

@@ -38,7 +38,7 @@ test('truecolor gives the token hex', () => {
   expect(night.dim('text3')).toBe(false)
   const day = makeTheme('day', 'truecolor')
   expect(day.color('text1')).toBe('#0B0C0F')
-  expect(day.color('ok')).toBe('#117A45')
+  expect(day.color('ok')).toBe('#0F7A45')
   expect(day.color('line')).toBe('#DFE2E7')
 })
 

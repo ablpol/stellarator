@@ -24,6 +24,7 @@ import {
   type Route,
   routeOf,
   storeId,
+  typedFor,
   wrongKeyLine,
 } from './providers/routes.js'
 import type { Send } from './providers/shared.js'
@@ -42,7 +43,7 @@ import { schemeFromEnv } from './tui/theme.js'
 const providers = () => import('./providers/polytrope.js')
 
 /** The package's version; a test holds `--version` equal to package.json's. */
-export const VERSION = '0.1.2'
+export const VERSION = '0.2.0'
 
 /** The kinds of request `--allow` may answer 'once' in a headless run. */
 const ALLOWS = [
@@ -110,6 +111,7 @@ it on this folder's sessions, or goes on with the session <id>.
   --cwd <path>              Work in that folder.
   --plain                   The interface as plain lines, for screen readers and logs; also chosen
                             by STELLARATOR_PLAIN=1, TERM=dumb, or input or output not a terminal.
+  --section                 The interface opened in the Section (ctrl+s).
   --demo                    The interface with a scripted model in a sample project: no key, and no
                             request leaves the machine.
   --version, --help
@@ -125,7 +127,9 @@ alt+enter, ctrl+j or \\ then enter starts a new line; so does shift+enter where 
 the kitty keyboard protocol. / opens the commands, @ finds a file, !command
 runs a command yourself, its output sent with your next message; !!command keeps it from the agent.
 ctrl+o picks a step or thought to print; ctrl+c twice or ctrl+d leaves. ? on an empty input lists
-every key. /clear starts a new session here, keeping this one for /resume; /rename <name> names it.
+every key. ctrl+s opens the Section, for a project with a test, typecheck or lint command: the run
+seen along its axis, a mark for each lap of edits and checks, further in the less is open; /race 3
+gives the open checks to three models at once there, each in its own git worktree. /clear starts a new session here, keeping this one for /resume; /rename <name> names it.
 /effort <level> sets how hard the model thinks from the next turn, saved with the session; alt+p
 opens /model over what you are typing. /model lists Polytrope's models (when signed in),
 Anthropic's, the one in use and those used here before, and says what to set for a provider it
@@ -408,7 +412,7 @@ async function doctorCommand(args: string[]): Promise<number> {
   const { projectDir } = await import('./session/session.js')
   const list = await doctorChecks(
     {
-      model: values.model ?? (await modelByDefault(values['base-url'], readStoredSecrets)),
+      model: values.model ?? (await modelByDefault(cwd, values['base-url'], readStoredSecrets)),
       baseUrl: values['base-url'],
       sandbox,
       sessions: projectDir(home, cwd),
@@ -496,10 +500,6 @@ type Stored = Awaited<ReturnType<typeof readStoredSecrets>>
 /** Whether the stored key may decide: an exported variable settles every key route but another address. */
 const needsStore = (route: Route) => route.id === 'openai-chat' || !envKey(route, process.env)
 
-/** The address a call was typed at: `--base-url` or the session's, else Anthropic's variable. */
-const typedFor = (route: Route, url: string | undefined) =>
-  url || (route.id === 'anthropic' ? process.env.ANTHROPIC_BASE_URL || undefined : undefined)
-
 const heldBy = (
   route: Route,
   url: string | undefined,
@@ -548,17 +548,23 @@ function keyFor(
  * credential is waited for only when no key in the environment decides it, so a key's run starts
  * without the keychain.
  */
-const modelByDefault = async (baseUrl: string | undefined, read: () => Promise<Stored>) => {
+const modelByDefault = async (
+  cwd: string,
+  baseUrl: string | undefined,
+  read: () => Promise<Stored>,
+) => {
   const config = readConfig(stellaratorHome())
-  const route = config.model ? routeOf(config.model) : undefined
-  // Kept only where the start would accept it, and not for the account under an agent's command.
-  if (config.model && route && modelProblem(config.model, baseUrl, savedAddress(config)) === null) {
+  const { storedModel } = await import('./session/permissions.js')
+  for (const model of [storedModel(stellaratorHome(), cwd), config.model]) {
+    const route = model ? routeOf(model) : undefined
+    // Kept only where the start would accept it, and not for the account under an agent's command.
+    if (!model || !route || modelProblem(model, baseUrl, savedAddress(config)) !== null) continue
     if (route.id === 'polytrope') {
       const { signed, unreadable } = await read()
-      if (!process.env.STELLARATOR_SESSION && (signed || unreadable)) return config.model
+      if (!process.env.STELLARATOR_SESSION && (signed || unreadable)) return model
     } else {
       const stored = needsStore(route) ? ((await read()).routes[route.id] ?? null) : null
-      if (heldBy(route, baseUrl, stored, config)) return config.model
+      if (heldBy(route, baseUrl, stored, config)) return model
     }
   }
   return defaultModel({
@@ -617,6 +623,7 @@ const OPTIONS = {
   allow: { type: 'string', multiple: true },
   plain: { type: 'boolean' },
   demo: { type: 'boolean' },
+  section: { type: 'boolean' },
   version: { type: 'boolean' },
   help: { type: 'boolean', short: 'h' },
 } as const
@@ -817,6 +824,8 @@ async function interactive(
     process.env.TERM === 'dumb' ||
     !process.stdout.isTTY ||
     !process.stdin.isTTY
+  if (values.section && plain)
+    fail('--section draws on a terminal window; there is none here, or plain lines were asked for.')
   // The terminal is asked its keyboard and its colours now and answers while the session opens and
   // the interface loads; one that has not said its colours by then is given 80 ms more (amendment
   // 4). COLORFGBG says the colours without asking.
@@ -842,7 +851,7 @@ async function interactive(
     ? 'demo/scripted'
     : (values.model ??
       resumed?.model ??
-      (await modelByDefault(values['base-url'], () => secretsRead)))
+      (await modelByDefault(cwd, values['base-url'], () => secretsRead)))
   const effort = values.effort ?? resumed?.meta.effort
   const baseUrl = baseUrlFor(modelName, values['base-url'], resumed)
   // The saved address is not a typed one: it is read where a call is made and is never put in meta.json.
@@ -886,8 +895,10 @@ async function interactive(
       mode === 'full' &&
       (await import('./session/permissions.js')).storedTrusted(home, cwd) === true
     const shown = demo ? ' · demo' : full ? ' · sandbox off' : ''
+    // Where the view starts its line and its text (view/wall.ts), so the two read as one drawing.
+    const start = ` ◎${' '.repeat((process.stdout.columns || 80) >= 72 ? 4 : 2)}`
     const line = inert(
-      `  polytrope stellarator ${VERSION} · ${where}${shown} · ${shortModel(modelName)}`,
+      `${start}polytrope stellarator ${VERSION} · ${where}${shown} · ${shortModel(modelName)}`,
     )
     out(`\x1b[2m${truncate(line, Math.max(1, (process.stdout.columns || 80) - 2))}\x1b[22m\n`)
   }
@@ -945,6 +956,7 @@ async function interactive(
     ...(values.local && { local: true as const }),
     plain,
     pickSession,
+    section: values.section === true,
     firstRun,
     terminal,
     send: demoModule?.demoSend,
@@ -1064,8 +1076,8 @@ async function interactive(
     }),
     // Always, the demo too: the mode decides turn by turn whether a turn has it, so leaving Full access needs no
     // restart.
-    contain: async (sessionDir: string) =>
-      (await import('./safety/containment.js')).openContainment({ cwd, home, sessionDir }),
+    contain: async (sessionDir: string, at = cwd) =>
+      (await import('./safety/containment.js')).openContainment({ cwd: at, home, sessionDir }),
   })
 }
 
@@ -1168,7 +1180,7 @@ async function main(): Promise<number> {
   if (values.print !== undefined && values['prompt-file'] !== undefined) {
     fail('Give the prompt with -p or with --prompt-file, not both.')
   }
-  for (const flag of ['plain', 'demo'] as const) {
+  for (const flag of ['plain', 'demo', 'section'] as const) {
     if (values[flag]) fail(`--${flag} is for the interactive interface, not for -p.`)
   }
   // Read alongside the rest of startup; the turn below waits for it, and the default model may.
@@ -1230,7 +1242,9 @@ async function main(): Promise<number> {
         })
       : undefined
   const modelName =
-    values.model ?? resumed?.model ?? (await modelByDefault(values['base-url'], () => secretsRead))
+    values.model ??
+    resumed?.model ??
+    (await modelByDefault(cwd, values['base-url'], () => secretsRead))
   const effort = values.effort ?? resumed?.meta.effort
   const [provider, ...rest] = modelName.split('/')
   const model = rest.join('/')

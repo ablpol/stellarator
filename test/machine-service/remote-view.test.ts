@@ -283,10 +283,9 @@ it('sends nothing but hello and summaries until it is watched', async () => {
   await until(() => of(conn, 'live').length)
   const { page } = await read(conn, 0)
   await run(store, 'second')
-  await until(() =>
-    of(conn, 'page').some((p) => p.items.some((i) => i.kind === 'text' && i.markdown === 'Two.')),
-  )
-  const pushed = of(conn, 'page').filter((p) => p.re === undefined)
+  const pushes = () => of(conn, 'page').filter((p) => p.re === undefined)
+  await until(() => pushes().some((p) => p.items.some((i) => i.kind === 'receipt')))
+  const pushed = pushes()
   expect(pushed[0]?.from).toBe(page.total)
   const all = await readAll(conn)
   expect(pushed.flatMap((p) => p.items)).toEqual(all.slice(page.total))
@@ -755,6 +754,48 @@ it('a view on a local session never connects', async () => {
   await vi.advanceTimersByTimeAsync(3 * ATTACH_RETRY_MS)
   await sleep(50)
   expect(service.conns).toHaveLength(0)
+})
+
+it('a card /allow opened is shown on no device, and answered from none', async () => {
+  const service = await serve()
+  const contain = async (): Promise<Containment> => ({
+    sandbox: { platform: 'bwrap' },
+    turn: () => {
+      throw new Error('no turn in this test')
+    },
+    remembered: () => ({ hosts: [], commands: [], writes: [], reads: [], folders: [] }),
+    forget: async () => {},
+    close: async () => {},
+  })
+  const { store } = await makeStore(scripted([]).send, { contain, mode: 'auto' })
+  await waitFor(store, (s) => s.header.sandbox === 'on')
+  const asked = {
+    id: 'w',
+    kind: 'write_outside',
+    title: 'Write a file outside the project.',
+    target: '/etc/x',
+    sources: [],
+    options: ['once', 'no'],
+    later: { sources: () => [], now: () => 'same' },
+  } as const
+  expect(await store.asker.ask(asked, signal())).toBe('no')
+  const conn = await attached(service, store, true)
+  store.command('/allow')
+  await waitFor(store, (s) => s.card)
+  await sleep(250)
+  expect(lastLive(conn)?.card).toBeNull()
+  const [gone] = await command(conn, {
+    type: 'answer',
+    id: 'd:1',
+    card: `${hello(conn).process}-${store.get().cardSeq}`,
+    answer: 'once',
+  })
+  expect(gone).toEqual({ type: 'done', re: 'd:1', error: 'card_gone' })
+  expect(store.get().card).not.toBeNull()
+  store.answer('no')
+  // As answered, for the record.
+  const items = await readAll(conn)
+  expect(items.find((i) => i.kind === 'card')).toMatchObject({ answer: 'no' })
 })
 
 it('an Auto line and the store’s own question go out as notices; that question is never a card from afar', async () => {

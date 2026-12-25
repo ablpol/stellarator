@@ -15,6 +15,8 @@ export interface AskRequest {
     | 'git_repo'
   /** One sentence in plain words: what is being asked. */
   title: string
+  /** The rule that held it, as `network: this host is not in this project's list`: ctrl+o on the card says it first. */
+  rule?: string
   /** The exact command, with control characters, non-ASCII and long runs of spaces escaped for display. */
   command?: string
   /** The path or host the need is about. */
@@ -47,6 +49,23 @@ export interface AskRequest {
   sources: readonly string[]
   /** The answers offered. 'always' is absent where the design forbids remembering. */
   options: readonly ('once' | 'always' | 'no')[]
+  /** The race's line that asks, by its number: what is said on the card is for it, not for the agent here. */
+  line?: number
+  /** Given to Auto only, for a yes the person gives after its refusal (`/allow`); never drawn, never sent. */
+  later?: Later
+}
+
+/** What a yes given after a refusal needs, read again at each call. */
+export interface Later {
+  /** `AskRequest.sources` as they are now. */
+  sources(): readonly string[]
+  /**
+   * What the answer depends on, as it stands now: what the card shows, the outside content read, and the files
+   * behind the request. A yes counts only while it is the same.
+   */
+  now(): string
+  /** Keeps an "always", as one answered on a card is kept; absent where the answer itself has to reach the guard. */
+  always?(): Promise<void>
 }
 
 export type AskAnswer = 'once' | 'always' | 'no'
@@ -59,6 +78,10 @@ export interface Asker {
    * person did not allow ...", given once. Undefined for a no that was the person's (or a flag's).
    */
   refusal?(id: string): { message: string; hint: string } | undefined
+  /** Auto answers in the person's place now: a crossing it let through is not told as theirs. */
+  readonly auto?: boolean
+  /** The yes this asker just gave to a request in Auto was the person's own, given after a refusal; read once. */
+  permitted?(id: string): boolean
   /** Told of a refusal no asker is asked about (a key store, a `.git` folder, Stellarator's own), so it can be shown. */
   refused?(what: 'read' | 'write', path: string, why: string): void
 }
@@ -88,8 +111,6 @@ export function autoText(entry: AutoEntry): string {
   ].join('\n')
 }
 
-const TO_ASK = 'shift+tab for Ask and it will ask'
-
 /**
  * Auto: nothing asks. It answers "once" where that only widens what the sandbox already holds (a public site, a
  * `.env` of the folder, files with uncommitted work, whose copies are kept) and "no" to everything else, and shows
@@ -100,14 +121,21 @@ export function autoAsker(o: {
   allowed?: ReadonlySet<AskRequest['kind']>
   home: string
   script?: boolean
-  show(entry: AutoEntry): void
+  /** Plain mode, which has no keys: a refusal names the command alone. */
+  plain?: boolean
+  /** `refused`: the request a refusal answered, where a card could have allowed it. */
+  show(entry: AutoEntry, refused?: AskRequest): void
 }): Asker {
   const flags = o.allowed && headlessAsker(o.allowed)
   const tilde = (path: string) => tildeOf(path, o.home)
   /** The last line of a refusal: what the person can do instead, the interface's ways left out for a script. */
   const todo = (yourself?: string, script?: string): string[] => {
     if (o.script) return script === undefined ? [] : [script]
-    return [[TO_ASK, yourself].filter(Boolean).join(' · or ')]
+    return [
+      [o.plain ? '/allow to allow it' : '/allow or ctrl+t to allow it', yourself]
+        .filter(Boolean)
+        .join(' · or '),
+    ]
   }
   const sites = new Set<string>()
   const refusals = new Map<string, { message: string; hint: string }>()
@@ -129,7 +157,10 @@ export function autoAsker(o: {
   /** The refusal's title, its lines and the hint the model is given. */
   const refused = (request: AskRequest): { title: string; lines: string[]; hint: string } => {
     const target = tilde(request.target ?? '')
-    const ask = 'Work without it; in Ask the person is asked.'
+    const can = o.script
+      ? 'in Ask the person is asked'
+      : 'the person can allow it, and tells you then'
+    const ask = `Work without it; ${can}.`
     switch (request.kind) {
       case 'network_host':
         return {
@@ -162,7 +193,7 @@ export function autoAsker(o: {
           ],
           hint: prefix
             ? `A permission you gave covers \`${prefix}\` followed by plain words only: try it without options.`
-            : 'Do the work inside the sandbox; in Ask the person is asked, and can run a command themselves.',
+            : `Do the work inside the sandbox; ${can}, or runs a command themselves.`,
         }
       }
       case 'write_outside':
@@ -179,14 +210,14 @@ export function autoAsker(o: {
           ],
           hint:
             request.addDir === undefined
-              ? 'Write inside this folder or the folders added; in Ask the person is asked.'
+              ? `Write inside this folder or the folders added; ${can}.`
               : `Write inside this folder or the folders added, or ask the person to add ${tilde(request.addDir)} with ${o.script ? '--add-dir' : '/add-dir'}.`,
         }
       case 'git_repo':
         return {
           title: `trust the git repository at ${target}`,
           lines: ['It was not here when Stellarator first looked.', ...todo()],
-          hint: 'git does not run on it; in Ask the person is asked to trust it.',
+          hint: `git does not run on it; ${can}.`,
         }
       default:
         return { title: request.title, lines: todo(), hint: ask }
@@ -194,6 +225,7 @@ export function autoAsker(o: {
   }
 
   return {
+    auto: true,
     async ask(request, signal) {
       signal.throwIfAborted()
       refusals.delete(request.id)
@@ -211,7 +243,7 @@ export function autoAsker(o: {
         message: entry.lines[0] ?? 'Auto does not allow it.',
         hint: entry.hint,
       })
-      o.show({ ok: false, title: entry.title, lines: entry.lines })
+      o.show({ ok: false, title: entry.title, lines: entry.lines }, request)
       return 'no'
     },
     // Read once: a later no for the same request (an abort, another asker) is never given these words.

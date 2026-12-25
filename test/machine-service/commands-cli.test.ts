@@ -81,7 +81,7 @@ it('setup shows a code, pairs when the app types it, and says who it paired with
   const text = t.scrollback().join('\n')
   expect(text).toContain(`Approved ${work}.`)
   expect(text).toContain(
-    'Open Polytrope › Settings › Account › Devices on a device you already use and type this code.',
+    'Open Polytrope › Settings › Security › Devices on a device you already use and type this code.',
   )
   expect(readConfig(home).folders).toEqual([work])
   const saved = await keys().load()
