@@ -4212,11 +4212,14 @@ describe('/permissions and /add-dir', () => {
       const store = await viewOn(fakeContainment({ platform: 'bwrap' }), { cwd, session })
       const foot = () => footOf(store)
       expect(await foot()).not.toContain('uncommitted')
-      // One whose name is no text cannot be held, and that is said though it is the only one.
-      const odd = Buffer.concat([Buffer.from(join(cwd, 'x')), Buffer.from([0xff])])
-      await writeFile(odd, 'mine')
-      expect(await foot()).toContain('  1 uncommitted file   not held: commands can write')
-      await rm(odd)
+      // One whose name is no text cannot be held, and that is said though it is the only one. A Mac's
+      // disk takes no such name (EILSEQ).
+      if (process.platform === 'linux') {
+        const odd = Buffer.concat([Buffer.from(join(cwd, 'x')), Buffer.from([0xff])])
+        await writeFile(odd, 'mine')
+        expect(await foot()).toContain('  1 uncommitted file   not held: commands can write')
+        await rm(odd)
+      }
       await writeFile(join(cwd, 'a.txt'), 'mine')
       expect(await foot()).toContain('  1 uncommitted file   read-only to commands')
       await writeFile(join(cwd, 'b.txt'), 'mine too')
