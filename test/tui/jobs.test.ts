@@ -35,7 +35,7 @@ afterEach(() => {
 
 withTempFolders()
 
-async function makeStore(command: string, contain = false) {
+async function makeStore(command: string, contain = false, plain = false) {
   const { send } = scripted([[call('bash', { command, wait_sec: 1 })], [reply('started')]])
   const store = createStore({
     version: '0.1.0',
@@ -45,6 +45,7 @@ async function makeStore(command: string, contain = false) {
     model: 'anthropic/claude-haiku-5-5',
     sendFor: () => send,
     secrets: () => [KEY],
+    plain,
     ...(contain && {
       contain: (sessionDir: string) => openContainment({ cwd: work, home, sessionDir }),
     }),
@@ -57,14 +58,16 @@ const notices = (s: State) => s.items.flatMap((i) => (i.kind === 'notice' ? [i.t
 // A container's PID 1 may leave dead entries in the group: those are not alive.
 const groupAlive = groupLives
 
-/** /jobs, then the first job, then the action named `what`. */
-async function jobAction(store: Store, what: 'show' | 'stop') {
+/** The list /jobs shows. */
+async function listed(store: Store) {
   store.submit('/jobs')
-  const list = await waitFor(store, (s) => s.picker?.kind === 'jobs' && s.picker)
-  store.pick(list.rows[0]?.id ?? null)
-  const actions = await waitFor(store, (s) => s.picker?.kind === 'job' && s.picker)
-  expect(actions.rows.map((r) => r.label)).toEqual(['Show the last 40 lines', 'Stop it'])
-  store.pick(what)
+  return waitFor(store, (s) => s.picker?.kind === 'jobs' && s.picker)
+}
+
+/** /jobs, then the first job: enter shows it, ctrl+x stops it. */
+async function jobAction(store: Store, what: 'show' | 'stop') {
+  const list = await listed(store)
+  store.pick(list.rows[0]?.id ?? null, undefined, what === 'stop' ? 'x' : undefined)
 }
 
 test('/jobs lists a job left running, shows its last lines masked, and stops it by asking first', async () => {
@@ -100,8 +103,43 @@ test('/jobs lists a job left running, shows its last lines masked, and stops it 
   expect(existsSync(join(work, 'stopped.txt'))).toBe(true)
   expect(groupAlive(pid)).toBe(false)
   await waitFor(store, (s) => s.status.jobs === 0)
+  // It stays in the list for the session, with how it ended and when, and nothing to stop.
+  const after = await listed(store)
+  expect(after.rows.map((r) => [r.cells?.columns[2], r.cells?.live])).toEqual([
+    ['stopped', undefined],
+  ])
+  expect(after.rows[0]?.detail).toMatch(/^stopped, \d+ s ago$/)
+  expect(after.keys).toBeUndefined()
+})
+
+test('a job that ended on its own stays listed with its exit code and its output; a new session starts without it', async () => {
+  const store = await makeStore('echo built; sleep 1.5; echo 412 kB; exit 3')
+  store.submit('go')
+  await waitFor(store, (s) => !s.busy && s.items.some((i) => i.kind === 'receipt'))
+  expect((await listed(store)).rows[0]?.cells?.columns[2]).toBe('running')
+  store.pick(null)
+  await waitFor(store, (s) => s.status.jobs === 0)
+  const list = await listed(store)
+  expect(list.rows[0]?.cells?.columns).toEqual([
+    '1',
+    'echo built; sleep 1.5; echo 412 kB; exit 3',
+    'exit 3',
+    expect.stringMatching(/^\d s ago$/),
+    '412 kB',
+  ])
+  // Stop does nothing to it, and enter opens its output at once.
+  store.pick(list.rows[0]?.id ?? null, undefined, 'x')
+  await waitFor(store, (s) => notices(s).includes('Job 1 had already ended.'))
+  await jobAction(store, 'show')
+  const shown = await waitFor(store, (s) => {
+    const last = s.items.at(-1)
+    return last?.kind === 'expanded' && last.step
+  })
+  expect(shown.output).toBe('built\n412 kB')
+  store.submit('/clear')
+  await waitFor(store, (s) => notices(s).at(-1)?.startsWith('New session.'))
   store.submit('/jobs')
-  await waitFor(store, (s) => notices(s).includes('No job is running.'))
+  await waitFor(store, (s) => notices(s).at(-1) === 'No job is running.')
 })
 
 test('the jobs count is taken again every 5 s while a job is listed, so one that ended on its own leaves it', async () => {
@@ -165,7 +203,7 @@ test('a sandboxed job is stopped too', async (context) => {
 test('plain mode: /jobs is a numbered list, then a numbered choice', async () => {
   const { runPlain } = await import('../../src/tui/plain.js')
   const { PassThrough } = await import('node:stream')
-  const store = await makeStore('echo hello there; sleep 300')
+  const store = await makeStore('echo hello there; sleep 300', false, true)
   store.submit('go')
   await waitFor(store, (s) => !s.busy && s.items.some((i) => i.kind === 'receipt'))
   const input = new PassThrough()
@@ -202,26 +240,22 @@ test('plain mode: /jobs is a numbered list, then a numbered choice', async () =>
 const firstPid = (store: Store) =>
   Number(/pid (\d+)/.exec(notices(store.get()).find((n) => n.startsWith('Job 1')) ?? '')?.[1])
 
-test("a job's pid taken by a later process once its group was seen gone: not listed, never signalled", async () => {
+test("a job's pid taken by a later process once its group was seen gone: listed as ended, never signalled", async () => {
   const store = await makeStore('echo started; exec sleep 300')
   store.submit('go')
   await waitFor(store, (s) => !s.busy && s.items.some((i) => i.kind === 'receipt'))
   const pid = firstPid(store)
-  // Picked while it ran; it ends, and its pid is taken, before Stop it is chosen.
-  store.submit('/jobs')
-  const list = await waitFor(store, (s) => s.picker?.kind === 'jobs' && s.picker)
-  store.pick(list.rows[0]?.id ?? null)
-  await waitFor(store, (s) => s.picker?.kind === 'job')
+  // Listed while it ran; it ends, and its pid is taken, before ctrl+x stops it.
+  const list = await listed(store)
   process.kill(-pid, 'SIGKILL')
   await waitFor(store, (s) => s.status.jobs === 0)
   reused.add(pid)
   const kill = vi.spyOn(process, 'kill')
   try {
-    store.pick('stop')
+    store.pick(list.rows[0]?.id ?? null, undefined, 'x')
     await waitFor(store, (s) => notices(s).includes('Job 1 had already ended.'))
     expect(kill.mock.calls.filter(([p, signal]) => p === -pid && signal !== 0)).toEqual([])
-    store.submit('/jobs')
-    await waitFor(store, (s) => notices(s).at(-1) === 'No job is running.')
+    expect((await listed(store)).rows[0]?.cells?.columns[2]).toBe('ended by SIGKILL')
     expect(store.farewell().some((line) => line.startsWith('Job 1'))).toBe(false)
   } finally {
     kill.mockRestore()
@@ -237,8 +271,7 @@ test("a job's pid taken by a later process before anyone looked: it started afte
   later.add(pid)
   process.kill(-pid, 'SIGKILL')
   await waitFor(store, (s) => s.status.jobs === 0)
-  store.submit('/jobs')
-  await waitFor(store, (s) => notices(s).at(-1) === 'No job is running.')
+  expect((await listed(store)).rows[0]?.cells?.columns[2]).toBe('ended by SIGKILL')
 })
 
 test("a job's pid taken while Stop waits out its grace: the kill after it is never sent", async () => {

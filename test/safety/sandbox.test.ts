@@ -604,8 +604,16 @@ describe(`the real sandbox${'unavailable' in opened ? ` (SKIPPED: ${opened.unava
           seen++
           c.destroy()
         })
-        await new Promise<void>((resolve) => listener.listen(0, '127.0.0.1', resolve))
-        const { port } = listener.address() as { port: number }
+        // The bridge listens on a loopback of the sandbox's own, so the same number can be free here: a command that
+        // asks for it reaches the bridge, not this listener. Never that one, so any answer is the host's.
+        const bridge = Number(/:(\d+)\/?\s*$/.exec((await run(sb, 'echo $http_proxy')).out)?.[1])
+        expect(bridge).toBeGreaterThan(0)
+        let port = bridge
+        while (port === bridge) {
+          if (listener.listening) await new Promise((resolve) => listener.close(resolve))
+          await new Promise<void>((resolve) => listener.listen(0, '127.0.0.1', resolve))
+          port = (listener.address() as { port: number }).port
+        }
         const direct = await run(sb, `curl -s -m 2 --noproxy '*' http://127.0.0.1:${port}/`)
         listener.close()
         expect(direct.code).not.toBe(0)

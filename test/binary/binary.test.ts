@@ -70,7 +70,7 @@ afterEach(async () => {
 })
 
 const ENV = { NODE_ENV: undefined, COLORFGBG: undefined, NO_COLOR: undefined }
-const STATUS = /context [▓░]+ \d+% .*· demo/
+const STATUS = /^ *(● wall up|▲ no wall · sandbox|○ sandbox starting) .*demo/m
 
 async function start(): Promise<Terminal> {
   const t = openTerminal([BIN, '--demo', '--cwd', project], {
@@ -84,8 +84,8 @@ async function start(): Promise<Terminal> {
 
 test('first frame: the header, the input and the status line, without clearing the screen', async () => {
   const t = await start()
-  expect(t.screen()[0]).toMatch(/^ {2}polytrope stellarator .* · demo · scripted$/)
-  expect(t.screen().some((row) => row.startsWith('› '))).toBe(true)
+  expect(t.screen()[0]).toMatch(/^ ◎ {4}polytrope stellarator .* · demo · scripted$/)
+  expect(t.screen().some((row) => row.startsWith(' ○  │ '))).toBe(true)
   expect(t.raw()).not.toContain('\x1b[2J')
   expect(t.raw()).not.toContain('\x1b[?1049h')
 })
@@ -95,10 +95,10 @@ test('the checkout session: four steps, the diff, the receipt, and the file fixe
   t.type('fix the failing checkout test\r')
   await t.waitFor(/41\.8k in, 88% cached · 1\.2k out · \$0\.006 · \d+ s/, 30_000)
   const text = t.scrollback().join('\n')
-  expect(text).toMatch(/▸ bash +node --test .*exit 1/)
-  expect(text).toMatch(/▸ read +src\/checkout\/total\.js/)
-  expect(text).toMatch(/▸ edit +src\/checkout\/total\.js .*\+1 −1/)
-  expect(text).toMatch(/▸ bash +node --test .*exit 0/)
+  expect(text).toMatch(/ • +bash +node --test .*exit 1/)
+  expect(text).toMatch(/ • +read +src\/checkout\/total\.js/)
+  expect(text).toMatch(/ • +edit +src\/checkout\/total\.js .*\+1 −1/)
+  expect(text).toMatch(/ • +bash +node --test .*exit 0/)
   expect(text).toMatch(/− +return items\.reduce\(\(sum, item\) => sum \+ item\.price, 0\)/)
   expect(text).toMatch(
     /\+ +return items\.reduce\(\(sum, item\) => sum \+ item\.price \* item\.qty, 0\)/,
@@ -109,11 +109,11 @@ test('the checkout session: four steps, the diff, the receipt, and the file fixe
 test('the card shows its red dot and y allows once', async () => {
   const t = await start()
   t.type('add a .gitignore for node\r')
-  await t.waitFor(' needs you ')
+  await t.waitFor('needs you  ')
   const screen = t.screen()
-  expect(screen.some((r) => r.includes('┌'))).toBe(true)
-  expect(screen.some((r) => r.includes('┘'))).toBe(true)
-  const row = screen.findIndex((r) => r.includes('●'))
+  expect(screen.some((r) => r.includes('╭'))).toBe(true)
+  expect(screen.some((r) => r.includes('╯'))).toBe(true)
+  const row = screen.findIndex((r) => r.startsWith(' ● '))
   expect(t.cell(row, [...(screen[row] as string)].indexOf('●')).fg).toBe('#FF4D2E')
   // Answer keys count only once the card has been on screen 400 ms.
   await new Promise((resolve) => setTimeout(resolve, 500))
@@ -148,7 +148,7 @@ test('ctrl+z in a shell with job control stops the binary; fg brings it back and
 test('closing the window mid-command leaves cleanly: exit 0, the session saved and unlocked', async () => {
   const t = await start()
   t.type('!echo started; sleep 30\r')
-  await t.waitFor(/^ {4}started$/m)
+  await t.waitFor(/^.{3} {9}started /m)
   // The terminal hangs up: SIGHUP, then an error on every read and write of it.
   t.kill()
   expect(await t.exit()).toBe(0)

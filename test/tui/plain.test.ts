@@ -19,7 +19,11 @@ import { call, home, reply, scripted, stores, waitFor, withTempFolders, work } f
 withTempFolders()
 
 /** A store with no secrets to hide, on a new session of the work folder; quit after the test. */
-async function makeStore(send: Send, secrets: string[] = [], o: { contain?: boolean } = {}) {
+async function makeStore(
+  send: Send,
+  secrets: string[] = [],
+  o: { contain?: boolean; plain?: boolean } = {},
+) {
   const store = createStore({
     version: '0.1.0',
     home,
@@ -28,6 +32,7 @@ async function makeStore(send: Send, secrets: string[] = [], o: { contain?: bool
     model: 'anthropic/claude-haiku-5-5',
     sendFor: () => send,
     secrets: () => secrets,
+    ...(o.plain && { plain: true }),
     ...(o.contain && {
       contain: (sessionDir: string) => openContainment({ cwd: work, home, sessionDir }),
     }),
@@ -602,6 +607,7 @@ test('a row’s detail of more than one line is printed indented under its row',
     contain: async () =>
       ({
         sandbox: { platform: 'bwrap' },
+        remembered: () => ({ hosts: [], commands: [], writes: [], reads: [], folders: [] }),
         folder: {},
         folders: () => [],
         close: async () => {},
@@ -926,11 +932,11 @@ test('an Auto entry prints as its lines, in plain mode too', () => {
       title: 'write /etc/x',
       lines: [
         'It is outside this folder and the folders you added.',
-        'shift+tab for Ask and it will ask',
+        '/allow or ctrl+t to allow it',
       ],
     }),
   ).toBe(
-    '▲ auto refused · write /etc/x\n  It is outside this folder and the folders you added.\n  shift+tab for Ask and it will ask',
+    '▲ auto refused · write /etc/x\n  It is outside this folder and the folders you added.\n  /allow or ctrl+t to allow it',
   )
 })
 
@@ -981,6 +987,49 @@ test('at a terminal plain mode prints the card and takes a typed y or n', async 
   plain.input.write('y\n')
   await waitFor(store, (s) => s.status.full)
   expect(plain.out()).toContain('Answered: confirm: Turn on Full access?: yes')
+  plain.input.end()
+  await plain.done
+})
+
+test('plain mode lists what Auto refused by number, prints the card and takes a typed answer', async () => {
+  const store = await makeStore(scripted([[reply('told')]]).send, [], {
+    contain: true,
+    plain: true,
+  })
+  const plain = plainOn(store, true)
+  await waitFor(store, (s) => s.header.sandbox !== 'starting')
+  if (store.get().header.sandbox !== 'on') return
+  store.setMode('auto', 'local')
+  const refuse = (id: string, target: string) =>
+    store.asker.ask(
+      {
+        id,
+        kind: 'write_outside',
+        title: 'Write a file outside the project.',
+        target,
+        sources: [],
+        options: ['once', 'no'],
+        later: { sources: () => [], now: () => 'same' },
+      },
+      new AbortController().signal,
+    )
+  expect(await refuse('a', '/etc/a')).toBe('no')
+  expect(await refuse('b', '/etc/b')).toBe('no')
+  plain.input.write('/allow\n')
+  await waitFor(store, (s) => s.picker)
+  expect(plain.out()).toContain(
+    'What Auto refused\n1. write /etc/b (It is outside this folder and the folders you added.)\n2. write /etc/a',
+  )
+  plain.input.write('2\n')
+  await waitFor(store, (s) => s.card)
+  expect(plain.out()).toContain(
+    'Needs you: write: Write a file outside the project.\nfile  /etc/a\nAnswer y (once) or n (no); or n and what to do instead: ',
+  )
+  await pastCardWait()
+  plain.input.write('y\n')
+  await waitFor(store, (s) => !s.busy && s.items.some((i) => i.kind === 'text'))
+  expect(plain.out()).toContain('you: I allow this, this one time: write /etc/a')
+  expect(await refuse('a', '/etc/a')).toBe('no')
   plain.input.end()
   await plain.done
 })

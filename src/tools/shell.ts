@@ -123,6 +123,12 @@ const WAIT = z
   .optional()
   .describe(`Seconds to wait; ${WAIT_DEFAULT} when left out, ${WAIT_MAX} at most.`)
 
+/** How a job's command ended: its exit code, or the signal that ended it. */
+export interface JobEnd {
+  code: number | null
+  signal: NodeJS.Signals | null
+}
+
 interface Job {
   number: number
   command: string
@@ -131,8 +137,8 @@ interface Job {
   log: string
   /** How much of the log the model has seen. */
   offset: number
-  end?: { code: number | null; signal: NodeJS.Signals | null }
-  ended: Promise<void>
+  end?: JobEnd
+  ended: Promise<JobEnd>
   /** Whether a result has said it ended. */
   reported: boolean
   /** Its process group was seen gone: never signalled again, since the pid may be reused. */
@@ -211,6 +217,25 @@ const signalGroup = (pgid: number, signal: NodeJS.Signals) => {
   } catch {
     // The group is already gone.
   }
+}
+
+/**
+ * Stops a job a turn left running, its whole group: SIGTERM (SIGKILL in the sandbox), then SIGKILL for what is left
+ * after a grace; settles once the group is seen gone. `lives` is asked again before each signal: the group may have
+ * ended meanwhile and its pid been taken.
+ */
+export async function stopLeft(
+  job: { pid: number; sandboxed: boolean },
+  lives: () => boolean,
+): Promise<void> {
+  const gone = async (ms: number, step: number) => {
+    const until = Date.now() + ms
+    while (lives() && Date.now() < until) await new Promise((r) => setTimeout(r, step))
+  }
+  if (lives()) signalGroup(job.pid, job.sandboxed ? 'SIGKILL' : 'SIGTERM')
+  await gone(CLOSE_GRACE_MS, 50)
+  if (lives()) signalGroup(job.pid, 'SIGKILL')
+  await gone(1_000, 20)
 }
 
 /** Clock ticks per second in /proc (USER_HZ, 100 on every architecture Linux gives Node). */
@@ -336,7 +361,7 @@ export function shellTools(env: ToolEnv): {
     pid: number
     command: string
     log: string
-    ended: Promise<void>
+    ended: Promise<JobEnd>
     started: number
     sandboxed: boolean
   }[]
@@ -953,7 +978,7 @@ export function shellTools(env: ToolEnv): {
               }
             }
             job.end = { code, signal: end }
-            resolve()
+            resolve(job.end)
           }),
         ),
       }

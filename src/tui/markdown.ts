@@ -4,7 +4,7 @@
 
 import { highlight } from './highlight.js'
 import { hardWrap, inert, truncate, width, wrap } from './text.js'
-import type { Tone } from './theme.js'
+import type { Ground, Tone } from './theme.js'
 
 export type Span = {
   text: string
@@ -14,6 +14,8 @@ export type Span = {
   underline?: true
   code?: true
   tone?: Tone
+  /** What it stands on; markdown sets none. */
+  ground?: Ground
 }
 export type Line = Span[]
 type Style = Omit<Span, 'text'>

@@ -99,7 +99,7 @@ export async function exportSession(o: {
     format: 'stellarator-trajectory-1',
     id: o.id,
     model: meta?.model ?? null,
-    turns: await read<Turn>('turns.jsonl'),
+    turns: (await read<Turn>('turns.jsonl')).filter((t) => t.lap === undefined),
     messages: state?.messages ?? [],
     events: await read<unknown>('events.jsonl'),
   })

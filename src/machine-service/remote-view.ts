@@ -159,9 +159,12 @@ function wireCard(card: CardRequest & { kind: Card['kind'] }, id: string): Card 
   }
 }
 
-/** A card a device may see and answer: not the store's own question, which only a key here answers. */
+/** A card a device may see: not the store's own question. */
+const shownCard = (card: CardRequest): (CardRequest & { kind: Card['kind'] }) | null =>
+  card.kind !== 'confirm' ? (card as CardRequest & { kind: Card['kind'] }) : null
+/** One it may answer too: not one that /allow opened, which only a key here answers. */
 const remoteCard = (card: CardRequest | null): (CardRequest & { kind: Card['kind'] }) | null =>
-  card && card.kind !== 'confirm' ? (card as CardRequest & { kind: Card['kind'] }) : null
+  card && card.kind !== 'confirm' && card.permit === undefined ? shownCard(card) : null
 
 /** An item as the protocol has it; undefined for one a view keeps to itself (`expanded`). */
 export function wireItem(item: Item): WireItem | undefined {
@@ -170,7 +173,7 @@ export function wireItem(item: Item): WireItem | undefined {
     return { kind: 'notice', tone: item.ok ? 'info' : 'warn', text: autoText(item) }
   }
   if (item.kind === 'card') {
-    const card = remoteCard(item.request)
+    const card = shownCard(item.request)
     if (!card) {
       const said = item.answer === 'no' ? 'no' : 'yes'
       return { kind: 'notice', tone: 'info', text: `${item.request.title}: ${said}` }

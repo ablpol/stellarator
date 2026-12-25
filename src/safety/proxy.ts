@@ -133,6 +133,8 @@ export async function startProxy(o: {
    * addresses of the host on this machine or its local network (outside the sandbox); empty for a public host.
    */
   allow(host: string, port: number, local: readonly string[]): Promise<boolean>
+  /** A connection to host:port that `allow` let out is open: said once it is, never for one that failed. */
+  onConnect?(host: string, port: number): void
 }): Promise<ProxyServer> {
   const token = randomBytes(24).toString('hex')
   const expected = Buffer.from(`Basic ${Buffer.from(`stellarator:${token}`).toString('base64')}`)
@@ -265,6 +267,7 @@ export async function startProxy(o: {
     if (req.destroyed) return
     const sock = await connectFirst(to.addresses, port)
     if (!sock) return fail(502, `Stellarator: could not reach ${host}.`)
+    o.onConnect?.(host, port)
     if (req.destroyed) return void sock.destroy()
     const headers = Object.fromEntries(
       Object.entries(req.headers).filter(([k]) => !k.startsWith('proxy-')),
@@ -321,6 +324,7 @@ export async function startProxy(o: {
     if (client.destroyed) return
     const up = await connectFirst(to.addresses, target.port)
     if (!up) return refuse('502 Bad Gateway', `Stellarator: could not reach ${target.host}.`)
+    o.onConnect?.(target.host, target.port)
     if (client.destroyed) return void up.destroy()
     client.write('HTTP/1.1 200 Connection Established\r\n\r\n')
     if (head.length) up.write(head)

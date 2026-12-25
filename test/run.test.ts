@@ -572,8 +572,8 @@ test('onUsage gets each model call its own tokens', async () => {
   const usages: unknown[] = []
   await turn(send, { onUsage: (u) => usages.push(u) })
   expect(usages).toEqual([
-    { inputTokens: 1000, outputTokens: 10, cost: 0.001 },
-    { inputTokens: 1001, outputTokens: 11, cost: 0.001 },
+    { inputTokens: 1000, cachedTokens: 800, outputTokens: 10, cost: 0.001 },
+    { inputTokens: 1001, cachedTokens: 800, outputTokens: 11, cost: 0.001 },
   ])
 })
 

@@ -1383,7 +1383,9 @@ export async function runLoop(spec: LoopSpec, io: LoopIo): Promise<LoopEnd> {
       // A stop's final answer takes no steer: the run is ending, so it waits for the next turn.
       if (!reason) {
         for (const text of spec.steer?.() ?? []) {
-          if (text.trim()) items = [...items, { role: 'user', content: text }]
+          if (!text.trim()) continue
+          items = [...items, { role: 'user', content: text }]
+          doom.heard()
         }
       }
     }

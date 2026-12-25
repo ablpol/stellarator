@@ -20,7 +20,7 @@ import { writeConfig } from '../src/config.js'
 import { credentialStore } from '../src/polytrope/credentials.js'
 import { ROUTES, storeId } from '../src/providers/routes.js'
 import type { TurnResult } from '../src/run.js'
-import { openPermissions } from '../src/session/permissions.js'
+import { openPermissions, storedModel } from '../src/session/permissions.js'
 import { messageStream } from './fake-anthropic.js'
 import { openTerminal } from './tui/terminal.js'
 
@@ -1181,6 +1181,30 @@ describe('saved keys and the remembered model', () => {
     expect(b.seen).toHaveLength(1)
   })
 
+  it('a model kept for the project is read before config.model, and passed over where it cannot run', async () => {
+    const b = await fake()
+    await store().saveRoute(chatId(`${b.url}/v1`), 'key-b')
+    await writeConfig(home, {
+      model: 'openai-chat/everywhere',
+      routes: { 'openai-chat': { baseUrl: `${b.url}/v1` } },
+    })
+    const project = await openPermissions(home, work)
+    const models = () => b.seen.map((r) => (JSON.parse(r.text) as Json).model)
+    await project.setModel('openai-chat/here')
+    expect((await run(P, { env: NONE })).code).toBe(0)
+    // No key for it, no such route: the one for every project.
+    for (const model of ['openai/gpt-x', 'nowhere/x']) {
+      await project.setModel(model)
+      expect((await run(P, { env: NONE })).code).toBe(0)
+    }
+    expect(models()).toEqual(['here', 'everywhere', 'everywhere'])
+    // It stands beside what else is remembered here, which is kept.
+    await project.add('hosts', 'a.example:443')
+    await project.setModel(undefined)
+    expect(project.remembered.hosts).toEqual(['a.example:443'])
+    expect(storedModel(home, work)).toBeUndefined()
+  })
+
   it('config.model whose route cannot run now falls to the default', async () => {
     const b = await fake()
     const saved = { 'openai-chat': { baseUrl: `${b.url}/v1` } }
@@ -1555,7 +1579,7 @@ describe('the first run', () => {
   }
   /** What the command wrote once it showed its interface or left. */
   const quiet = async (t: ReturnType<typeof openTerminal>) => {
-    await Promise.race([t.exit(), t.waitFor(/context [▓░]{8}/)])
+    await Promise.race([t.exit(), t.waitFor('/ commands')])
     const shown = t.raw()
     t.kill()
     await t.exit()

@@ -18,17 +18,21 @@ import { afterEach, beforeEach, describe, expect, test, vi } from 'vitest'
 import {
   type Account,
   type CommandContext,
+  cardAside,
   createStore,
   type State,
   type Store,
 } from '../../src/tui/store.js'
+import { headerLines } from '../../src/tui/view/Chrome.js'
 import { readConfig, SETUP } from '../../src/config.js'
 import { KNOWN_MODELS, shortModel } from '../../src/providers/prices.js'
 import { ROUTES, storeId } from '../../src/providers/routes.js'
 import type { Send } from '../../src/providers/shared.js'
+import type { AskRequest } from '../../src/safety/ask.js'
 import { type Containment, openContainment } from '../../src/safety/containment.js'
 import { SYSTEM_DIRS } from '../../src/safety/sandbox.js'
-import { openPermissions, type Remembered } from '../../src/session/permissions.js'
+import { addCrossings, type CrossingRecord } from '../../src/session/crossings.js'
+import { openPermissions, type Remembered, storedModel } from '../../src/session/permissions.js'
 import { listSessions, openSession, readMeta, type Session } from '../../src/session/session.js'
 import { addKey, COMMANDS, firstRun, unknownCommand } from '../../src/tui/commands.js'
 import {
@@ -129,6 +133,7 @@ test('the palette lists every command', () => {
     '/diff',
     '/rewind',
     '/fork',
+    '/race',
     '/btw',
     '/compact',
     '/budget',
@@ -138,6 +143,8 @@ test('the palette lists every command', () => {
     '/status',
     '/permissions',
     '/sandbox',
+    '/allow',
+    '/wall',
     '/add-dir',
     '/jobs',
     '/login',
@@ -227,7 +234,7 @@ test('/model alone lists the model in use after the known ones when it is not on
   const { store } = await makeStore(scripted([]).send, { model: 'openai-chat/local-model' })
   store.submit('/model')
   const picker = await waitFor(store, (s) => s.picker)
-  expect(picker.rows.at(KNOWN_MODELS.length)).toEqual({
+  expect(picker.rows.at(KNOWN_MODELS.length)).toMatchObject({
     id: 'openai-chat/local-model',
     label: 'openai-chat/local-model',
     detail: 'Another address · in use',
@@ -534,7 +541,7 @@ test('/rewind puts files and the conversation back, and the prompt into the inpu
   await writeFile(join(work, 'by-hand.txt'), 'x')
   store.submit('/rewind')
   const picker = await waitFor(store, (s) => s.picker)
-  expect(picker.rows).toEqual([
+  expect(picker.rows).toMatchObject([
     { id: 'keep', label: 'Keep everything as it is', detail: 'nothing changes' },
     { id: '1', label: 'write a file', detail: 'just now' },
   ])
@@ -1420,6 +1427,11 @@ function fakeContainment(
     addFolder: async () => {
       throw new Error('no folder is added in this test')
     },
+    async openGate(target) {
+      const entry = `${target}:443`
+      held.hosts = [...held.hosts, entry]
+      return entry
+    },
     forgotten,
     turn: () => {
       throw new Error('no turn in this test')
@@ -1551,7 +1563,7 @@ test("/model lists the account's Polytrope models first, and a budget holds on o
   store.submit('/model')
   const picker = await waitFor(store, (s) => s.picker)
   const row = picker.rows[0]
-  expect(row).toEqual({
+  expect(row).toMatchObject({
     id: 'polytrope/anthropic/claude-haiku-5.5',
     label: 'polytrope/anthropic/claude-haiku-5.5',
     detail: 'Polytrope account · $0.10 in · $0.50 out a million tokens',
@@ -1563,7 +1575,7 @@ test("/model lists the account's Polytrope models first, and a budget holds on o
   store.submit('/model')
   const again = await waitFor(store, (s) => s.picker)
   // Only the model in use is left of the account's, to go back to.
-  expect(again.rows.filter((r) => r.id.startsWith('polytrope/'))).toEqual([
+  expect(again.rows.filter((r) => r.id.startsWith('polytrope/'))).toMatchObject([
     {
       id: 'polytrope/anthropic/claude-haiku-5.5',
       label: 'polytrope/anthropic/claude-haiku-5.5',
@@ -1928,6 +1940,74 @@ test("/model groups Polytrope's models, Anthropic's, the one in use, then this f
   )
 })
 
+test('/model: ctrl+d keeps a model for this project, its own choice again takes it back, and enter wins over it', async () => {
+  const { send } = scripted([])
+  const { store } = await makeStore(send, {
+    model: 'anthropic/claude-haiku-5-5',
+    sendFor: () => send,
+    routes: wayRoutes({ stored: { anthropic: SENTINEL } }).routes,
+    accountModels: async () => [GATEWAY],
+  })
+  const list = async () => {
+    store.submit('/model')
+    return waitFor(store, (s) => s.picker?.kind === 'model' && s.picker)
+  }
+  const said = (text: string) => waitFor(store, (s) => textsOf(s).at(-1) === text)
+  const id = 'polytrope/anthropic/claude-haiku-5.5'
+  expect((await list()).keys?.map((k) => k.key)).toEqual(['t', 'd'])
+  store.pick(id, undefined, 'd')
+  await said(`New sessions in this project start with ${id}.`)
+  expect(store.get().status.model).toBe(id)
+  expect(storedModel(home, work)).toBe(id)
+  // Of this project alone: nothing is kept for the others.
+  expect(readConfig(home).model).toBeUndefined()
+  const row = (await list()).rows.find((r) => r.id === id)
+  expect(row?.cells?.columns.at(-1)).toBe('project default · current')
+  store.pick(id, undefined, 'd')
+  await said('This project has no default model of its own now.')
+  expect(storedModel(home, work)).toBeUndefined()
+  await list()
+  store.pick(id, undefined, 'd')
+  await said(`New sessions in this project start with ${id}.`)
+  // Enter is "next time too": what was kept for the project alone does not come back over it.
+  await list()
+  store.pick('anthropic/claude-haiku-5-5')
+  await said('This project has no default model of its own now.')
+  expect([storedModel(home, work), readConfig(home).model]).toEqual([
+    undefined,
+    'anthropic/claude-haiku-5-5',
+  ])
+})
+
+test('/model notes say only what a price or a name shows', async () => {
+  const priced = (id: string, i: number | null, out: number | null) => ({
+    id,
+    name: id,
+    pricing: { promptPerMillion: i, completionPerMillion: out },
+  })
+  const { store } = await makeStore(scripted([]).send, {
+    routes: wayRoutes().routes,
+    accountModels: async () => [
+      priced('a/dear', 3, 15),
+      priced('b/cheap', 0.07, 0.28),
+      priced('c/unknown', null, null),
+      priced('d/nothing', 0, 0),
+      priced('e/small:free', 0, 0),
+      priced('openrouter/auto', null, null),
+    ],
+  })
+  store.submit('/model')
+  const { rows } = await waitFor(store, (s) => s.picker)
+  expect(rows.slice(0, 6).map((r) => r.cells?.columns.at(-1))).toEqual([
+    'Polytrope account',
+    'cheapest paid · Polytrope account',
+    'Polytrope account',
+    'free, may be busy · Polytrope account',
+    'free, may be busy · Polytrope account',
+    'picks per task · Polytrope account',
+  ])
+})
+
 test('/model reads every route’s key at once: a locked keychain is waited for once, not once a route', async () => {
   let open = 0
   let most = 0
@@ -1977,7 +2057,7 @@ test('/model says what to set for a provider it cannot reach: Polytrope sign-in,
     'gemini',
     'openai-chat',
   ])
-  expect(picker.rows.at(-1)).toEqual({
+  expect(picker.rows.at(-1)).toMatchObject({
     id: 'anthropic/claude-haiku-5-5',
     label: 'anthropic/claude-haiku-5-5',
     detail: 'Anthropic · in use',
@@ -3807,7 +3887,7 @@ describe('/permissions and /add-dir', () => {
     store.submit('/permissions auto')
     await waitFor(store, (s) => s.status.mode === 'auto')
     expect(notices(store.get()).at(-1)).toBe(
-      '  What would leave the sandbox is refused and shown. shift+tab for Ask.',
+      '  What would leave the sandbox is refused; /allow permits it. shift+tab for Ask.',
     )
     store.submit('/permissions ask')
     await waitFor(store, (s) => s.status.mode === 'ask')
@@ -3920,6 +4000,333 @@ describe('/permissions and /add-dir', () => {
     await pickRow(back, 'This folder')
     await waitFor(back, (s) => !s.folder.trusted)
     expect(set).toHaveBeenCalledWith(false)
+  })
+
+  describe('/wall', () => {
+    const record = (over: Partial<CrossingRecord>): CrossingRecord => ({
+      at: Date.now(),
+      to: 'registry.npmjs.org',
+      kind: 'host',
+      open: true,
+      how: 'standing',
+      command: 'pnpm install',
+      session: 's',
+      ...over,
+    })
+    const gates = async (store: Store) => {
+      const picker = await open(store, '/wall')
+      return picker.rows.map((r) => [r.label, r.detail])
+    }
+
+    test('lists the hosts opened here and those reached or refused, each with its use', async () => {
+      await addCrossings(home, work, [
+        record({}),
+        record({ to: 'pypi.org', command: 'pip install zod-to' }),
+        record({ to: 'api.example.com', how: 'always', command: 'curl api.example.com' }),
+        record({ to: 'evil.example', open: false, how: 'no', command: 'curl evil.example' }),
+        record({ to: 'once.example', how: 'once', command: 'curl once.example' }),
+        record({ to: 'outside the sandbox', kind: 'command', how: 'once', command: 'git push' }),
+      ])
+      const store = await viewOn(
+        fakeContainment(
+          { platform: 'bwrap' },
+          { hosts: ['api.example.com:443', 'old.example:8443'] },
+        ),
+      )
+      expect(await gates(store)).toEqual([
+        [
+          'api.example.com',
+          expect.stringMatching(/^today \d\d:\d\d · 1 crossing · curl api\.example\.com$/),
+        ],
+        ['old.example:8443', 'always · 0 crossings · not used yet'],
+        // Every registry is one gate, open from the start; its last crossing names the one reached.
+        ['package registries', 'always open · 2 crossings · pip install zod-to · pypi.org'],
+        ['once.example', 'asks each time · 1 crossing · curl once.example'],
+        ['evil.example', 'refused once · 0 crossings · curl evil.example'],
+      ])
+      const picker = store.get().picker
+      expect(picker?.screen).toBe('wall')
+      expect(picker?.foot?.join('\n')).toContain('1 command went outside the sandbox')
+      // Only an open gate has its line through the wall; a refused one ends at it.
+      expect(picker?.rows.map((r) => [!!r.cells?.crossed, !!r.cells?.shut])).toEqual([
+        [true, false],
+        [true, false],
+        [true, false],
+        [false, false],
+        [false, true],
+      ])
+      expect(store.get().gates).toEqual(['api.example.com:443', 'old.example:8443'])
+    })
+
+    test('the header counts the gates /wall lists open, in every mode', async () => {
+      const wallOf = async (hosts: string[], o: Parameters<typeof viewOn>[1], go?: string) => {
+        const store = await viewOn(fakeContainment({ platform: 'bwrap' }, { hosts }), o)
+        if (go) store.submit(go)
+        const picker = await open(store, '/wall')
+        const header = headerLines(store.get(), 112)
+          .map((line) => line.map((span) => span.text).join(''))
+          .find((line) => /^.* wall {2}/.test(line))
+        return {
+          header: header?.match(/ wall {2}([\w ]*\w)/)?.[1],
+          title: picker.title,
+          open: picker.rows.filter((r) => r.cells?.crossed).length,
+        }
+      }
+      const asks = 'Gates: the hosts commands in this project reach without asking'
+      expect(await wallOf([], {})).toEqual({ header: '1 gate open', title: asks, open: 1 })
+      // The same host with an address of its own is one gate.
+      const two = ['api.example.com:443', 'api.example.com:443 (local 10.0.0.2)', 'b.example:80']
+      expect(await wallOf(two, {})).toEqual({ header: '3 gates open', title: asks, open: 3 })
+      // A registry opened by hand is in the registries' gate already; one of this name on the own network is not.
+      expect(await wallOf(['pypi.org:443'], {})).toMatchObject({ header: '1 gate open', open: 1 })
+      const mirror = await wallOf(['pypi.org:443 (local 10.0.0.2)'], {})
+      expect(mirror).toMatchObject({ header: '2 gates open', open: 2 })
+      expect(await wallOf(two, { mode: 'auto' })).toEqual({
+        header: 'any site',
+        title: 'Gates: in Auto, any site is reached without asking',
+        open: 3,
+      })
+      // A plan reaches only what is open already, whatever the mode.
+      expect(await wallOf(two, { mode: 'auto' }, '/plan')).toEqual({
+        header: '3 gates open',
+        title: asks,
+        open: 3,
+      })
+      expect(await wallOf(two, { mode: 'full' })).toEqual({
+        header: 'down',
+        title: 'Gates: the wall is down, every host is reached without one',
+        open: 0,
+      })
+    })
+
+    test('ctrl+x closes the chosen one, which asks again; ctrl+n opens the host typed', async () => {
+      const fake = fakeContainment({ platform: 'bwrap' }, { hosts: ['api.example.com:443'] })
+      const store = await viewOn(fake)
+      await open(store, '/wall')
+      store.pick('api.example.com', undefined, 'x')
+      expect(await lastNotice(store, 1)).toBe(
+        'Closed the gate to api.example.com; it asks again next time.',
+      )
+      expect(fake.forgotten).toEqual([['hosts', 'api.example.com:443']])
+      await waitFor(store, (s) => s.picker?.rows[0]?.label === 'package registries')
+      expect(store.get().gates).toEqual([])
+      // No gate of the person's own to close: that key is not offered.
+      expect(store.get().picker?.keys?.map((k) => k.key)).toEqual(['n'])
+      store.pick('package registries', undefined, 'n')
+      await waitFor(store, (s) => s.picker?.input === 'plain')
+      store.pick('input', 'docs.example.com')
+      expect(await lastNotice(store, 2)).toBe(
+        'Opened a gate to docs.example.com: commands in this project reach it without asking.',
+      )
+      await waitFor(store, (s) => s.gates.includes('docs.example.com:443') && s.picker?.keys)
+      // Opened by hand: since now, and nothing crossed.
+      expect(await gates(store)).toEqual([
+        [
+          'docs.example.com',
+          expect.stringMatching(/^today \d\d:\d\d · 0 crossings · not used yet$/),
+        ],
+        ['package registries', 'always open · 0 crossings · not used yet'],
+      ])
+      // The registries' gate is nobody's to close.
+      store.pick('package registries', undefined, 'x')
+      expect(await lastNotice(store, 3)).toBe('The package registries are always open.')
+      expect(store.get().gates).toEqual(['docs.example.com:443'])
+    })
+
+    test('over a card it opens and closes with the card still waiting, and follows its own lists', async () => {
+      const store = await viewOn(
+        fakeContainment({ platform: 'bwrap' }, { hosts: ['api.example.com:443'] }),
+      )
+      store.wallOverCard()
+      expect(store.get().picker).toBeNull()
+      const answered = vi.fn()
+      const request: AskRequest = {
+        id: 'net',
+        kind: 'network_host',
+        title: 'Let a command of this session reach new.example:443.',
+        rule: "network: this host is not in this project's list",
+        target: 'new.example:443',
+        sources: [],
+        options: ['once', 'always', 'no'],
+      }
+      void store.asker.ask(request, new AbortController().signal).then(answered)
+      const { cardSeq } = await waitFor(store, (s) => (s.card ? s : undefined))
+      // From the key on, also while the list is read, no other key finds the card.
+      const aside = () => expect(cardAside(store.get()).card).toBeNull()
+      store.wallOverCard()
+      aside()
+      const wall = await waitFor(store, (s) => !s.picker?.busy && s.picker)
+      expect(wall).toMatchObject({ screen: 'wall', over: cardSeq })
+      store.pick('package registries', undefined, 'x')
+      aside()
+      await waitFor(store, (s) => s.picker?.keys && !s.picker.busy)
+      // Its own lists stand over the card too: the crossings of one gate, a new gate.
+      store.pick('api.example.com')
+      await waitFor(store, (s) => s.picker?.title.startsWith('api.example.com'))
+      expect(store.get().picker?.over).toBe(cardSeq)
+      store.pick(null)
+      aside()
+      await waitFor(store, (s) => s.picker?.keys)
+      store.pick('api.example.com', undefined, 'n')
+      await waitFor(store, (s) => s.picker?.input === 'plain')
+      expect(store.get().picker?.over).toBe(cardSeq)
+      // The very host the card asks about is opened: the card still waits for its own answer.
+      store.pick('input', 'new.example')
+      await waitFor(store, (s) => s.gates.includes('new.example:443') && s.picker?.keys)
+      expect(store.get().card?.id).toBe('net')
+      store.pick(null)
+      expect(store.get().card?.id).toBe('net')
+      expect(answered).not.toHaveBeenCalled()
+      // A list that was open when the card came is not lost to it.
+      store.expandStep()
+      expect(notices(store.get()).at(-1)).toBe(
+        "The whole card:\nHeld by network: this host is not in this project's list\nLet a command of this session reach new.example:443.\nhost  new.example:443",
+      )
+      expect(store.answer('no', undefined, cardSeq)).toBe(true)
+      await vi.waitFor(() => expect(answered).toHaveBeenCalledWith('no'))
+      store.submit('/permissions')
+      const list = await waitFor(store, (s) => s.picker)
+      store.asker.ask(request, new AbortController().signal).catch(() => {})
+      await waitFor(store, (s) => s.card)
+      store.wallOverCard()
+      expect(store.get().picker).toBe(list)
+      expect(notices(store.get()).at(-1)).toBe(
+        'A list is open under this card: answer the card first.',
+      )
+    })
+
+    test('counts the uncommitted files commands may not write, as the next command would list them', async () => {
+      const cwd = await mkdtemp(join(work, 'repo-'))
+      const git = (...args: string[]) =>
+        execFileSync('git', ['-C', cwd, '-c', 'user.name=t', '-c', 'user.email=t@t', ...args])
+      const footOf = async (store: Store) => {
+        const said = (await open(store, '/wall')).foot?.join('\n') ?? ''
+        store.pick(null)
+        return said
+      }
+      git('init', '-q', '-b', 'main')
+      await writeFile(join(cwd, 'a.txt'), 'a')
+      git('add', '.')
+      git('commit', '-q', '-m', 'x')
+      const session = await openSession({ home, cwd })
+      const store = await viewOn(fakeContainment({ platform: 'bwrap' }), { cwd, session })
+      const foot = () => footOf(store)
+      expect(await foot()).not.toContain('uncommitted')
+      // One whose name is no text cannot be held, and that is said though it is the only one.
+      const odd = Buffer.concat([Buffer.from(join(cwd, 'x')), Buffer.from([0xff])])
+      await writeFile(odd, 'mine')
+      expect(await foot()).toContain('  1 uncommitted file   not held: commands can write')
+      await rm(odd)
+      await writeFile(join(cwd, 'a.txt'), 'mine')
+      expect(await foot()).toContain('  1 uncommitted file   read-only to commands')
+      await writeFile(join(cwd, 'b.txt'), 'mine too')
+      expect(await foot()).toContain('  2 uncommitted files   read-only to commands')
+      // Another repository in its place is not trusted, so git is not asked and what was held stays held.
+      await rm(join(cwd, '.git'), { recursive: true })
+      git('init', '-q')
+      expect(await foot()).toContain('  2 uncommitted files   read-only to commands')
+      await rm(join(cwd, 'a.txt'))
+      await rm(join(cwd, 'b.txt'))
+      expect(await foot()).toMatch(/your uncommitted files {3}not held: /)
+      // Outside git nothing is held, so nothing is said.
+      const outside = await viewOn(fakeContainment({ platform: 'bwrap' }))
+      expect(await footOf(outside)).not.toContain('uncommitted')
+    })
+
+    test('with an own key it names the host the model is reached at, with Polytrope none', async () => {
+      const said = async (model: string, baseUrl?: string) => {
+        const store = await viewOn(fakeContainment({ platform: 'bwrap' }), { model, baseUrl })
+        return (await open(store, '/wall')).foot?.find((line) => line.includes('with your key'))
+      }
+      vi.stubEnv('ANTHROPIC_BASE_URL', '')
+      expect(await said('anthropic/claude-haiku-5-5')).toBe(
+        '  api.anthropic.com   the model, with your key',
+      )
+      expect(await said('openai-chat/x', 'http://localhost:8080/v1')).toBe(
+        '  localhost:8080   the model, with your key',
+      )
+      expect(await said('polytrope/auto')).toBeUndefined()
+      vi.stubEnv('ANTHROPIC_BASE_URL', 'https://proxy.example/v1')
+      expect(await said('anthropic/claude-haiku-5-5')).toContain('  proxy.example ')
+    })
+
+    test('with no sandbox it says there is no wall; up ends Full access', async () => {
+      const none = await viewOn(fakeContainment({ unavailable: 'bubblewrap is not installed' }))
+      none.submit('/wall')
+      const said = await waitFor(none, (s) =>
+        notices(s).find((line) => line.startsWith('There is no wall here')),
+      )
+      expect(said).toContain('since the sandbox cannot run: bubblewrap is not installed')
+      expect(none.get().picker).toBeNull()
+      const full = await viewOn(fakeContainment({ platform: 'bwrap' }), { mode: 'full' })
+      await waitFor(full, (s) => s.status.full)
+      expect((await open(full, '/wall')).title).toBe(
+        'Gates: the wall is down, every host is reached without one',
+      )
+      full.pick(null)
+      full.submit('/wall up')
+      await waitFor(full, (s) => !s.status.full)
+      expect(full.get().status.mode).toBe('ask')
+      full.submit('/wall up')
+      await waitFor(full, (s) => notices(s).includes('The wall is up.'))
+    })
+
+    test('/wall up during a turn in Full access counts from its end, and says so each time', async () => {
+      let end = () => {}
+      const hold = new Promise<void>((resolve) => {
+        end = resolve
+      })
+      const { store } = await makeStore(scripted([{ output: [reply('done')], hold }]).send, {
+        contain: async () => fakeContainment({ platform: 'bwrap' }),
+        mode: 'full',
+      })
+      await waitFor(store, (s) => s.status.full && s.header.sandbox === 'on')
+      store.submit('go')
+      await waitFor(store, (s) => s.status.turnFull)
+      store.submit('/wall up')
+      await waitFor(store, (s) => !s.status.full)
+      expect(notices(store.get()).at(-1)).toBe(
+        '● Ask, from the next turn. This turn stays in Full access until it ends.',
+      )
+      store.submit('/wall up')
+      await waitFor(store, (s) =>
+        notices(s).includes('The wall is back up as soon as this turn ends.'),
+      )
+      expect(store.get().status.turnFull).toBe(true)
+      expect((await open(store, '/wall')).foot?.[0]).toBe(
+        'Full access is on: nothing here is held until this turn ends.',
+      )
+      end()
+      await waitFor(store, (s) => !s.busy)
+      expect(store.get().status.turnFull).toBeNull()
+    })
+
+    test('during a turn the wall holds: Full access asked for meanwhile takes nothing down, and past 500 files it says so', async () => {
+      const { store, session } = await makeStore(
+        scripted([{ output: [reply('done')], hold: new Promise(() => {}) }]).send,
+        { contain: async () => fakeContainment({ platform: 'bwrap' }) },
+      )
+      await waitFor(store, (s) => s.header.sandbox === 'on')
+      store.submit('go')
+      await waitFor(store, (s) => s.status.turnFull === false)
+      // As the turn's last command left it: as many as are ever held, so there may be more.
+      const shell = join(session.dir, 'shell')
+      await mkdir(shell, { recursive: true })
+      const files = Array.from({ length: 500 }, (_, i) => join(work, `${i}.txt`))
+      await writeFile(join(shell, 'held.json'), JSON.stringify(files))
+      store.submit('/permissions full')
+      await waitFor(store, (s) => s.card)
+      store.answer('once')
+      await waitFor(store, (s) => s.status.full)
+      const { title, foot } = await open(store, '/wall')
+      expect(title).toBe('Gates: the hosts commands in this project reach without asking')
+      expect(foot).toContain(
+        '  500 uncommitted files   read-only to commands, edits go through the edit tool',
+      )
+      expect(foot).toContain('  any more of them   not held: commands can write')
+      store.pick(null)
+      store.interrupt()
+    })
   })
 
   describe('/add-dir', () => {

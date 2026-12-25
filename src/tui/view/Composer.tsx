@@ -1,4 +1,5 @@
-// The input and what opens over it (the palette, the @ finder, a picker), and the status line below.
+// The input and what opens over it (the palette, the @ finder, a picker), the header above it and the keys and the
+// status band below; or, in the alternate screen, a list that takes the whole window.
 // It owns the keys: each one goes through `decide` (keys.ts) and the action is carried out here.
 // The input's text lives in a ref, not React state, because Ink can deliver several keys in one
 // chunk ("hello" then Enter) before React renders again: each must see the one before.
@@ -10,29 +11,49 @@ import { useEffect, useMemo, useReducer, useRef } from 'react'
 import { clipboardImage } from '../clipboard.js'
 import { COMMANDS } from '../commands.js'
 import { type Edited, type Editor, edit, position } from '../editor.js'
-import { editDraft, stopHere } from '../external.js'
+import { editDraft, openAt, stopHere } from '../external.js'
 import { projectFiles } from '../files.js'
 import { fuzzy, type Match } from '../fuzzy.js'
-import { branchOf } from '../git.js'
+import { branchOf, type Pushed, pushKey } from '../git.js'
+import { placeOfLap, tooSmall } from '../section.js'
 import {
   AGENT_PREFIX,
   type CardRequest,
+  cardAside,
   fullNow,
   IMAGE_TYPES,
+  openGates,
   type Picker,
   type Picture,
   type State,
   type Store,
   steerable,
 } from '../store.js'
-import { hardWrap, inert, truncate, width } from '../text.js'
+import { hardWrap, inert, width } from '../text.js'
 import type { Theme } from '../theme.js'
-import { type Action, decide, type KeyPress, keysOf, typed } from './keys.js'
-import { Live, liveParts, spinnerLine } from './Live.js'
+import {
+  bandLine,
+  boxed,
+  HEADER_COLS,
+  headerLines,
+  keysLine,
+  lead,
+  placeholderOf,
+  promptCol,
+  promptLines,
+  promptWidth,
+  saidLine,
+  strandOf,
+  wallDownLines,
+} from './Chrome.js'
+import { type Action, decide, type KeyPress, keysOf, type SectionKeys, typed } from './keys.js'
+import { Live, type LiveParts, liveParts, spinnerLines } from './Live.js'
 import { fileLines, historyLines, keysLines, paletteLines, pickerLines } from './Picker.js'
-import { clip, type Frame, type Line, lineWidth, Rows, type Span, shortModel } from './Spans.js'
+import { screenLines, upward } from './Screen.js'
+import { sectionDrawing, sectionInput, sectionScreen, sectionSize } from './SectionView.js'
+import { clip, type Frame, type Line, lineWidth, Rows } from './Spans.js'
+import { framed, gridOf, textWidth, wallOf } from './wall.js'
 
-const MARGIN: Span = { text: '  ' }
 const INPUT_ROWS = 8
 const PASTE_LINES = 10
 const PASTE_CHARS = 2000
@@ -58,9 +79,10 @@ function pickerMatches(filter: string, rows: Picker['rows']): Match<Picker['rows
   return [...byLabel, ...more.map((item) => ({ item, positions: [] }))]
 }
 
-/** The input as rows: `› ` then the text, wrapped by width, at most INPUT_ROWS around the cursor. */
+/** The input as rows of its box, wrapped by width, at most INPUT_ROWS around the cursor. */
 export function inputLines(e: Editor, cols: number): { lines: Line[]; row: number; col: number } {
-  const inW = Math.max(1, cols - 3)
+  // A column is left for the cursor at a full row's end.
+  const inW = Math.max(1, cols - 1)
   const rows: string[] = []
   let row = 0
   let col = 0
@@ -86,129 +108,128 @@ export function inputLines(e: Editor, cols: number): { lines: Line[]; row: numbe
       : 0
   const lines: Line[] = []
   if (start > 0)
-    lines.push([
-      MARGIN,
-      { text: `… ${start} ${start === 1 ? 'line' : 'lines'} above`, tone: 'text3' },
-    ])
-  rows.slice(start, start + INPUT_ROWS).forEach((text, i) => {
-    lines.push([start + i === 0 ? { text: '› ' } : MARGIN, { text }])
-  })
+    lines.push([{ text: `… ${start} ${start === 1 ? 'line' : 'lines'} above`, tone: 'text3' }])
+  for (const text of rows.slice(start, start + INPUT_ROWS)) lines.push([{ text }])
   const below = rows.length - start - INPUT_ROWS
   if (below > 0)
-    lines.push([
-      MARGIN,
-      { text: `… ${below} ${below === 1 ? 'line' : 'lines'} below`, tone: 'text3' },
-    ])
-  return { lines, row: row - start + (start > 0 ? 1 : 0), col: 2 + col }
-}
-
-const meter = (pct: number) => {
-  const filled = Math.round((pct / 100) * 8)
-  return `${'▓'.repeat(filled)}${'░'.repeat(8 - filled)}`
+    lines.push([{ text: `… ${below} ${below === 1 ? 'line' : 'lines'} below`, tone: 'text3' }])
+  return { lines, row: row - start + (start > 0 ? 1 : 0), col }
 }
 
 const BRANCH_MS = 2000
+/** The window heights from which the header stands in the session: with a card, only where both fit. */
+const HEADER_FROM = 28
+const HEADER_FROM_CARD = 38
+const WALL_DOWN_FROM = 34
+/** A plan has been on screen this long before enter approves it: the enter meant for the turn does not. */
+const PLAN_WAIT_MS = 400
 
-const money = (usd: number) => `$${usd.toFixed(usd >= 1 ? 2 : 3)}`
+/** Whether the Section takes the window now: it is open, there is room, and no list of the line view's is over it. */
+export const sectionOn = (state: State, cols: number, rows: number): boolean =>
+  !!state.section?.shown &&
+  tooSmall(cols, rows) === null &&
+  (!state.picker || !!state.picker.screen || state.card !== null)
 
-/** The status line's part in plan mode. */
-const PLAN = 'plan · read-only'
-
-/**
- * `haiku-5.5 · ask · main · context ▓▓░░░░░░ 21% · $0.006 · sandbox on · esc interrupts`, with
- * `$12.30 left` after the cost on Polytrope (in the warning tone when low); parts drop
- * from the right when the terminal is too narrow, and the line never wraps. The mode is the one the running turn
- * has, else the next turn's: `full access until this turn ends` while a turn begun in Full access runs on after
- * leaving it, then `sandbox off` too, both in the warning tone. `remote on` while another device can reach the session.
- */
-
-export function statusLine(
-  state: State,
-  cols: number,
-  hint?: string | null,
-  branch?: string | null,
-): Line {
-  const { status, header } = state
-  const pct = status.contextPct === null ? null : Math.min(100, Math.max(0, status.contextPct))
-  const cost =
-    status.costUsd === null
-      ? status.budgetUsd === null
-        ? null
-        : `cost unknown of ${money(status.budgetUsd)}`
-      : status.budgetUsd === null
-        ? money(status.costUsd)
-        : `${money(status.costUsd)} of ${money(status.budgetUsd)}`
-  // A plan's meter, its credits beside it when they are its fallback, but never `$0.00 left`.
-  const plan = status.balance?.planPct !== undefined ? `plan ${status.balance.planPct}% used` : null
-  const left = status.balance?.leftUsd
-  const credits = left != null && (plan === null || left > 0) ? `${money(left)} left` : null
-  const balance = [plan, credits].filter(Boolean).join(' · ') || null
-  // A hint (press ctrl+c again) is the whole line: dropping parts from the right would drop it.
-  if (hint) return [MARGIN, { text: truncate(hint, cols - 2), tone: 'text2' }]
-  const keys = state.card
-    ? state.card.kind === 'agent'
-      ? 'esc stops following'
-      : 'esc answers no · ctrl+c interrupts'
-    : state.busy
-      ? state.queue.some(steerable)
-        ? 'enter again steers'
-        : 'esc interrupts'
-      : '/ for commands'
-  const full = fullNow(state)
-  const mode =
-    status.turnFull === true && !status.full
-      ? 'full access until this turn ends'
-      : full
-        ? 'full access'
-        : status.mode
-  const sandbox = full ? 'sandbox off' : `sandbox ${header.sandbox}`
-  /** `keep`: never dropped for room. */
-  const all: { text: string | null; keep?: true }[] = [
-    {
-      text: inert(
-        status.effort ? `${shortModel(status.model)} ${status.effort}` : shortModel(status.model),
-      ),
-    },
-    { text: header.demo ? null : mode, keep: true },
-    { text: status.plan ? PLAN : null, keep: true },
-    { text: status.remote ? 'remote on' : null, keep: true },
-    { text: branch ? inert(branch) : null },
-    { text: pct === null ? 'context –' : `context ${meter(pct)} ${Math.round(pct)}%` },
-    { text: cost },
-    { text: balance },
-    { text: status.jobs ? `${status.jobs} ${status.jobs === 1 ? 'job' : 'jobs'}` : null },
-    { text: header.demo ? 'demo' : sandbox },
-    { text: keys },
-  ]
-  const shown = all.filter((p): p is { text: string; keep?: true } => p.text !== null)
-  const room = cols - 2
-  const fits = () => width(shown.map((p) => p.text).join(' · ')) <= room
-  // The mode and plan mode are never dropped for room: parts go from the right, then the model.
-  while (shown.length > 1 && !fits()) {
-    const last = shown.at(-1)
-    if (last && !last.keep) shown.pop()
-    else if (!shown[0]?.keep) shown.shift()
-    else break
+/** What the Section's keys depend on (keys.ts). */
+function sectionKeysOf(state: State): SectionKeys | undefined {
+  const { section: s, race } = state
+  if (!s) return undefined
+  const laps = race ? (race.lines[race.picked - 1]?.laps ?? []) : s.laps
+  return {
+    laps: laps.length > 0,
+    chosen: (race ? race.at : s.at) !== null,
+    unfolded: s.unfolded && !race,
+    sectors: s.sectors.length > 0,
+    aimed: s.aim !== null,
+    open: s.rest !== null && s.open.length > 0,
+    race: race && { diff: race.diff !== null, lines: race.lines.length },
   }
-  const parts = shown.map((p) => p.text)
-  if (parts.length === 1) return [MARGIN, { text: truncate(parts[0] ?? '', room), tone: 'text3' }]
-  // Commands that run unprotected are worth the eye: the sandbox's state is then in the warning tone, and Full access.
-  const exposed = full || header.sandbox === 'off' || header.sandbox === 'unavailable'
+}
+
+/** The newest thing said since the last key, for a view that does not print it: its first line. */
+function newest(state: State, from: number): Line | null {
+  const item = state.items
+    .slice(from)
+    .findLast((i) => i.kind === 'notice' || i.kind === 'text' || i.kind === 'aside')
+  if (item?.kind === 'notice')
+    return [
+      ...(item.tone === 'needsYou' ? [{ text: '● ', tone: 'halpha' as const }] : []),
+      { text: inert(item.text).replace(/\n/g, ' '), tone: 'text2' },
+    ]
+  const text = item?.kind === 'text' ? item.markdown : item?.kind === 'aside' ? item.text : ''
+  const first = inert(text).trim().split('\n')[0]
+  return first
+    ? [
+        { text: 'ctrl+s reads it whole  ', tone: 'text3' },
+        { text: first, tone: 'text2' },
+      ]
+    : null
+}
+
+/** The keys under the prompt: what can be done now. */
+export function keysNow(state: State, note: boolean, empty: boolean): [string, string][] {
+  const { card, status } = state
+  if (card) {
+    if (note)
+      return [
+        ['enter', 'refuses with it'],
+        ['esc', 'back to the card'],
+      ]
+    if (card.kind === 'agent')
+      return [
+        ['esc', 'stops following'],
+        ['ctrl+o', 'shows it all'],
+      ]
+    return [
+      ['esc', 'answers no'],
+      ['ctrl+o', card.rule ? 'the rule that held it' : 'shows it all'],
+      ['ctrl+c', 'interrupts'],
+      ...(state.header.sandbox === 'on' ? ([['ctrl+w', 'every gate']] as [string, string][]) : []),
+    ]
+  }
+  if (state.busy)
+    return [
+      ...(state.queue.some(steerable) ? ([['enter', 'again steers']] as [string, string][]) : []),
+      ['esc', 'interrupts'],
+      // It counts from the next turn: this one keeps what it began with.
+      ...(status.full && fullNow(state)
+        ? ([['/wall up', 'the wall back after this turn']] as [string, string][])
+        : []),
+      ['/btw', 'asks aside'],
+      ['/wall', 'gates'],
+      ...(state.checks.length > 0 ? ([['ctrl+s', 'section']] as [string, string][]) : []),
+      ['?', 'keys'],
+    ]
+  if (state.planAt !== null && empty)
+    return [
+      ['enter', 'approve and run'],
+      ['ctrl+g', 'edit the plan'],
+      ['/plan', 'leave plan mode'],
+    ]
   return [
-    MARGIN,
-    ...parts.flatMap((part, i): Span[] => [
-      ...(i > 0 ? [{ text: ' · ', tone: 'text3' as const }] : []),
-      {
-        text: part,
-        tone:
-          (exposed && part === sandbox) ||
-          (full && part === mode) ||
-          (status.balance?.low && part === balance)
-            ? 'warn'
-            : 'text3',
-      },
-    ]),
+    ['/', 'commands'],
+    ...(fullNow(state) ? ([['/wall up', 'put the wall back']] as [string, string][]) : []),
+    ['esc esc', 'rewind'],
+    ...(state.header.demo
+      ? []
+      : ([['shift+tab', status.full || status.mode === 'auto' ? 'ask' : 'auto']] as [
+          string,
+          string,
+        ][])),
+    ['/plan', status.plan ? 'leave plan mode' : 'plan'],
+    ['/wall', 'gates'],
+    ...(state.checks.length > 0 ? ([['ctrl+s', 'section']] as [string, string][]) : []),
+    ['?', 'keys'],
   ]
+}
+
+/** The plan waiting to be approved, as it was written. */
+const planText = (state: State): string => {
+  const from = state.items.findLastIndex((item) => item.kind === 'user')
+  return state.items
+    .slice(from + 1)
+    .flatMap((item) => (item.kind === 'text' ? [item.markdown] : []))
+    .join('\n\n')
 }
 
 /** The `@` word under the cursor: where it starts and ends, and what follows the @. */
@@ -249,7 +270,11 @@ interface Composing {
   /** The card last seen showing, its showing's number (`State.cardSeq`), and when it was first seen. */
   card: CardRequest | null
   cardSeq: number
+  /** When it first showed: how long it is held, `/wall` over it or not. */
+  cardFrom: number
   cardSince: number
+  /** It is back from behind `/wall` (`cardAside`), not new. */
+  cardBack: boolean
   /**
    * What the person writes on the card after tab: what to do instead. In memory only; it moves to
    * the next card, or into the input, when its card is withdrawn.
@@ -281,10 +306,14 @@ interface Composing {
   files: string[] | null
   /** The hosted agents the @ finder lists above the files, at the start of the input; by how @ names each. */
   agents?: string[] | null
+  /** How many items there were at the last key: what came after is news in the Section. */
+  seen: number
   /** The running step's last lines as last read, and the step they belong to. */
   tail?: { running: State['running']; lines: string[] }
   /** The git branch for the status line, checked every few seconds; undefined until first read. */
   branch?: string | null
+  /** Whether that branch is pushed, for the key (`pushKey`) it was asked with; `asking`, git is running. */
+  pushed?: { is: Pushed | null; key: string | null; asking?: true }
   /** The finder's last search: the files it matched, in list order, and the best 50. */
   found?: {
     query: string
@@ -377,8 +406,11 @@ export function listsOf(s: Composing, state: State) {
     agentRows = agents.length
     found = [...agents, ...found].slice(0, 50)
   }
-  const picked =
+  const matched =
     state.picker && !state.picker.input ? pickerMatches(s.filter, state.picker.rows) : []
+  // The rewind reads down the line, oldest first; its first row in the store's order is still the one it opens on.
+  const down = upward(state.picker)
+  const picked = down ? [...matched].reverse() : matched
   const list = state.picker ? null : s.searching
   if (list && (s.searched?.query !== text || s.searched.list !== list)) {
     // Matches stay newest first: the best-scored old prompt is not what ctrl+r is for.
@@ -419,7 +451,8 @@ export function listsOf(s: Composing, state: State) {
         : open === 'history'
           ? searched.length
           : found.length
-  const chosen = Math.min(s.chosen, Math.max(0, count - 1))
+  const row = Math.min(s.chosen, Math.max(0, count - 1))
+  const chosen = open === 'picker' && down ? Math.max(0, count - 1 - row) : row
   return { open, palette, found, agentRows, picked, searched, count, chosen, token } as const
 }
 
@@ -432,8 +465,13 @@ export function Composer(p: {
   rows: number
   onRedraw?: () => void
   frame?: Frame
+  /** The alternate screen is on: a list that takes the window is drawn there, and only there. */
+  alt: boolean
+  /** Turns it off and on around a program that takes the terminal; given only while it is on. */
+  onAlt?: (on: boolean) => void
 }) {
-  const { store, state, theme, cols } = p
+  const { store, theme, cols } = p
+  const state = cardAside(p.state)
   const [, render] = useReducer((n: number) => n + 1, 0)
   const ref = useRef<Composing>({
     editor: { text: '', cursor: 0 },
@@ -446,8 +484,10 @@ export function Composer(p: {
     lastCtrlC: 0,
     lastInterrupt: 0,
     card: null,
-    cardSeq: 0,
+    cardSeq: -1,
+    cardFrom: 0,
     cardSince: 0,
+    cardBack: false,
     note: null,
     searching: null,
     historyAt: null,
@@ -459,14 +499,19 @@ export function Composer(p: {
     killed: '',
     cleared: null,
     files: null,
+    seen: state.items.length,
   })
   const s = ref.current
   if (s.branch === undefined) s.branch = branchOf(state.header.cwd)
+  // Never beside another branch than the one it was asked of.
+  const pushed = s.pushed?.is?.branch === s.branch ? s.pushed?.is?.words : undefined
   /** Notes when a card appeared: drawn, or met by a key that came before the drawing. */
   const seeCard = (card: CardRequest | null, seq: number, now: number) => {
     if (card === s.card) return
     s.card = card
-    s.cardSeq = seq
+    s.cardBack = card !== null && seq === s.cardSeq
+    if (!s.cardBack && card) s.cardFrom = now
+    if (card) s.cardSeq = seq
     s.cardSince = now
     // The note is the person's own words, so a card withdrawn while it is open does not take it:
     // it stays open on the card that follows, or goes into the input when none does.
@@ -490,10 +535,17 @@ export function Composer(p: {
     render()
   }, [state.draft, state.draftImages, store, s])
 
-  // A new picker starts at its first row with no filter.
+  // A new picker starts at its first row with no filter; the models, at the one in use.
   // biome-ignore lint/correctness/useExhaustiveDependencies: reset when the picker changes
   useEffect(() => {
-    s.chosen = 0
+    const { picker } = state
+    s.chosen =
+      picker?.screen === 'model'
+        ? Math.max(
+            0,
+            picker.rows.findIndex((r) => r.cells?.live !== undefined),
+          )
+        : 0
     s.filter = ''
     render()
   }, [state.picker, s])
@@ -507,16 +559,47 @@ export function Composer(p: {
     return () => clearTimeout(timer)
   }, [s.hint, s])
 
-  // A checkout in another terminal shows within BRANCH_MS; a stat of HEAD is all a check costs.
+  // A checkout, a commit or a push in another terminal shows within BRANCH_MS; a few stats are all a check costs.
+  const { cwd } = state.header
   useEffect(() => {
+    const askPushed = async () => {
+      const { branch } = s
+      const was = s.pushed?.is ?? null
+      const key = pushKey(cwd, branch ?? null, was?.branch === branch ? was?.upstream : undefined)
+      if (s.pushed?.asking || key === (s.pushed?.key ?? null)) return
+      s.pushed = { is: was, key, asking: true }
+      const is = key && branch ? await store.pushed(branch).catch(() => null) : null
+      s.pushed = { is, key }
+      if (is?.words !== was?.words || is?.branch !== was?.branch) render()
+    }
+    void askPushed()
     const timer = setInterval(() => {
-      const branch = branchOf(state.header.cwd)
-      if (branch === s.branch) return
-      s.branch = branch
-      render()
+      const branch = branchOf(cwd)
+      if (branch !== s.branch) {
+        s.branch = branch
+        render()
+      }
+      void askPushed()
     }, BRANCH_MS)
     return () => clearInterval(timer)
-  }, [state.header.cwd, s])
+  }, [cwd, s, store])
+
+  // How long a card has waited, a second at a time.
+  const waits = state.card !== null
+  useEffect(() => {
+    if (!waits) return
+    const timer = setInterval(render, 1000)
+    return () => clearInterval(timer)
+  }, [waits])
+
+  // The Section counts the seconds of what runs, one at a time, and is still while nothing does.
+  const inSection = sectionOn(state, cols, p.rows)
+  const ticks = inSection && (state.busy || !!state.race?.lines.some((l) => l.is === 'running'))
+  useEffect(() => {
+    if (!ticks) return
+    const timer = setInterval(render, 1000)
+    return () => clearInterval(timer)
+  }, [ticks])
 
   // While a step or a !command runs, its last lines are read every TAIL_MS and drawn only when they
   // changed, so a command that prints fast costs one frame a half second.
@@ -572,34 +655,80 @@ export function Composer(p: {
   useEffect(() => {
     if (on !== undefined) store.move(on)
   }, [on, store])
-  const input = inputLines(s.editor, cols)
-  const overlay: Line[] =
-    open === 'picker' && state.picker
-      ? [[], ...pickerLines(state.picker, picked, chosen, s.filter, cols)]
+  const g = gridOf(cols)
+  const wall = wallOf(state)
+  // A list that takes the window, once the alternate screen is there for it; until then nothing of it shows.
+  const screen = open === 'picker' && state.picker?.screen ? state.picker : null
+  const input = inputLines(s.editor, inSection ? sectionInput(cols) : promptWidth(cols))
+  const w = textWidth(g)
+  const listed: Line[] =
+    open === 'picker' && state.picker && !screen
+      ? pickerLines(state.picker, picked, chosen, s.filter, w)
       : open === 'keys'
-        ? // Room left for the input, the status line and a row of the live region above.
-          [[], ...keysLines(cols, Math.max(3, p.rows - input.lines.length - 4))]
+        ? // Room left for the input, the rows under it and a row of the live region above.
+          keysLines(w, Math.max(3, p.rows - input.lines.length - 7))
         : open === 'palette'
-          ? [[], ...paletteLines(palette, chosen, cols)]
+          ? paletteLines(palette, chosen, w)
           : open === 'files'
-            ? [[], ...fileLines(found, chosen, cols, agentRows)]
+            ? fileLines(found, chosen, w, agentRows)
             : open === 'history'
-              ? [[], ...historyLines(searched, chosen, cols)]
+              ? historyLines(searched, chosen, w)
               : []
-  const status = statusLine(state, cols, s.hint, s.branch)
+  const strand = strandOf(state)
+  const between = () => framed([], { mark: lead(state), ...(strand && { strand }), wall }, g)
+  const box = boxed(cols, p.rows)
+  const wide =
+    cols >= HEADER_COLS &&
+    p.rows >= (state.card ? HEADER_FROM_CARD : HEADER_FROM) &&
+    listed.length === 0
+  const header = useMemo(
+    () => (wide ? headerLines(state, cols, { branch: s.branch }) : []),
+    [wide, state, cols, s.branch],
+  )
+  const empty = !s.editor.text
+  // Open in a window too small for it, the Section says so in the keys' place, and is there once it fits.
+  const small = state.section?.shown ? tooSmall(cols, p.rows) : null
+  const says = s.hint ?? small
+  const said = says ? saidLine(says, state, cols) : null
+  const band = bandLine(state, cols, { branch: s.branch, pushed, context: header.length === 0 })
+  const shown: Line[] = empty ? [[{ text: placeholderOf(state), tone: 'text3' }]] : input.lines
+  const prompt = promptLines(state, shown, cols, p.rows)
 
   const { setCursorPosition } = useCursor()
   const { suspendTerminal } = useApp()
-  // A list open over the input sits right on it, after its own blank row; else one blank row.
+  /** Hands the terminal to another program: on the main screen, as the program expects it, and back to ours after. */
+  const lend = (run: () => void | Promise<void>) =>
+    suspendTerminal(async () => {
+      p.onAlt?.(false)
+      try {
+        await run()
+      } finally {
+        p.onAlt?.(true)
+      }
+    })
+  // A list open over the input sits right on it, after its own blank row; else the header, or one blank row.
+  const over: Line[] =
+    listed.length > 0
+      ? [between(), ...listed.map((line) => framed(line, { mark: lead(state), wall }, g))]
+      : [
+          between(),
+          ...header,
+          ...(header.length > 0 ? [between()] : []),
+          // Full access stays said for as long as it lasts, where the window has the rows for it.
+          ...(header.length > 0 && state.status.full && !state.card && p.rows >= WALL_DOWN_FROM
+            ? [...wallDownLines(cols), between()]
+            : []),
+        ]
   const rows = [
-    ...(overlay.length > 0 ? overlay : [[]]),
-    ...input.lines.map((line) => clip(line, cols)),
-    clip(status, cols),
-  ]
+    ...over,
+    ...prompt,
+    ...(box ? [said ?? keysLine(keysNow(state, s.note !== null, empty), state, cols)] : []),
+    // Where there is no row for the keys, what is said for a moment takes the band's place.
+    box || !said ? band : said,
+  ].map((line) => clip(line, cols))
   // The live region above, sized in this same render from the composer's own height, so no frame
   // is drawn taller than the screen.
-  const { streaming, streamBlock, running, busy, card, queue, waiting, thinking } = state
-  const tail = s.tail?.running === running ? s.tail.lines : undefined
+  const tail = s.tail?.running === state.running ? s.tail?.lines : undefined
   const last = state.items.at(-1)
   const below = rows.length
   // The note as shown: masked, and with a key in it the cursor stays at its end, so no part of
@@ -607,55 +736,105 @@ export function Composer(p: {
   const noteText = s.note === null ? null : store.mask(s.note.text)
   const noteCursor =
     s.note === null ? 0 : noteText === s.note.text ? s.note.cursor : (noteText?.length ?? 0)
-  const parts = useMemo(
+  const held = state.card ? Math.floor((Date.now() - s.cardFrom) / 1000) : 0
+  const parts: LiveParts = useMemo(
     () =>
       liveParts(
-        { streaming, streamBlock, running, busy, card, queue, waiting, thinking, tail },
+        { ...state, tail },
         cols,
         p.rows,
         last,
         below,
         noteText === null ? null : { text: noteText, cursor: noteCursor },
+        { held: held * 1000, gates: openGates(state).gates, wall: wallOf(state) },
       ),
-    [
-      streaming,
-      streamBlock,
-      running,
-      busy,
-      card,
-      queue,
-      waiting,
-      thinking,
-      tail,
-      cols,
-      p.rows,
-      last,
-      below,
-      noteText,
-      noteCursor,
-    ],
+    [state, tail, cols, p.rows, last, below, noteText, noteCursor, held],
   )
   // The widths of the rows above the input, for the frame record (the spinner at its narrowest).
-  const above = useMemo(() => {
-    const { spinner } = parts
-    const spin = spinner ? [...(spinner.gap ? [[]] : []), spinnerLine(spinner, 0, 0, cols)] : []
-    return [...parts.stream, ...spin, ...parts.tail, ...parts.after].map(lineWidth)
-  }, [parts, cols])
-  const spinRows = parts.spinner ? (parts.spinner.gap ? 2 : 1) : 0
+  const { spinner } = parts
+  const spinRows = spinner
+    ? [...(spinner.gap ? [[]] : []), ...spinnerLines(spinner, 0, 0, cols)]
+    : []
+  const above = [...parts.stream, ...spinRows, ...parts.after]
   const cursor = parts.noteAt
     ? {
         x: Math.min(parts.noteAt.col, cols - 1),
-        y: parts.stream.length + spinRows + parts.tail.length + parts.noteAt.row,
+        y: parts.stream.length + spinRows.length + parts.noteAt.row,
       }
     : {
-        x: Math.min(input.col, cols - 1),
-        y: above.length + (overlay.length || 1) + input.row,
+        x: Math.min(promptCol(cols) + input.col, cols - 1),
+        y: above.length + over.length + (box ? 1 : 0) + input.row,
       }
+  const full =
+    screen && p.alt
+      ? screenLines({
+          picker: screen,
+          matches: picked,
+          chosen,
+          filter: s.filter,
+          hint: s.hint,
+          // The card that waits behind it is still said: in the figures, the band and the red of the prompt.
+          state: p.state,
+          branch: s.branch,
+          pushed,
+          cols,
+          rows: p.rows,
+        })
+      : null
+  // The Section, in the alternate screen as those are. A lap's drawing is made again only when it changes.
+  const note =
+    noteText === null
+      ? null
+      : inputLines({ text: noteText, cursor: noteCursor }, sectionInput(cols))
+  const onSection = inSection && !screen && p.alt
+  const size = onSection ? sectionSize({ state, cols, rows: p.rows, input, note }) : null
+  const draw = size?.draw
+  // biome-ignore lint/correctness/useExhaustiveDependencies: what the drawing is made from, not the whole state
+  const drawing = useMemo(
+    () => (draw ? sectionDrawing(state, draw) : null),
+    [
+      state.section,
+      state.race,
+      state.card,
+      state.header.sandbox,
+      state.status.full,
+      state.status.turnFull,
+      state.status.plan,
+      state.status.turnPlan,
+      draw?.cols,
+      draw?.rows,
+      draw?.small,
+    ],
+  )
+  const section = size
+    ? sectionScreen({
+        state,
+        cols,
+        rows: p.rows,
+        branch: s.branch,
+        pushed,
+        input,
+        empty,
+        note,
+        listed: open === 'keys' ? [] : listed,
+        how: open === 'keys',
+        said: s.hint ? [{ text: s.hint, tone: 'text2' }] : newest(state, s.seen),
+        held: held * 1000,
+        now: Date.now(),
+        drawing,
+      })
+    : null
+  const whole = full ?? section
+  if (whole) {
+    cursor.x = Math.min(whole.col, cols - 1)
+    cursor.y = whole.row
+  }
   setCursorPosition(cursor)
   if (p.frame) {
-    p.frame.widths = [...above, ...rows.map(lineWidth)]
+    // The alternate screen is not rewrapped, so there is nothing to make up for there.
+    p.frame.widths = whole ? [] : [...above, ...rows].map(lineWidth)
     p.frame.row = cursor.y
-    p.frame.col = cursor.x
+    p.frame.col = whole ? 0 : cursor.x
   }
 
   const setText = (next: string, cursor = next.length) => {
@@ -694,6 +873,11 @@ export function Composer(p: {
     s.killed = ''
     s.cleared = null
     setText('')
+    // Said over an unfolded lap, it is about that lap, and says so.
+    const live = store.get()
+    const lap = live.section?.laps.find((l) => l.n === live.section?.at)
+    if (sectionOn(live, cols, p.rows) && live.section?.unfolded && lap && !/^[/!]/.test(message))
+      message = `About lap ${lap.n} (${lap.files.map((f) => f.path).join(', ')}; ${lap.was} → ${lap.open.length} open): ${message}`
     store.submit(message, images)
   }
 
@@ -706,7 +890,7 @@ export function Composer(p: {
 
   const act = (action: Action) => {
     const now = Date.now()
-    const live = store.get()
+    const live = cardAside(store.get())
     // Worked out again from the ref: keys in one chunk arrive before React renders between them.
     const { open, palette, found, picked, searched, count, chosen, token } = listsOf(s, live)
     switch (action.type) {
@@ -719,6 +903,51 @@ export function Composer(p: {
       case 'note':
         s.note = { text: '', cursor: 0 }
         break
+      case 'rewrite': {
+        const text = `Run this instead: ${live.card?.command ?? ''}`
+        s.note = { text, cursor: text.length }
+        break
+      }
+      case 'wall':
+        store.wallOverCard()
+        return
+      case 'choose':
+        store.choose(action.key, s.cardSeq)
+        return
+      case 'section': {
+        const small = tooSmall(cols, p.rows)
+        // Not opened where it could not be drawn: nothing runs for a view nobody sees.
+        if (action.action.type === 'toggle' && small && !live.section?.shown) {
+          s.hint = small
+          render()
+          return
+        }
+        store.section(action.action)
+        break
+      }
+      case 'openFile': {
+        const place = placeOfLap(live)
+        if (!place) {
+          store.notice('info', 'The file this lap changed is gone.')
+          break
+        }
+        // As with ctrl+g: the editor blocks this process, and a turn's timers with it.
+        if (live.busy) {
+          store.notice('info', 'The file opens in your editor once the agent stops; esc stops it.')
+          break
+        }
+        let wrong: string | undefined
+        lend(() => {
+          wrong = openAt(place.path, place.line, process.env, live.header.cwd)
+        }).then(
+          () => {
+            if (wrong) store.notice('warn', wrong)
+            render()
+          },
+          (error: unknown) => store.notice('warn', `The editor could not open: ${String(error)}`),
+        )
+        break
+      }
       case 'noteEdit':
         if (s.note) {
           const { text, cursor } = edit(s.note, action.key)
@@ -755,9 +984,17 @@ export function Composer(p: {
       case 'continue':
         change(edit(edit(s.editor, { type: 'backspace' }, atoms()), { type: 'newline' }, atoms()))
         break
-      case 'submit':
+      case 'submit': {
+        // A race is seen and decided in the Section, so it does not begin where that cannot be drawn.
+        const small = /^\/race\b/.test(s.editor.text) ? tooSmall(cols, p.rows) : null
+        if (small) {
+          s.hint = small
+          render()
+          return
+        }
         send(s.editor.text)
         break
+      }
       case 'steer':
         store.steerQueued()
         break
@@ -792,10 +1029,10 @@ export function Composer(p: {
         // The pastes are opened whole, to be edited; a picture stays its stand-in, which send
         // still finds. Ink hands the terminal over and draws again afterwards; the wait blocks,
         // so nothing the agent does meanwhile is drawn under the editor and lost.
-        let draft = s.editor.text
+        let draft = s.editor.text || (live.planAt === null ? '' : planText(live))
         for (const [stand, pasted] of s.pastes) draft = draft.split(stand).join(pasted)
         let got: ReturnType<typeof editDraft> = { error: '' }
-        suspendTerminal(() => {
+        lend(() => {
           got = editDraft(draft, process.env, undefined, live.header.cwd)
         }).then(
           () => {
@@ -818,7 +1055,7 @@ export function Composer(p: {
         // Ink hands the terminal back (raw mode, kitty keys and bracketed paste off, the cursor
         // shown) and takes it again on fg, drawing the screen anew.
         let stopped = true
-        suspendTerminal(async () => {
+        lend(async () => {
           stopped = await stopHere()
         }).then(
           () => {
@@ -857,6 +1094,8 @@ export function Composer(p: {
         void store.quit()
         break
       case 'expand':
+        // What it prints goes to the session's own lines.
+        if (sectionOn(live, cols, p.rows)) store.section({ type: 'toggle' })
         store.expandStep()
         break
       case 'redraw':
@@ -924,7 +1163,13 @@ export function Composer(p: {
         break
       }
       case 'move':
-        s.chosen = count === 0 ? 0 : (chosen + action.by + count) % count
+        s.chosen =
+          count === 0
+            ? 0
+            : (Math.min(s.chosen, count - 1) +
+                (open === 'picker' && upward(live.picker) ? -action.by : action.by) +
+                count) %
+              count
         break
       case 'complete':
         if (open === 'palette') {
@@ -962,6 +1207,17 @@ export function Composer(p: {
           if (text) store.pick('input', text)
         } else store.pick(picked[chosen]?.item.id ?? null)
         break
+      case 'key': {
+        const id = picked[chosen]?.item.id
+        if (id !== undefined) store.pick(id, undefined, action.key)
+        break
+      }
+      case 'mention':
+        store.pick(null)
+        return act({ type: 'edit', key: { type: 'insert', text: '@' } })
+      case 'approve':
+        store.approvePlan()
+        break
       case 'filter':
         s.filter = s.filter + action.text
         if (!live.picker?.input) s.filter = s.filter.replace(/^\//, '')
@@ -985,7 +1241,7 @@ export function Composer(p: {
   }
 
   const press = (value: string, key: KeyPress) => {
-    const live = store.get()
+    const live = cardAside(store.get())
     if (live.exited) return
     const e = s.editor
     const where = position(e)
@@ -997,23 +1253,31 @@ export function Composer(p: {
       first: where.first,
       last: where.last,
       backslash: e.text[e.cursor - 1] === '\\',
-      busy: live.busy,
+      busy: live.busy || !!live.race?.lines.some((l) => l.is === 'running'),
       queued: live.queue.some(steerable),
       queuedAny: live.queue.length > 0,
       card: live.card?.options ?? null,
       hosted: live.card?.kind === 'agent',
       confirm: live.card?.kind === 'confirm',
       cardSince: s.cardSince,
+      cardBack: s.cardBack,
       note: s.note?.text ?? null,
       open,
       field: !!live.picker?.input,
       pickerBusy: !!live.picker?.busy,
+      keys: live.picker?.keys?.map((k) => k.key) ?? [],
+      mention: live.picker?.kind === 'jobs' && !s.filter,
+      plan: live.planAt !== null && now - live.planAt >= PLAN_WAIT_MS,
       now,
       lastEscape: s.lastEscape,
       lastCtrlC: s.lastCtrlC,
       lastInterrupt: s.lastInterrupt,
       asking: live.asides > 0,
+      ...(live.card?.kind === 'confirm' && live.card.choices && { choices: live.card.choices }),
+      command: !!live.card?.command,
+      ...(sectionOn(live, cols, p.rows) && { section: sectionKeysOf(live) }),
     })
+    s.seen = live.items.length
     // Only an escape that did nothing starts the count to a second: the one that stopped a turn or
     // closed a list does not, so stopping the agent with two presses never opens rewind.
     if (key.escape) s.lastEscape = action.type === 'none' ? now : 0
@@ -1024,7 +1288,7 @@ export function Composer(p: {
   })
 
   usePaste((pasted: string) => {
-    const live = store.get()
+    const live = cardAside(store.get())
     if (live.exited) return
     if (live.card) {
       // The note is one line, so a paste into it is too; with no note open, a paste must not answer
@@ -1083,6 +1347,9 @@ export function Composer(p: {
     } else insert(clean)
   }
 
+  if (whole) return <Rows lines={whole.lines} theme={theme} />
+  // Between the alternate screen's last frame and the session's next one: nothing is drawn on either.
+  if (p.alt) return null
   return (
     <>
       <Live parts={parts} cols={cols} theme={theme} still={state.reducedMotion} />

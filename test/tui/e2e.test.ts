@@ -87,8 +87,8 @@ function start(
   return t
 }
 
-// The status line: on a narrow terminal its parts after the meter (the cost, `demo`) drop off.
-const STATUS = / · context [▓░]{8} \d+%/
+// The band at the foot of the window: the wall first, always; the parts after it drop off when narrow.
+const STATUS = /^ *(● wall up|▲ no wall · sandbox|◇ plan · |○ sandbox starting|● waiting for you)/m
 const RECEIPT = /· \d+ steps · .* in, \d+% cached · .* out · \$[\d.]+ · \d+ s/
 
 /** The interface is up and reading keys: Ink turns on bracketed paste once its input is live. */
@@ -118,7 +118,19 @@ function savedStates(): string[] {
   return found
 }
 
+/** Every window title written, in order (OSC 2). */
+const titles = (t: Terminal) =>
+  // biome-ignore lint/suspicious/noControlCharactersInRegex: the sequence is made of them.
+  [...t.raw().matchAll(/\x1b\]2;([^\x07\x1b]*)\x1b\\/g)].map((m) => m[1])
+
 const statusRows = (t: Terminal) => t.screen().filter((row) => STATUS.test(row))
+/** The input's box holds a row of exactly this text. */
+const holds = (t: Terminal, text: string) =>
+  t.screen().some((row) => /│ (.*?) *│/.exec(row)?.[1] === text)
+/** Nothing runs: the keys under the input are those of an idle one. */
+const idle = (t: Terminal) => t.screen().some((row) => /^ +\/ commands {3}/.test(row))
+/** The rows without the wall at their right, which stands where the sandbox runs. */
+const bare = (rows: string[]) => rows.map((row) => row.replace(/ *▕⣿⣿ *$/, '').trimEnd())
 const fileText = () => readFileSync(join(project, 'src/checkout/total.js'), 'utf8')
 
 /** The checkout session, from the message to its receipt. */
@@ -132,8 +144,8 @@ test('first frame: the header, the input and the status line, drawn without clea
   const t = start([], { cols: 200 })
   await started(t)
   const screen = t.screen()
-  expect(screen[0]).toMatch(/^ {2}polytrope stellarator \d+\.\d+\.\d+ · .* · demo · scripted$/)
-  expect(screen.some((row) => row.startsWith('› '))).toBe(true)
+  expect(screen[0]).toMatch(/^ ◎ {4}polytrope stellarator \d+\.\d+\.\d+ · .* · demo · scripted$/)
+  expect(screen.some((row) => row.startsWith(' ○  │ '))).toBe(true)
   expect(statusRows(t)).toHaveLength(1)
   neverCleared(t)
   expect(t.raw()).not.toContain('\x1b[?1049h')
@@ -150,17 +162,17 @@ test('with CI set the interface still draws: the view opens only on a terminal',
 const hasGit = spawnSync('git', ['--version']).status === 0
 
 test.skipIf(!hasGit)(
-  'the git branch in the status line, after the model, kept current through a checkout elsewhere',
+  'the git branch in the band, after the model, kept current through a checkout elsewhere',
   async () => {
     const t = start()
     await started(t)
     const branch = execFileSync('git', ['symbolic-ref', '--short', 'HEAD'], { cwd: project })
       .toString()
       .trim()
-    expect(statusRows(t)[0]).toMatch(new RegExp(`^ {2}\\S+ · ${branch} · context ░{8} 0% · `))
+    expect(statusRows(t)[0]).toMatch(new RegExp(` {3}demo {3}scripted {3}${branch}( |$)`))
     // Another terminal checks out a new branch: the status line follows within a few seconds.
     execFileSync('git', ['symbolic-ref', 'HEAD', 'refs/heads/feature/x'], { cwd: project })
-    await t.waitFor(() => statusRows(t).some((row) => row.includes(' · feature/x · context ')))
+    await t.waitFor(() => statusRows(t).some((row) => row.includes('   scripted   feature/x')))
     neverCleared(t)
   },
 )
@@ -169,19 +181,19 @@ test('the checkout session: four steps, the diff, the reply, the receipt, and th
   const t = start()
   await started(t)
   expect(fileText()).toContain('sum + item.price, 0)')
-  expect(statusRows(t)[0]).toMatch(/context ░{8} 0% · \$0\.000 · demo/)
+  expect(statusRows(t)[0]).toMatch(/ {3}demo {3}scripted .*\$0\.000 *$/)
   t.type('fix the failing checkout test\r')
   // The cost moves with the first call, while the turn still runs.
-  await t.waitFor(() => statusRows(t).some((row) => row.includes(' · $0.001 · ')))
+  await t.waitFor(() => statusRows(t).some((row) => row.includes(' $0.001')))
   await t.waitFor(RECEIPT, 30_000)
   // The receipt is printed as the turn ends; the status line says it is idle a frame later.
-  await t.waitFor(() => statusRows(t).some((row) => row.endsWith(' · / for commands')))
-  expect(statusRows(t)[0]).toMatch(/context [▓░]{8} \d+% · \$0\.006 · demo · \/ for commands$/)
+  await t.waitFor(() => idle(t))
+  expect(statusRows(t)[0]).toMatch(/ · 1 file changed .*\$0\.006 *$|scripted .*\$0\.006 *$/)
   const text = t.scrollback().join('\n')
-  expect(text).toMatch(/▸ bash +node --test .*exit 1/)
-  expect(text).toMatch(/▸ read +src\/checkout\/total\.js/)
-  expect(text).toMatch(/▸ edit +src\/checkout\/total\.js .*\+1 −1/)
-  expect(text).toMatch(/▸ bash +node --test .*exit 0/)
+  expect(text).toMatch(/ • +bash +node --test .*exit 1/)
+  expect(text).toMatch(/ • +read +src\/checkout\/total\.js/)
+  expect(text).toMatch(/ • +edit +src\/checkout\/total\.js .*\+1 −1/)
+  expect(text).toMatch(/ • +bash +node --test .*exit 0/)
   expect(text).toMatch(/− +return items\.reduce\(\(sum, item\) => sum \+ item\.price, 0\)/)
   expect(text).toMatch(
     /\+ +return items\.reduce\(\(sum, item\) => sum \+ item\.price \* item\.qty, 0\)/,
@@ -210,13 +222,13 @@ test('alt+p opens the model picker over the draft; after a pick the draft is sti
   const t = start()
   await started(t)
   t.type('half a thought')
-  await t.waitFor('› half a thought')
+  await t.waitFor(() => holds(t, 'half a thought'))
   t.type('\x1bp')
   // The demo holds no key, so the model in use is all the picker has.
   await t.waitFor('demo/scripted')
   t.type('\r')
   await t.waitFor('Now using demo/scripted.')
-  await t.waitFor(() => t.screen().some((row) => row.includes('› half a thought')))
+  await t.waitFor(() => holds(t, 'half a thought'))
 })
 
 test('a terminal with the kitty keyboard protocol: shift+enter starts a line, esc and ctrl+c still act, and the mode is put back', async () => {
@@ -225,8 +237,8 @@ test('a terminal with the kitty keyboard protocol: shift+enter starts a line, es
   // Asked for, and turned on with disambiguated keys only once the terminal said it speaks it.
   await t.waitFor(() => t.raw().includes('\x1b[>1u'))
   t.type('one\x1b[13;2utwo')
-  await t.waitFor(() => t.screen().some((row) => row.trimEnd() === '  two'))
-  expect(t.screen().some((row) => row.trimEnd() === '› one')).toBe(true)
+  await t.waitFor(() => holds(t, 'two'))
+  expect(holds(t, 'one')).toBe(true)
   expect(t.scrollback().join('\n')).not.toContain('You wrote')
   // esc as the protocol sends it clears the draft; ctrl+c twice leaves.
   t.type('\x1b[27u')
@@ -245,7 +257,7 @@ test('a terminal that does not answer the kitty query is left in its own mode', 
   const t = start()
   await started(t)
   t.type('x')
-  await t.waitFor('› x')
+  await t.waitFor(() => holds(t, 'x'))
   expect(t.raw()).not.toContain('\x1b[>1u')
   // Asked at the start and, with no answer once the interface had loaded, again by Ink.
   expect(t.raw().split('\x1b[?u')).toHaveLength(3)
@@ -261,11 +273,11 @@ test('a terminal that answers the kitty query only when asked first: shift+enter
   await started(t)
   await t.waitFor(() => t.raw().includes('\x1b[>1u'))
   t.type('one\x1b[13;2utwo')
-  await t.waitFor(() => t.screen().some((row) => row.trimEnd() === '  two'))
-  expect(t.screen().some((row) => row.trimEnd() === '› one')).toBe(true)
+  await t.waitFor(() => holds(t, 'two'))
+  expect(holds(t, 'one')).toBe(true)
   // ctrl+g: the editor has the terminal in its own mode, and the keys are on again after it.
   t.type('\x07')
-  await t.waitFor(() => t.screen().some((row) => row.trimEnd() === '  three'))
+  await t.waitFor(() => holds(t, 'three'))
   const edited = t.raw()
   const editor = edited.indexOf('in the editor')
   expect(edited.lastIndexOf('\x1b[<u', editor)).toBeGreaterThan(edited.indexOf('\x1b[>1u'))
@@ -315,11 +327,11 @@ for (const [name, chunks, typed, day] of [
     await started(t)
     await t.waitFor(() => t.raw().includes('\x1b[>1u'))
     t.type('x')
-    await t.waitFor(`› ${typed}x`)
-    const row = t.screen().findIndex((r) => r.trimEnd() === `› ${typed}x`)
-    expect(row).toBeGreaterThanOrEqual(0)
+    await t.waitFor(() => holds(t, `${typed}x`))
+    const row = t.screen().findIndex((r) => r.includes(`│ ${typed}x `))
+    const col = (t.screen()[row] ?? '').indexOf(`${typed}x`)
     // The background's answer still sets the colours: day's text on white, night's with none.
-    expect(t.cell(row, 2).fg).toBe(day ? '#0B0C0F' : '#EEECE6')
+    expect(t.cell(row, col).fg).toBe(day ? '#0B0C0F' : '#EEECE6')
   })
 }
 
@@ -388,15 +400,17 @@ test('the queue taken back: two queued messages, up, and the input holds both, n
   t.type('then test\r')
   await t.waitFor(/queued +then test/)
   t.type('\x1b[A')
-  await t.waitFor(() => t.screen().some((row) => /^› first fix$/.test(row.trimEnd())))
+  await t.waitFor(() => holds(t, 'first fix'))
   const screen = t.screen().map((row) => row.trimEnd())
-  expect(screen[screen.indexOf('› first fix') + 2]).toBe('  then test')
-  expect(screen.some((row) => /^ {2}(queued|steer) /.test(row))).toBe(false)
+  expect(screen[screen.findIndex((row) => row.includes('│ first fix ')) + 2]).toContain(
+    '│ then test ',
+  )
+  expect(screen.some((row) => / {2}(queued|steer) /.test(row))).toBe(false)
   // The turn ends without sending them: they are the person's to edit and send.
   await t.waitFor(RECEIPT, 20_000)
-  await t.waitFor(() => statusRows(t)[0]?.endsWith('/ for commands') ?? false)
+  await t.waitFor(() => idle(t))
   expect(t.scrollback().join('\n')).not.toMatch(/You said: first fix/)
-  expect(t.screen().some((row) => /^› first fix$/.test(row.trimEnd()))).toBe(true)
+  expect(holds(t, 'first fix')).toBe(true)
   neverCleared(t)
 })
 
@@ -424,19 +438,19 @@ for (const [key, said] of [
     await started(t)
     t.type('add a .gitignore for node\r')
     await t.waitFor('raw.githubusercontent.com:443')
-    await t.waitFor(' needs you ')
+    await t.waitFor('needs you  ')
     const screen = t.screen()
     // The box around it, both corners.
-    expect(screen.some((r) => r.includes('┌'))).toBe(true)
-    expect(screen.some((r) => r.includes('┘'))).toBe(true)
-    const row = screen.findIndex((r) => r.includes('●'))
+    expect(screen.some((r) => r.includes('╭'))).toBe(true)
+    expect(screen.some((r) => r.includes('╯'))).toBe(true)
+    const row = screen.findIndex((r) => r.startsWith(' ● '))
     expect(row).toBeGreaterThanOrEqual(0)
     const col = [...(screen[row] as string)].indexOf('●')
     expect(t.cell(row, col)).toMatchObject({ char: '●', fg: '#FF4D2E' })
     // A key the instant the card shows is taken as typing ahead, not an answer; after 400 ms it is.
     t.type(key)
     await new Promise((resolve) => setTimeout(resolve, 600))
-    expect(t.screen().join('\n')).toContain(' needs you ')
+    expect(t.screen().join('\n')).toContain('needs you  ')
     expect(t.scrollback().join('\n')).not.toContain(said)
     t.type(key)
     await t.waitFor(said)
@@ -448,8 +462,8 @@ test('tab on the card: the note is typed in the card, y and a in it answer nothi
   const t = start()
   await started(t)
   t.type('add a .gitignore for node\r')
-  await t.waitFor(' needs you ')
-  await t.waitFor('tab no, say instead')
+  await t.waitFor('needs you  ')
+  await t.waitFor(/tab {2}no, say instead/)
   await new Promise((resolve) => setTimeout(resolve, 500))
   t.type('\t')
   await t.waitFor('instead › ')
@@ -458,8 +472,8 @@ test('tab on the card: the note is typed in the card, y and a in it answer nothi
   await t.waitFor('instead › yes, any mirror')
   // esc goes back to the card, which still waits; tab again starts a fresh note.
   t.type('\x1b')
-  await t.waitFor('tab no, say instead')
-  expect(t.screen().join('\n')).toContain(' needs you ')
+  await t.waitFor(/tab {2}no, say instead/)
+  expect(t.screen().join('\n')).toContain('needs you  ')
   t.type('\t')
   await t.waitFor(() => !t.screen().join('\n').includes('yes, any mirror'))
   await t.waitFor('enter refuses and says this')
@@ -480,12 +494,16 @@ test('the bell: once when a card shows, none for a short turn, once for a turn p
   await checkout(t)
   // The checkout takes a few seconds, well under the 20 s threshold: no bell.
   expect(t.bells()).toBe(0)
+  // The title is written once, not with every frame.
+  expect(titles(t)).toEqual([expect.stringMatching(/^stellarator — \S/)])
   t.type('add a .gitignore for node\r')
-  await t.waitFor(' needs you ')
+  await t.waitFor('needs you  ')
   await t.waitFor(() => t.bells() === 1)
+  expect(titles(t).at(-1)).toMatch(/^needs you · stellarator — /)
   await new Promise((resolve) => setTimeout(resolve, 500))
   t.type('n')
   await t.waitFor('Left the .gitignore out: you said no.')
+  expect(titles(t).at(-1)).toMatch(/^stellarator — /)
   // That turn ended in under 20 s too: still the card's one bell.
   await new Promise((resolve) => setTimeout(resolve, 300))
   expect(t.bells()).toBe(1)
@@ -592,9 +610,7 @@ test('ctrl+r: fix, ctrl+r, enter puts the newest match in the input, sending not
   await t.waitFor(/› fix the failing checkout test/)
   expect(t.screen().some((row) => row.includes('add a test'))).toBe(false)
   t.type('\r')
-  await t.waitFor(() =>
-    t.screen().some((row) => /^› fix the failing checkout test$/.test(row.trimEnd())),
-  )
+  await t.waitFor(() => holds(t, 'fix the failing checkout test'))
   expect(t.screen().some((row) => row.includes('fix the cart total'))).toBe(false)
   expect(t.screen().some((row) => RECEIPT.test(row))).toBe(false)
   neverCleared(t)
@@ -604,11 +620,11 @@ test('ctrl+_ (the 0x1f byte) takes back the last edit', async () => {
   const t = start()
   await started(t)
   t.type('keep')
-  await t.waitFor(/› keep/)
+  await t.waitFor(() => holds(t, 'keep'))
   t.type(' drop')
-  await t.waitFor(/› keep drop/)
+  await t.waitFor(() => holds(t, 'keep drop'))
   t.type('\x1f')
-  await t.waitFor(() => t.screen().some((row) => /^› keep$/.test(row.trimEnd())))
+  await t.waitFor(() => holds(t, 'keep'))
   t.type('\r')
   await t.waitFor('You wrote: keep.')
 })
@@ -624,7 +640,7 @@ test('esc clears the draft and says so; up on the empty input brings it back wit
   await t.waitFor('Cleared · ↑ brings it back')
   expect(t.screen().join('\n')).not.toContain('[pasted 30 lines]')
   t.type('\x1b[A')
-  await t.waitFor(() => t.screen().some((row) => row.startsWith('› about [pasted 30 lines]')))
+  await t.waitFor(() => holds(t, 'about [pasted 30 lines]'))
   t.type('\r')
   await t.waitFor('You wrote: about line 1 of the paste.')
   const whole = JSON.stringify(lines.join('\n')).slice(1, -1)
@@ -632,24 +648,24 @@ test('esc clears the draft and says so; up on the empty input brings it back wit
 })
 
 test('a write is folded to its hunks: a gap row, numbers past it, changed words marked, files on the receipt', async () => {
-  const t = start()
+  const t = start([], { rows: 45 })
   await started(t)
   t.type('tidy the tests\r')
-  await t.waitFor(/ · 1 file \+2 −1$/m, 30_000)
-  const screen = t.screen().map((row) => row.trimEnd())
+  await t.waitFor(/1 file \+2 −1 /, 30_000)
+  const screen = bare(t.screen())
   const at = screen.findIndex((row) => row.includes('+ // The checkout'))
-  expect(screen.slice(at, at + 11)).toEqual([
-    "        1 + // The checkout's tests: run them with node --test.",
-    "        2   import assert from 'node:assert/strict'",
-    "        3   import { test } from 'node:test'",
-    "        4   import { total } from '../src/checkout/total.js'",
-    '          … 6 unchanged lines',
-    '       11     assert.equal(total([{ price: 250, qty: 1 }, { price: 100, qty: 1 }]), 350)',
-    '       12   })',
-    '       13',
-    "       13 − test('the quantity counts', () => {",
-    "       14 + test('the quantity multiplies the price', () => {",
-    '       15     assert.equal(total([{ price: 250, qty: 2 }, { price: 100, qty: 3 }]), 800)',
+  expect(screen.slice(at, at + 11).map((row) => row.slice(7))).toEqual([
+    "      1 + // The checkout's tests: run them with node --test.",
+    "      2   import assert from 'node:assert/strict'",
+    "      3   import { test } from 'node:test'",
+    "      4   import { total } from '../src/checkout/total.js'",
+    '        … 6 unchanged lines',
+    '     11     assert.equal(total([{ price: 250, qty: 1 }, { price: 100, qty: 1 }]), 350)',
+    '     12   })',
+    '     13',
+    "     13 − test('the quantity counts', () => {",
+    "     14 + test('the quantity multiplies the price', () => {",
+    '     15     assert.equal(total([{ price: 250, qty: 2 }, { price: 100, qty: 3 }]), 800)',
   ])
   // The changed words, and only they, are bold and underlined: they read without colour.
   const marked = (row: number, word: string) => {
@@ -669,9 +685,7 @@ test('a write is folded to its hunks: a gap row, numbers past it, changed words 
   }
   // A line no other line replaced marks nothing: it is the change whole.
   for (const cell of marked(at, '// The checkout')) expect(cell.underline).toBe(false)
-  expect(
-    screen.some((row) => /^ {2}scripted · 2 steps · .* · \d+ s · 1 file \+2 −1$/.test(row)),
-  ).toBe(true)
+  expect(screen.some((row) => /^ ├╴ {3}scripted · 2 steps · /.test(row))).toBe(true)
   neverCleared(t)
 })
 
@@ -681,17 +695,17 @@ test('the live tail: a running !command shows its last lines under its line, gon
   t.type('!for i in 1 2 3 4 5 6; do echo tick$i; sleep 0.4; done\r')
   // While it runs: its line, then its newest output right under it.
   await t.waitFor(() => {
-    const screen = t.screen()
-    const at = screen.findIndex((row) => /^ {2}. ! +for i in/.test(row))
-    return at >= 0 && /^ {4}tick[1-5]$/.test(screen[at + 1]?.trimEnd() ?? '')
+    const screen = bare(t.screen())
+    const at = screen.findIndex((row) => /^.{3} {3}! +for i in .* running · \d+ s$/.test(row))
+    return at >= 0 && /^.{3} {9}tick[1-5]$/.test(screen[at + 1] ?? '')
   })
-  await t.waitFor(/exit 0$/m)
-  await t.waitFor(() => t.screen().some((row) => row.startsWith('  scripted')))
+  await t.waitFor(/exit 0/)
+  await t.waitFor(() => idle(t))
   // Printed once, as the command's own output (indented six): the tail's rows (four) are gone.
-  const rows = t.scrollback().map((row) => row.trimEnd())
-  expect(rows.filter((row) => row.trim() === 'tick1')).toEqual(['      tick1'])
-  expect(rows.filter((row) => row.trim() === 'tick5')).toEqual(['      tick5'])
-  expect(rows.some((row) => /^ {2}. ! +for i in/.test(row))).toBe(false)
+  const rows = bare(t.scrollback())
+  expect(rows.filter((row) => row.endsWith(' tick1'))).toEqual([' │          tick1'])
+  expect(rows.filter((row) => row.endsWith(' tick5'))).toEqual([' │          tick5'])
+  expect(rows.some((row) => / running · \d+ s$/.test(row))).toBe(false)
   neverCleared(t)
 })
 
@@ -734,18 +748,21 @@ test('ctrl+g: an editor that changes nothing, or fails, leaves the draft and its
   await t.waitFor('[pasted 30 lines]')
   t.type('\x07')
   await t.waitFor('The editor left the draft unchanged.')
-  expect(t.screen().some((row) => row.startsWith('› about [pasted 30 lines]'))).toBe(true)
+  expect(holds(t, 'about [pasted 30 lines]')).toBe(true)
   t.kill()
   await t.exit()
   const failing = start([], { env: { EDITOR: editorScript('exit 3') } })
   await started(failing)
   failing.type('keep this')
-  await failing.waitFor(/› keep this/)
+  await failing.waitFor(() => holds(failing, 'keep this'))
   failing.type('\x07')
   // The notice names the script by its temporary path, which may be long enough to wrap it.
-  const flat = () => failing.screen().join(' ').replace(/\s+/g, ' ')
+  const flat = () =>
+    bare(failing.screen())
+      .join(' ')
+      .replace(/[│\s]+/g, ' ')
   await failing.waitFor(() => flat().includes('ended with exit 3; the draft is kept'))
-  expect(failing.screen().some((row) => row.startsWith('› keep this'))).toBe(true)
+  expect(holds(failing, 'keep this')).toBe(true)
 })
 
 test('ctrl+z: stopped in a shell with job control, its modes put back; fg draws it again and typing works', async () => {
@@ -840,7 +857,7 @@ test('/copy over ssh: the reply goes to the terminal as OSC 52, base64 only', as
   await started(t)
   t.type('hello\r')
   await t.waitFor(/You wrote: hello\./)
-  await t.waitFor(() => statusRows(t)[0]?.endsWith('/ for commands') ?? false)
+  await t.waitFor(() => idle(t))
   t.type('/copy\r')
   await t.waitFor(/Sent the last reply \(\d+ lines?\) to the terminal's clipboard/)
   const osc52 = new RegExp(
@@ -902,7 +919,7 @@ test('ctrl+o lists every step newest first; typing filters; enter prints the one
   t.type('read')
   await t.waitFor(() => t.screen().some((row) => row.includes('/read')))
   t.type('\r')
-  await t.waitFor(/▾ read +src\/checkout\/total\.js/)
+  await t.waitFor(/▾ +read +src\/checkout\/total\.js/)
   await t.waitFor(() => !t.screen().join('\n').includes('Show a step whole'))
   neverCleared(t)
 })
@@ -915,7 +932,7 @@ test('/diff after the checkout session: the count, the file, and its diff agains
   await t.waitFor(/This session changed 1 file \(\+\d+ −\d+\)\./)
   await t.waitFor('src/checkout/total.js')
   t.type('\r')
-  await t.waitFor(/▾ diff\s+src\/checkout\/total\.js/)
+  await t.waitFor(/▾ +diff\s+src\/checkout\/total\.js/)
   await t.waitFor('item.price * item.qty')
 })
 
@@ -926,7 +943,7 @@ test('rewind: esc twice opens the picker on keeping everything; the turn below p
   expect(fileText()).toContain('item.price * item.qty')
   // Both escapes in one write, as a fast double press or a key sent over ssh can arrive.
   t.type('\x1b\x1b')
-  await t.waitFor('Rewind to before')
+  await t.waitFor('move along the line')
   await t.waitFor('Keep everything as it is')
   // Enter on the row it opens on keeps everything: esc esc enter by habit loses nothing.
   t.type('\r')
@@ -937,16 +954,138 @@ test('rewind: esc twice opens the picker on keeping everything; the turn below p
   await t.waitFor('Keep everything as it is')
   t.type('\x1b[B\r')
   await t.waitFor('Rewound to before: fix the failing checkout test.')
-  await t.waitFor('Restored 1 file: src/checkout/total.js.')
+  await t.waitFor(/Restored 1 file:\s+│? *(▕⣿⣿\s+│ +)?src\/checkout\/total\.js\./)
   expect(fileText()).toContain('sum + item.price, 0)')
   // And undone: the fix is back. The rewound prompt is in the input, and esc would clear it first.
   t.type('\x15')
-  await t.waitFor(() => t.screen().some((row) => row.trimEnd() === '›'))
+  await t.waitFor(() => !t.screen().some((row) => row.includes('│ fix the failing')))
   t.type('\x1b\x1b')
   await t.waitFor('Undo the last rewind (to before: fix')
   t.type('\x1b[B\r')
   await t.waitFor('Undid the rewind to before: fix the failing checkout test.')
   expect(fileText()).toContain('item.price * item.qty')
+})
+
+test('a screen takes the whole window and gives the transcript back as it was; at rest nothing is drawn', async () => {
+  const t = start()
+  await started(t)
+  await checkout(t)
+  await t.waitFor(() => idle(t))
+  const before = t.scrollback().join('\n')
+  t.type('/rewind\r')
+  await t.waitFor('Keep everything as it is')
+  expect(t.emulator.buffer.active.type).toBe('alternate')
+  expect(t.screen().join('\n')).toContain('1  fix the failing checkout test')
+  expect(t.screen().join('\n')).not.toContain('Fixed: the total ignored quantity')
+  t.type('\x1b')
+  await t.waitFor(() => t.emulator.buffer.active.type === 'normal')
+  await t.waitFor(() => idle(t))
+  const after = t.scrollback().join('\n')
+  for (const words of ['fix the failing checkout test', 'Fixed: the total ignored quantity'])
+    expect(after.split(words)).toHaveLength(before.split(words).length)
+  // Nothing moves while nothing runs: not a byte in a second and a half.
+  await new Promise((resolve) => setTimeout(resolve, 300))
+  const written = t.raw().length
+  await new Promise((resolve) => setTimeout(resolve, 1500))
+  expect(t.raw().length).toBe(written)
+  expect(t.raw()).not.toContain('\x1b[3J')
+  // Left from inside a screen, the terminal is still given back.
+  t.type('/rewind\r')
+  await t.waitFor(() => t.emulator.buffer.active.type === 'alternate')
+  t.type('\x03')
+  await t.waitFor(/ctrl\+c again/)
+  t.type('\x03')
+  expect(await t.exit()).toBe(0)
+  expect(t.emulator.buffer.active.type).toBe('normal')
+  expect(t.scrollback().join('\n')).toContain('Resume with')
+})
+
+test('ctrl+s shows the run across, in the window alone; it is still at rest and gives the lines back', async () => {
+  const t = start([], { cols: 132, rows: 36 })
+  await started(t)
+  t.type('\x13')
+  await t.waitFor('at rest', 20_000)
+  expect(t.emulator.buffer.active.type).toBe('alternate')
+  // Every row of the window is the Section's, the band on the last but one at most.
+  expect(t.screen().slice(-2).join('\n')).toMatch(/wall up|no wall|WALL DOWN/)
+  await new Promise((resolve) => setTimeout(resolve, 500))
+  const written = t.raw().length
+  await new Promise((resolve) => setTimeout(resolve, 1500))
+  expect(t.raw().length).toBe(written)
+  t.type('fix the failing checkout test\r')
+  await t.waitFor('LAP 1', 20_000)
+  await t.waitFor(/on axis|nothing is left open/, 20_000)
+  t.type('\x1b[D')
+  await t.waitFor('unfold lap 1')
+  t.type('\r')
+  await t.waitFor('receipt')
+  expect(t.screen().join('\n')).toContain('src/checkout/total.js')
+  t.type('\x13')
+  await t.waitFor(() => t.emulator.buffer.active.type === 'normal')
+  // What was said meanwhile is there, once.
+  await t.waitFor('Fixed: the total ignored quantity')
+  expect(t.scrollback().join('\n').split('Fixed: the total ignored quantity')).toHaveLength(2)
+})
+
+test('an editor opened from the Section takes the main screen, and the Section comes back in its own', async () => {
+  // As every full-screen editor does: the alternate screen on when it opens, off when it closes.
+  const t = start([], {
+    cols: 132,
+    rows: 36,
+    env: { EDITOR: editorScript(`printf '\\033[?1049h\\033[H\\033[2Jin the editor\\033[?1049l'`) },
+  })
+  await started(t)
+  t.type('\x13')
+  // The checks have run, so nothing is at work and the editor may open.
+  await t.waitFor('Press enter alone', 20_000)
+  await t.waitFor(/enter close/)
+  const before = t.raw().length
+  t.type('\x07')
+  const back = () => t.raw().slice(before).split('in the editor')[1]
+  await t.waitFor(() => /1049l[\s\S]*1049h[\s\S]*at rest/.test(back() ?? ''))
+  expect(t.raw().slice(before).split('in the editor')[0]).toMatch(/1049l[\s\S]*1049h/)
+  expect(t.emulator.buffer.active.type).toBe('alternate')
+  t.type('\x13')
+  await t.waitFor(() => t.emulator.buffer.active.type === 'normal')
+  expect(t.scrollback().join('\n')).not.toContain('at rest')
+})
+
+/** The command itself, under pty.py. */
+function cliPid(): number {
+  const all = execFileSync('ps', ['-eo', 'pid=,args='], { encoding: 'utf8' }).split('\n')
+  const mine = all.find(
+    (l) => l.includes(`${CLI} --demo --cwd ${project}`) && !l.includes('pty.py'),
+  )
+  return Number.parseInt(mine ?? '', 10)
+}
+
+test('a crash in the Section gives the lines back: the error alone is under them', async () => {
+  const crash = `data:text/javascript,process.on('SIGUSR2',()=>{throw(new(Error)('it-broke'))})`
+  const t = start([], { cols: 132, rows: 36, env: { NODE_OPTIONS: `--import ${crash}` } })
+  await started(t)
+  t.type('\x13')
+  await t.waitFor('Press enter alone', 20_000)
+  expect(titles(t).at(-1)).toMatch(/^stellarator — /)
+  process.kill(cliPid(), 'SIGUSR2')
+  expect(await t.exit()).not.toBe(0)
+  expect(titles(t).at(-1)).toBe('')
+  expect(t.emulator.buffer.active.type).toBe('normal')
+  expect(t.raw().lastIndexOf('\x1b[?25h')).toBeGreaterThan(t.raw().lastIndexOf('\x1b[?25l'))
+  const left = t.scrollback().join('\n')
+  expect(left).toContain('it-broke')
+  expect(left).not.toMatch(/Press enter alone|aim at a sector/)
+})
+
+test('in a window too small for it, ctrl+s says what it needs and nothing opens', async () => {
+  const t = start([], { cols: 80, rows: 24 })
+  await started(t)
+  t.type('\x13')
+  await t.waitFor('The Section needs a window of 100 × 30; this one is 80 × 24.')
+  t.type('/race 2 x')
+  await t.waitFor('/race 2 x')
+  t.type('\r')
+  await t.waitFor('The Section needs a window of 100 × 30; this one is 80 × 24.')
+  expect(t.raw()).not.toContain('\x1b[?1049h')
 })
 
 test('a second process on a live session is refused, naming the first', async () => {
@@ -982,7 +1121,7 @@ test('closing the window mid-command leaves cleanly: exit 0, the session saved a
   const t = start()
   await started(t)
   t.type('!echo started; sleep 30\r')
-  await t.waitFor(/^ {4}started$/m)
+  await t.waitFor(/^.{3} {9}started /m)
   // The terminal hangs up: SIGHUP, then EIO on every read and write of it.
   t.kill()
   expect(await t.exit()).toBe(0)
@@ -1235,23 +1374,25 @@ test.skipIf(!bwrap && !required)(
         { tool: 'write', input: { path: refused, content: 'no\n' } },
       ])
       const t = await startReal(model.url)
-      await t.waitFor(/ · sandbox on · /)
+      await t.waitFor('● wall up')
       await t.waitFor(() => t.raw().includes('\x1b[?2004h'))
       t.type('go\r')
       // The first card is the write's: the command before it ran in the sandbox and asked nothing.
-      await t.waitFor(' needs you ')
+      await t.waitFor('needs you  ')
       const card = t.screen().join('\n')
-      expect(card).toMatch(/┌ needs you ─+┐/)
-      expect(card).toMatch(/│ ● write +Write a file outside the project\. +│/)
-      expect(card).toContain('y once · a always for this project · n no · tab no, say instead')
+      expect(card).toMatch(/│ needs you +held \d+:\d\d · .* │/)
+      expect(card).toMatch(/│ write {2}Write a file outside the project\. +│/)
+      expect(card).toContain(
+        ' y  once    a  always for this project    n  no    tab  no, say instead',
+      )
       expect(readFileSync(join(project, 'in.txt'), 'utf8')).toBe('inside\n')
-      expect(t.scrollback().join('\n')).toMatch(/▸ bash +echo inside > in\.txt .*exit 0/)
+      expect(t.scrollback().join('\n')).toMatch(/ • +bash +echo inside > in\.txt .*exit 0/)
       await settle()
       t.type('y')
       // Its bytes, not only its name: the file shows a moment before what is written in it.
       await t.waitFor(() => existsSync(allowed) && readFileSync(allowed, 'utf8') === 'outside\n')
       // The second write's card, answered no: nothing is written.
-      await t.waitFor(() => t.screen().join('\n').includes(' needs you '))
+      await t.waitFor(() => t.screen().join('\n').includes('needs you  '))
       await settle()
       t.type('n')
       await t.waitFor('Done.', 20_000)
@@ -1259,7 +1400,7 @@ test.skipIf(!bwrap && !required)(
       expect(JSON.stringify(model.bodies[3])).toContain(
         `The person did not allow writing ${refused}.`,
       )
-      expect(t.screen().join('\n')).not.toContain(' needs you ')
+      expect(t.screen().join('\n')).not.toContain('needs you  ')
     } finally {
       rmSync(outside, { recursive: true, force: true })
     }
@@ -1281,19 +1422,19 @@ test.skipIf(!bwrap && !required)(
       { tool: 'bash', input: { command } },
     ])
     const t = await startReal(model.url)
-    await t.waitFor(/ · sandbox on · /)
+    await t.waitFor('● wall up')
     await t.waitFor(() => t.raw().includes('\x1b[?2004h'))
     t.type('go\r')
-    await t.waitFor(' needs you ')
+    await t.waitFor('needs you  ')
     const card = t.screen().join('\n')
-    expect(card).toMatch(/│ ● network +Let a command of this session reach 127\.0\.0\.1:\d+, an/)
-    expect(card).toContain('a always for this project · n no · tab no, say instead')
-    expect(card).not.toContain('y once')
+    expect(card).toMatch(/│ network {2}Let a command of this session reach 127\.0\.0\.1:\d+, an/)
+    expect(card).toContain(' a  always for this project    n  no    tab  no, say instead')
+    expect(card).not.toContain(' y  once')
     await settle()
     // y is not offered: it answers nothing, and the card stays.
     t.type('y')
     await settle()
-    expect(t.screen().join('\n')).toContain(' needs you ')
+    expect(t.screen().join('\n')).toContain('needs you  ')
     t.type('a')
     await t.waitFor('Done.', 20_000)
     expect(JSON.stringify(model.bodies[1])).toContain('reached')
@@ -1315,9 +1456,9 @@ test.skipIf(!bwrap && !required)(
     expect(permissions().hosts).toEqual([])
     // Forgotten: the same request shows its card again.
     t.type('again\r')
-    await t.waitFor(() => t.screen().join('\n').includes(' needs you '))
+    await t.waitFor(() => t.screen().join('\n').includes('needs you  '))
     expect(t.screen().join('\n')).toMatch(
-      /│ ● network +Let a command of this session reach 127\.0\.0\.1:\d+, an/,
+      /│ network {2}Let a command of this session reach 127\.0\.0\.1:\d+, an/,
     )
     await settle()
     t.type('n')
@@ -1339,7 +1480,7 @@ test.skipIf(!bwrap && !required)(
       const target = join(outside, 'escaped.txt')
       const model = await fakeModel([{ tool: 'bash', input: { command: `echo out > ${target}` } }])
       const t = await startReal(model.url)
-      await t.waitFor(/ · sandbox on · /)
+      await t.waitFor('● wall up')
       await t.waitFor(() => t.raw().includes('\x1b[?2004h'))
       t.type('go\r')
       await t.waitFor('Done.', 20_000)
@@ -1347,7 +1488,7 @@ test.skipIf(!bwrap && !required)(
       // bubblewrap mounts everything but the project and /tmp read-only, and Seatbelt refuses the write: the
       // shell says so.
       expect(JSON.stringify(model.bodies[1])).toContain(WRITE_REFUSED)
-      expect(t.raw()).not.toContain(' needs you ')
+      expect(t.raw()).not.toContain('needs you  ')
     } finally {
       rmSync(outside, { recursive: true, force: true })
     }
@@ -1380,18 +1521,18 @@ test.skipIf(!bwrap && !required)(
       },
     ])
     const t = await startReal(model.url)
-    await t.waitFor(/ · sandbox on · /)
+    await t.waitFor('● wall up')
     await t.waitFor(() => t.raw().includes('\x1b[?2004h'))
     t.type('go\r')
-    await t.waitFor(' needs you ', 20_000)
+    await t.waitFor('needs you  ', 20_000)
     // The first command failed without touching the file, and asked nothing.
     expect(JSON.stringify(model.bodies[1])).toContain(WRITE_REFUSED)
     expect(readFileSync(file, 'utf8')).toBe(committed + mine)
     const card = t.screen().join('\n')
     if (process.env.SHOW) console.log(card)
-    expect(card).toMatch(/│ ● your files +Let this command change files that hold your uncommitted/)
+    expect(card).toMatch(/│ your files {2}Let this command change files that hold your uncommitted/)
     expect(card).toContain('src/a.py: 3 uncommitted lines.')
-    expect(card).toContain('y once · n no · tab no, say instead')
+    expect(card).toContain(' y  once    n  no    tab  no, say instead')
     expect(card).not.toContain('always')
     await settle()
     t.type('y')
@@ -1403,7 +1544,7 @@ test.skipIf(!bwrap && !required)(
     // The turn has ended once its receipt shows: /rewind waits for that.
     await t.waitFor(/ · 2 steps · /)
     t.type('/rewind\r')
-    await t.waitFor('Rewind to before')
+    await t.waitFor('move along the line')
     // The first row keeps everything; the turn is the one below it.
     t.type('\x1b[B\r')
     await t.waitFor('Rewound to before: go.')
@@ -1424,13 +1565,11 @@ test.skipIf(!bwrap && !required)(
       { tool: 'edit', input: { path: 'a.txt', old_string: 'one', new_string: 'two' } },
     ])
     const t = await startReal(model.url)
-    await t.waitFor(/ · sandbox on · /)
+    await t.waitFor('● wall up')
     await t.waitFor(() => t.raw().includes('\x1b[?2004h'))
     t.type('/plan\r')
     await t.waitFor('Plan mode: the agent investigates and proposes')
-    await t.waitFor(
-      /claude-haiku-5-5 · ask · plan · read-only · |haiku-5\.5 · ask · plan · read-only · /,
-    )
+    await t.waitFor(/◇ plan · writes sealed {3}ask {3}haiku-5\.5/)
     t.type('plan it\r')
     await t.waitFor('The plan: change one to two.', 20_000)
     const tools = (n: number) =>
@@ -1443,7 +1582,7 @@ test.skipIf(!bwrap && !required)(
     expect(existsSync(join(project, 'x'))).toBe(false)
     expect(JSON.stringify(model.bodies[2])).toMatch(/There is no tool named \\+"edit/)
     expect(readFileSync(join(project, 'a.txt'), 'utf8')).toBe('one\n')
-    expect(t.screen().join('\n')).not.toContain(' needs you ')
+    expect(t.screen().join('\n')).not.toContain('needs you  ')
     // The turn has ended once its receipt shows; /plan before that counts from the next turn.
     await t.waitFor(/ · 2 steps · /)
     t.type('/plan\r')
@@ -1555,23 +1694,23 @@ test('@scout message: the reply streams, its card offers y or n, y at once does 
   await t.waitFor(() => t.raw().includes('\x1b[?2004h'))
   t.type('@scout check the overnight run\r')
   await t.waitFor('Reply 1 from scout.')
-  await t.waitFor(' needs you ')
+  await t.waitFor('needs you  ')
   const card = t.screen().join('\n')
   expect(card).toContain('Email 1 to bob@example.com')
-  expect(card).toContain('y approve · n deny · esc stop following')
+  expect(card).toContain(' y  approve    n  deny    esc  stop following')
   expect(card).not.toContain('always')
   // Typed at once, the key was meant for what came before: it answers nothing.
   t.type('y')
   await new Promise((resolve) => setTimeout(resolve, 200))
   expect(polytrope.decided).toEqual([])
-  expect(t.screen().join('\n')).toContain(' needs you ')
+  expect(t.screen().join('\n')).toContain('needs you  ')
   await settle()
   t.type('y')
   await t.waitFor(() => polytrope.decided.includes('ap1 approve'))
   await t.waitFor(/scout · /)
   t.type('@scout once more\r')
   await t.waitFor('Reply 2 from scout.')
-  await t.waitFor(' needs you ')
+  await t.waitFor('needs you  ')
   await settle()
   t.type('\x1b')
   await t.waitFor('Stopped following scout.')

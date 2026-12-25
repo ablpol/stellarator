@@ -417,7 +417,7 @@ export async function machineCommand(argv: string[], io: MachineIo): Promise<num
         say('Removed this machine from your devices.')
       else
         say(
-          "Polytrope could not be reached, so this machine's row stays until you remove it in Polytrope › Settings › Account › Devices.",
+          "Polytrope could not be reached, so this machine's row stays until you remove it in Polytrope › Settings › Security › Devices.",
         )
     }
     await keys.remove()

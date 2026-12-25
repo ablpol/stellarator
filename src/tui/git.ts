@@ -3,6 +3,7 @@
 
 import { closeSync, constants, fstatSync, openSync, readSync, statSync } from 'node:fs'
 import { dirname, join, resolve } from 'node:path'
+import { GIT_MS, gitOn, trustedGit } from '../safety/hands.js'
 
 // A HEAD or a .git file is a line; anything bigger is not one, and is not read.
 const MAX = 4096
@@ -79,4 +80,60 @@ export function branchOf(cwd: string): string | null {
   const branch = ref ?? (/^[0-9a-f]{40,64}$/.test(text) ? `@${text.slice(0, 7)}` : null)
   cache = { head, mtimeMs, branch }
   return branch
+}
+
+/** Whether a branch's commits are on its upstream, as of the last push or fetch from here. */
+export interface Pushed {
+  branch: string
+  /** `refs/remotes/<remote>/<name>`. */
+  upstream: string
+  /** `pushed`, or `2 to push`. */
+  words: string
+}
+
+/**
+ * What changes when a commit, a push, a fetch or a change of upstream could have changed `pushOf`'s answer: the
+ * times of git's own files, so git runs only then. Null with no branch checked out.
+ */
+export function pushKey(cwd: string, branch: string | null, upstream?: string): string | null {
+  const head = headOf(cwd)
+  if (!head || !branch || branch.startsWith('@')) return null
+  const own = dirname(head)
+  // A worktree keeps its HEAD apart; the branches are in the folder all of them share.
+  const shared = resolve(own, readSmall(join(own, 'commondir'))?.trim() || '.')
+  const files = ['packed-refs', 'config', 'reftable/tables.list', `refs/heads/${branch}`]
+  if (upstream) files.push(upstream)
+  const times = files.map((file) => {
+    try {
+      return statSync(join(shared, file)).mtimeMs
+    } catch {
+      return 0
+    }
+  })
+  return [branch, upstream, ...times].join('\n')
+}
+
+/**
+ * `branch` against its upstream, from this machine's git alone: nothing is asked over the network. Null without an
+ * upstream on a remote, with one that is gone, and on a repo the guard does not trust.
+ */
+export async function pushOf(
+  cwd: string,
+  shellDir: string,
+  home: string,
+  branch: string,
+): Promise<Pushed | null> {
+  const git = await trustedGit(cwd, shellDir, home)
+  if ('off' in git) return null
+  const format = '--format=%(upstream)%00%(upstream:track,nobracket)'
+  const run = await gitOn(git.repo, cwd, ['for-each-ref', format, `refs/heads/${branch}`], {
+    timeout: GIT_MS,
+    cap: 1 << 16,
+    dirArgs: git.dirArgs,
+  })
+  const [upstream = '', track = ''] = run.out.toString().trimEnd().split('\0')
+  // One that follows a branch of this repository was sent nowhere.
+  if (run.code !== 0 || !upstream.startsWith('refs/remotes/') || track === 'gone') return null
+  const ahead = /^ahead (\d+)/.exec(track)?.[1]
+  return { branch, upstream, words: ahead ? `${ahead} to push` : 'pushed' }
 }

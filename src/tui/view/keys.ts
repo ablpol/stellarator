@@ -5,6 +5,7 @@
 import type { Key } from 'ink'
 import type { AskAnswer } from '../../safety/ask.js'
 import type { EditorKey } from '../editor.js'
+import type { SectionAction } from '../section.js'
 
 /** A key as Ink reports it; a test gives only the fields it needs. */
 export type KeyPress = Partial<Key>
@@ -24,8 +25,12 @@ export interface KeyContext {
   queuedAny: boolean
   /** The options of the card showing, or null. */
   card: readonly AskAnswer[] | null
+  /** The jobs are open with nothing typed: @ goes to the input. */
+  mention?: boolean
   /** When the card showing appeared. */
   cardSince: number
+  /** The card was behind `/wall` until then (`cardAside`): a second esc is still the wall's. */
+  cardBack?: boolean
   /** The card is a hosted agent's: no note (tab), and esc stops following, deciding nothing. */
   hosted?: boolean
   /** The card is the store's own yes or no: no note (tab). */
@@ -38,6 +43,10 @@ export interface KeyContext {
   field?: boolean
   /** The picker's handler is running: every key but ctrl+c is dropped. */
   pickerBusy?: boolean
+  /** The letters that act on the picker's chosen row with ctrl: typing there filters. */
+  keys?: readonly string[]
+  /** A plan waits to be approved. */
+  plan?: boolean
   now: number
   /** When esc and ctrl+c were last pressed; 0 for never. */
   lastEscape: number
@@ -46,6 +55,27 @@ export interface KeyContext {
   lastInterrupt: number
   /** A `/btw` is being answered: esc stops it even while no turn runs. */
   asking: boolean
+  /** The letters of a card with keys of its own. */
+  choices?: readonly string[]
+  /** The card holds a command, which e offers to change. */
+  command?: boolean
+  /** What the Section shows, while it is on the window. */
+  section?: SectionKeys
+}
+
+/** What the Section's own keys depend on. They act on an empty input with nothing open over it. */
+export interface SectionKeys {
+  /** There are laps to walk. */
+  laps: boolean
+  /** One is chosen, and unfolded. */
+  chosen: boolean
+  unfolded: boolean
+  /** Sectors to aim at, and one aimed at. */
+  sectors: boolean
+  aimed: boolean
+  /** Checks are open, as they last ran. */
+  open: boolean
+  race: null | { diff: boolean; lines: number }
 }
 
 export type Action =
@@ -70,7 +100,7 @@ export type Action =
   | { type: 'rewind' }
   /** shift+tab: between Ask and Auto. */
   | { type: 'mode' }
-  /** A command run over the input, which stays as it is: alt+p, /model. */
+  /** A command run over the input, which stays as it is: alt+p, /model; ctrl+t, /allow. */
   | { type: 'command'; name: string }
   /** The first ctrl+c with nothing to stop or clear: say how to leave. */
   | { type: 'quitHint' }
@@ -100,8 +130,23 @@ export type Action =
   | { type: 'run' }
   /** Enter or Tab in a picker. */
   | { type: 'pick' }
+  /** ctrl and one of the picker's letters. */
+  | { type: 'key'; key: string }
+  /** Enter on the empty input while a plan waits: leave plan mode and go on with it. */
+  | { type: 'approve' }
   | { type: 'filter'; text: string }
+  /** @ in the jobs, nothing typed there yet: a message to a hosted agent, begun in the input. */
+  | { type: 'mention' }
   | { type: 'unfilter' }
+  /** One of a card's own keys. */
+  | { type: 'choose'; key: string }
+  /** e on a card: the note, begun with the command to change. */
+  | { type: 'rewrite' }
+  /** ctrl+w on a card: `/wall` over it, which answers nothing. */
+  | { type: 'wall' }
+  | { type: 'section'; action: SectionAction }
+  /** o on a lap: its file in the editor, where it changed. */
+  | { type: 'openFile' }
 
 const NONE: Action = { type: 'none' }
 const SEARCH: Action = { type: 'search' }
@@ -165,11 +210,48 @@ export function keysOf(input: string, key: KeyPress): { input: string; key: KeyP
   return out
 }
 
+const LETTERS: Record<string, SectionAction> = { r: { type: 'rewind' }, c: { type: 'copy' } }
+
+/** What a key does in the Section, on an empty input with nothing open over it; null leaves it to the input. */
+function inSection(input: string, key: KeyPress, c: KeyContext, s: SectionKeys): Action | null {
+  const go = (action: SectionAction): Action => ({ type: 'section', action })
+  if (key.meta || key.ctrl) return null
+  if (key.leftArrow || key.rightArrow)
+    return s.laps ? go({ type: 'walk', by: key.leftArrow ? -1 : 1 }) : NONE
+  if (s.unfolded || s.race?.diff) {
+    if (key.upArrow || key.downArrow) return go({ type: 'scroll', by: key.upArrow ? -1 : 1 })
+    if (key.pageUp || key.pageDown) return go({ type: 'scroll', by: key.pageUp ? -10 : 10 })
+  }
+  if (s.race) {
+    if (key.escape) return go({ type: s.race.diff || s.chosen ? 'back' : 'stopRace' })
+    if (key.return && !key.shift) return go({ type: s.race.diff ? 'back' : 'keep' })
+    if (input === 'd') return go({ type: 'diff' })
+    if (input === 'w') return go({ type: 'wait' })
+    const n = Number(input)
+    return n >= 1 && n <= s.race.lines ? go({ type: 'pick', n }) : null
+  }
+  // esc steps out first; with nothing to step out of, it stops the turn or counts to the rewind, as everywhere.
+  if (key.escape) return s.chosen || (s.aimed && !c.busy) ? go({ type: 'back' }) : null
+  if (key.tab) return s.sectors ? go({ type: 'aim' }) : NONE
+  if (key.return && !key.shift) {
+    if (s.chosen) return s.unfolded ? NONE : go({ type: 'unfold' })
+    if (c.busy) return s.aimed && !c.queued ? go({ type: 'closeAll' }) : null
+    return s.open && !c.plan ? go({ type: 'closeAll' }) : null
+  }
+  if (s.chosen && input === 'o') return { type: 'openFile' }
+  const letter = s.chosen ? LETTERS[input] : undefined
+  return letter ? go(letter) : null
+}
+
 export function decide(input: string, key: KeyPress, c: KeyContext): Action {
+  // The Section and back, whatever waits in either: a card is in both.
+  if (key.ctrl && input === 's')
+    return c.open === 'picker' ? NONE : { type: 'section', action: { type: 'toggle' } }
   // shift+tab: never while a card or a list is open; a plain tab keeps its own meaning.
   if (key.tab && key.shift) return c.card || c.open ? NONE : { type: 'mode' }
   // While a card shows, every key goes to it: nothing typed can land in the input by mistake.
   if (c.card) {
+    if (key.escape && c.cardBack && c.now - c.cardSince < CARD_WAIT_MS) return NONE
     if (key.escape && c.hosted) return { type: 'interrupt', kill: false }
     if (key.escape) return c.note === null ? { type: 'answer', answer: 'no' } : { type: 'unnote' }
     if (key.ctrl && input === 'c') return { type: 'interrupt', kill: true }
@@ -198,7 +280,25 @@ export function decide(input: string, key: KeyPress, c: KeyContext): Action {
     }
     // Someone typing as the card appears has not read it: their next letters must not answer it.
     if (c.now - c.cardSince < CARD_WAIT_MS) return NONE
-    if (key.tab && c.card.includes('no') && !c.hosted && !c.confirm) return { type: 'note' }
+    if (key.ctrl && input === 'w') return { type: 'wall' }
+    if (c.section?.laps && (key.leftArrow || key.rightArrow))
+      return { type: 'section', action: { type: 'walk', by: key.leftArrow ? -1 : 1 } }
+    if (key.tab && c.card.includes('no') && !c.hosted && (!c.confirm || c.choices))
+      return { type: 'note' }
+    if (c.choices)
+      return c.choices.includes(input.toLowerCase()) && !key.ctrl && !key.meta
+        ? { type: 'choose', key: input.toLowerCase() }
+        : NONE
+    if (
+      c.section &&
+      c.command &&
+      input === 'e' &&
+      !key.ctrl &&
+      !key.meta &&
+      !c.hosted &&
+      !c.confirm
+    )
+      return { type: 'rewrite' }
     const answer = key.ctrl || key.meta ? undefined : ANSWERS[input.toLowerCase()]
     return answer && c.card.includes(answer) ? { type: 'answer', answer } : NONE
   }
@@ -211,6 +311,10 @@ export function decide(input: string, key: KeyPress, c: KeyContext): Action {
   }
   // The rest of a paste that came unbracketed must reach neither the field nor the chat input.
   if (c.open === 'picker' && c.pickerBusy) return NONE
+  if (c.section && !c.text && !c.open) {
+    const own = inSection(input, key, c, c.section)
+    if (own) return own
+  }
   if (key.escape) {
     if (c.open) return { type: 'close' }
     // A second esc while the turn stops may be the start of esc esc: it must not kill commands.
@@ -229,7 +333,9 @@ export function decide(input: string, key: KeyPress, c: KeyContext): Action {
     if (key.downArrow) return { type: 'move', by: 1 }
     if (key.return || (key.tab && !c.field)) return { type: 'pick' }
     if (key.backspace || key.delete) return { type: 'unfilter' }
+    if (key.ctrl && c.keys?.includes(input)) return { type: 'key', key: input }
     if (key.ctrl || key.meta || key.tab) return NONE
+    if (c.mention && input === '@') return { type: 'mention' }
     // A field takes one line: a paste is cut at its first break.
     const text = c.field ? (typed(input).split('\n')[0] ?? '') : typed(input).replace(/\n/g, '')
     return text ? { type: 'filter', text } : NONE
@@ -251,6 +357,7 @@ export function decide(input: string, key: KeyPress, c: KeyContext): Action {
     if (key.shift || key.meta) return { type: 'newline' }
     if (c.backslash) return { type: 'continue' }
     if (c.text.trim()) return { type: 'submit' }
+    if (c.plan && !c.busy && !c.text) return { type: 'approve' }
     return c.busy && c.queued ? { type: 'steer' } : NONE
   }
 
@@ -272,6 +379,9 @@ export function decide(input: string, key: KeyPress, c: KeyContext): Action {
         return { type: 'expand' }
       case 'l':
         return { type: 'redraw' }
+      // Only opens the card: its answer is a key of its own, once it has been on screen a moment.
+      case 't':
+        return { type: 'command', name: '/allow' }
       case 'v':
         return { type: 'pasteImage' }
       case 'j':

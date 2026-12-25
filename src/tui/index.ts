@@ -11,11 +11,13 @@ import type { Send, SendHooks } from '../providers/shared.js'
 import type { Asker } from '../safety/ask.js'
 import type { Containment } from '../safety/containment.js'
 import type { Mode } from '../safety/mode.js'
+import { tilde } from '../safety/sandbox.js'
 import { openPermissions } from '../session/permissions.js'
 import { hadSessionsBefore, type Session } from '../session/session.js'
 import type { Check, DoctorLive } from './doctor.js'
 import { sweepDrafts } from './external.js'
 import { runPlain, until } from './plain.js'
+import { tooSmall } from './section.js'
 import {
   type Account,
   type CommandContext,
@@ -54,12 +56,21 @@ export async function folderTrust(home: string, cwd: string): Promise<Trust> {
  */
 export function startQuestions(
   store: Store,
-  o: { firstRun?: boolean; pickSession?: boolean },
+  o: { firstRun?: boolean; pickSession?: boolean; section?: boolean },
 ): void {
-  const trust = o.firstRun ? store.setup().then(() => store.askTrust()) : store.askTrust()
+  const trust = (o.firstRun ? store.setup().then(() => store.askTrust()) : store.askTrust()).then(
+    () => store.askLeft(),
+  )
   if (o.pickSession) {
     void trust.then(() => {
       if (!store.get().exited) store.submit('/resume')
+    })
+  } else if (o.section) {
+    void trust.then(() => {
+      const small = tooSmall(process.stdout.columns ?? 80, process.stdout.rows ?? 24)
+      if (store.get().exited) return
+      if (small) store.notice('info', small)
+      else store.section({ type: 'toggle' })
     })
   }
 }
@@ -131,6 +142,17 @@ export function onSigint(
   return () => (store.get().busy ? store.interrupt() : void store.quit())
 }
 
+/** The terminal's alternate screen, cleared; leaving it brings back what stood before, the cursor too. */
+const ALT_ON = '\x1b[?1049h\x1b[2J\x1b[H'
+const ALT_OFF = '\x1b[?1049l'
+
+/**
+ * The window's title: the folder, and first, where a tab shows it, that a card waits. A folder's name may hold any
+ * character: those that steer a terminal or change how a line reads are left out.
+ */
+export const titleOf = (cwd: string, waits: boolean) =>
+  `${waits ? 'needs you · ' : ''}stellarator — ${tilde(cwd).replace(/[\p{Cc}\p{Cf}]/gu, '')}`
+
 export async function runInterface(o: {
   version: string
   home: string
@@ -172,6 +194,8 @@ export async function runInterface(o: {
   send?: (asker: Asker) => Send
   /** Opens on the list of this folder's sessions (`stellarator resume` with no id). */
   pickSession?: boolean
+  /** Opens in the Section (`--section`). */
+  section?: boolean
   /** Opens the first run: how to run models, a model, a theme and a mode (cli.ts says when). */
   firstRun?: boolean
   /**
@@ -180,7 +204,7 @@ export async function runInterface(o: {
    */
   terminal?: (ms?: number) => Promise<{ background: string; kittyKeys: boolean }>
   /** Opens the sandbox for a session's folder; always given (Full access decides turn by turn). */
-  contain?(sessionDir: string): Promise<Containment>
+  contain?(sessionDir: string, cwd?: string): Promise<Containment>
   /** The start folder's trust (`folderTrust`); left out in the demo, where nothing is asked. */
   trust?: Trust
   /** The mode the start asks for (cli.ts decides it). */
@@ -274,6 +298,22 @@ export async function runInterface(o: {
   // From afar nobody is asked: the folder's recorded trust stands, and cli.ts opens no first run.
   if (!o.served) startQuestions(store, o)
 
+  /** Whether the terminal's alternate screen is on; it is never left on, however this process ends. */
+  let alt = false
+  /** Ends the view. Its last frame is drawn as it ends, so in a crash it goes first, into the screen that closes. */
+  let unmount = () => {}
+  /** The window's title now; empty, as it is left, the terminal's own again. */
+  let title = ''
+  const retitle = (next: string) => {
+    if (next !== title && !gone) process.stdout.write(`\x1b]2;${next}\x1b\\`)
+    title = next
+  }
+  const leaveAlt = () => {
+    if (alt) unmount()
+    if (alt && !gone) process.stdout.write(ALT_OFF)
+    alt = false
+    retitle('')
+  }
   let code = 0
   try {
     if (o.served) {
@@ -331,8 +371,15 @@ export async function runInterface(o: {
       // ctrl+l: the live frame is erased; the composer renders again at once and Ink, holding no
       // frame, draws it whole. The scrollback above is the terminal's own and is left alone.
       let clear = () => {}
+      const onAlt = (on: boolean) => {
+        clear()
+        alt = on
+        process.stdout.write(on ? ALT_ON : ALT_OFF)
+      }
+      process.once('exit', leaveAlt)
+      retitle(titleOf(o.cwd, store.get().card !== null))
       const instance = render(
-        createElement(App, { store: view, theme, frame, onRedraw: () => clear() }),
+        createElement(App, { store: view, theme, frame, onRedraw: () => clear(), onAlt }),
         {
           exitOnCtrlC: false,
           incrementalRendering: true,
@@ -348,10 +395,12 @@ export async function runInterface(o: {
         },
       )
       clear = () => instance.clear()
+      unmount = () => instance.unmount()
       let prev = store.get()
       const stopBell = store.subscribe(() => {
         const next = store.get()
         if (ringer.change(prev, next, Date.now())) process.stdout.write('\x07')
+        retitle(titleOf(o.cwd, next.card !== null))
         prev = next
       })
       await new Promise<void>((done) => {
@@ -368,6 +417,8 @@ export async function runInterface(o: {
       process.stdout.off('resize', onResize)
     }
   } finally {
+    leaveAlt()
+    process.off('exit', leaveAlt)
     remote?.close()
     process.off('SIGTERM', leave)
     process.off('SIGHUP', hangUp)

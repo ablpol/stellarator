@@ -537,7 +537,7 @@ it('unpair removes the row, the unit and the keys, also while the switch is off 
     expect(said).toContain('Wiped its keys.\n')
     if (how === 'away') {
       expect(said).toContain(
-        "Polytrope could not be reached, so this machine's row stays until you remove it in Polytrope › Settings › Account › Devices.\n",
+        "Polytrope could not be reached, so this machine's row stays until you remove it in Polytrope › Settings › Security › Devices.\n",
       )
       expect(await rows(app)).toContain(id)
     } else {

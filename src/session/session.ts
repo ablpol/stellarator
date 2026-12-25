@@ -71,6 +71,11 @@ export interface Session {
    * turns/<n>.cwd, and a line in turns.jsonl.
    */
   beginTurn(prompt: string): Promise<number>
+  /**
+   * Marks the state as lap `lap` leaves it, between two tool calls or after a turn; the number `rewind` takes to come
+   * back to it. The conversation is then as last saved: a call whose answer the model had not seen yet is told so.
+   */
+  markLap(lap: number): Promise<number>
   /** The turns that can be rewound to (those with a kept state), oldest first. */
   turns(): Promise<Turn[]>
   /**
@@ -222,6 +227,11 @@ export interface Turn {
   at: number
   /** The first 200 characters of the prompt's first line. */
   prompt: string
+  /**
+   * Not a turn of the person's: a place marked within or after one, as a lap of the checks ended (`markLap`), which a
+   * rewind can go to as it goes to a turn.
+   */
+  lap?: number
 }
 
 export interface Meta {
@@ -1252,6 +1262,70 @@ async function load(
     return next
   }
 
+  /** Opens a turn, or with `lap` marks one of its laps: both are a state a rewind can go back to. */
+  const begin = (prompt: string, lap?: number): Promise<number> =>
+    serial(async () => {
+      // A turn on from here: the rewind before it is kept, and can no longer be undone.
+      await expire()
+      const turn: Turn = {
+        n: session.turn + 1,
+        at: Date.now(),
+        prompt: (prompt.split('\n')[0] ?? '').slice(0, 200),
+        ...(lap !== undefined && { lap }),
+      }
+      await mkdir(turnsDir, { recursive: true, mode: 0o700 })
+      // Kept whole, each turn's copy would hold every earlier message and picture again. While
+      // the conversation only grows, a turn keeps what it adds to the turn before; a compaction
+      // rewrites it, and the turn after keeps it whole.
+      const { messages } = session.state
+      if (lastKept === undefined) {
+        const last = turns.at(-1)
+        lastKept = null
+        if (last) {
+          const before = await stateBefore(dir, last.n).catch(() => null)
+          if (Array.isArray(before?.messages)) {
+            lastKept = {
+              n: last.n,
+              count: before.messages.length,
+              digest: digest(before.messages),
+            }
+          }
+        }
+      }
+      const base = lastKept
+      const grows =
+        base !== null &&
+        Array.isArray(messages) &&
+        messages.length >= base.count &&
+        digest(messages.slice(0, base.count)) === base.digest
+      const record: TurnRecord = grows
+        ? {
+            ...session.state,
+            messages: messages.slice(base.count),
+            delta: { from: base.n, count: base.count },
+          }
+        : session.state
+      // The state first and the line after: a line always has its state.
+      await writeAtomic(join(turnsDir, `${turn.n}.json`), JSON.stringify(record))
+      // The shell's folder, so a rewind puts commands back where they ran; none means the start.
+      const cwdCopy = join(turnsDir, `${turn.n}.cwd`)
+      try {
+        await copyFile(shellCwd, cwdCopy)
+      } catch (error) {
+        if (!isMissing(error)) throw error
+        await rm(cwdCopy, { force: true })
+      }
+      await appendFile(turnsFile, jsonl([turn]), { mode: 0o600 })
+      // Only now: a turn that failed before its line is begun again under the same number, and
+      // must build on the turn before it, not on its own unfinished record.
+      lastKept = Array.isArray(messages)
+        ? { n: turn.n, count: messages.length, digest: digest(messages) }
+        : null
+      turns = [...turns, turn]
+      session.turn = turn.n
+      return turn.n
+    })
+
   const session: Session = {
     id,
     dir,
@@ -1429,71 +1503,11 @@ async function load(
         session.name = name
       })
     },
-    beginTurn(prompt) {
-      return serial(async () => {
-        // A turn on from here: the rewind before it is kept, and can no longer be undone.
-        await expire()
-        const turn: Turn = {
-          n: session.turn + 1,
-          at: Date.now(),
-          prompt: (prompt.split('\n')[0] ?? '').slice(0, 200),
-        }
-        await mkdir(turnsDir, { recursive: true, mode: 0o700 })
-        // Kept whole, each turn's copy would hold every earlier message and picture again. While
-        // the conversation only grows, a turn keeps what it adds to the turn before; a compaction
-        // rewrites it, and the turn after keeps it whole.
-        const { messages } = session.state
-        if (lastKept === undefined) {
-          const last = turns.at(-1)
-          lastKept = null
-          if (last) {
-            const before = await stateBefore(dir, last.n).catch(() => null)
-            if (Array.isArray(before?.messages)) {
-              lastKept = {
-                n: last.n,
-                count: before.messages.length,
-                digest: digest(before.messages),
-              }
-            }
-          }
-        }
-        const base = lastKept
-        const grows =
-          base !== null &&
-          Array.isArray(messages) &&
-          messages.length >= base.count &&
-          digest(messages.slice(0, base.count)) === base.digest
-        const record: TurnRecord = grows
-          ? {
-              ...session.state,
-              messages: messages.slice(base.count),
-              delta: { from: base.n, count: base.count },
-            }
-          : session.state
-        // The state first and the line after: a line always has its state.
-        await writeAtomic(join(turnsDir, `${turn.n}.json`), JSON.stringify(record))
-        // The shell's folder, so a rewind puts commands back where they ran; none means the start.
-        const cwdCopy = join(turnsDir, `${turn.n}.cwd`)
-        try {
-          await copyFile(shellCwd, cwdCopy)
-        } catch (error) {
-          if (!isMissing(error)) throw error
-          await rm(cwdCopy, { force: true })
-        }
-        await appendFile(turnsFile, jsonl([turn]), { mode: 0o600 })
-        // Only now: a turn that failed before its line is begun again under the same number, and
-        // must build on the turn before it, not on its own unfinished record.
-        lastKept = Array.isArray(messages)
-          ? { n: turn.n, count: messages.length, digest: digest(messages) }
-          : null
-        turns = [...turns, turn]
-        session.turn = turn.n
-        return turn.n
-      })
-    },
+    beginTurn: (prompt) => begin(prompt),
+    markLap: (lap) => begin(`what came after lap ${lap}`, lap),
     turns() {
       // A read: it waits for the writes before it, and works on a retired Session too.
-      return queue.then(() => [...turns])
+      return queue.then(() => turns.filter((t) => t.lap === undefined))
     },
     rewind(n, options) {
       return serial(async () => {
@@ -1958,7 +1972,7 @@ export async function listSessions(o: { home: string; cwd: string }): Promise<
     ids.map(async (id) => {
       const dir = join(project, id)
       const rows = await readJsonl<Turn>(join(dir, 'turns.jsonl'), true).then(
-        (read) => read.rows,
+        (read) => read.rows.filter((t) => t.lap === undefined),
         () => [],
       )
       const meta = await readMeta(dir).catch(() => null)

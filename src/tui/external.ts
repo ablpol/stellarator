@@ -111,3 +111,31 @@ export function stopHere(): Promise<boolean> {
     }, 200)
   })
 }
+
+/**
+ * Opens a file of the project in the person's editor at a line, holding the terminal as `editDraft` does. What went
+ * wrong, or nothing.
+ */
+export function openAt(
+  path: string,
+  line: number,
+  env: NodeJS.ProcessEnv = process.env,
+  project: string = process.cwd(),
+): string | undefined {
+  const editor = editorOf(env)
+  const program = editor.split(/\s+/)[0]?.split('/').at(-1) ?? ''
+  // How each editor takes a line: most know vi's +N.
+  const at = /^(code|codium|cursor|windsurf)/.test(program)
+    ? '-g "$1:$2"'
+    : /^(subl|zed|hx)$/.test(program)
+      ? '"$1:$2"'
+      : '"+$2" "$1"'
+  const sh = outsideRun('sh', project, { env, personPath: true })
+  if (!sh) return `The editor (${editor}) could not start: sh is not in ${SYSTEM_DIRS.join(', ')}`
+  const run = spawnSync(sh.file, ['-c', `${editor} ${at}`, 'sh', path, String(line)], {
+    stdio: 'inherit',
+    env: sh.env,
+  })
+  if (run.error) return `The editor (${editor}) could not start: ${run.error.message}`
+  return run.status === 0 ? undefined : `The editor (${editor}) ended with exit ${run.status}.`
+}

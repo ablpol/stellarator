@@ -4,6 +4,7 @@
 
 import { createInterface } from 'node:readline'
 import { type AskAnswer, autoText } from '../safety/ask.js'
+import type { Crossing } from '../safety/containment.js'
 import { isCommand, unknownCommand } from './commands.js'
 import type { DiffLine } from './diff.js'
 import { renderMarkdown } from './markdown.js'
@@ -83,9 +84,11 @@ export function plainItem(item: Item): string | null {
       const { step } = item
       const result = step.result || (step.ok ? '' : 'failed')
       // As in the view: a step quicker than a second shows no time.
-      const detail = [step.durationMs >= 1000 ? seconds(step.durationMs) : '', result].filter(
-        Boolean,
-      )
+      const detail = [
+        step.durationMs >= 1000 ? seconds(step.durationMs) : '',
+        result,
+        ...(step.crossings ?? []).map((c) => `${c.open ? 'went' : 'refused'} ${placeOf(c)}`),
+      ].filter(Boolean)
       const lines = [
         `step: ${inert(step.name)} ${inert(step.summary.split('\n')[0] ?? '')}${detail.length ? ` (${detail.join(', ')})` : ''}`,
       ]
@@ -143,6 +146,9 @@ export function plainItem(item: Item): string | null {
     }
   }
 }
+
+/** `out to registry.npmjs.org`, or `outside the sandbox`. */
+const placeOf = (c: Crossing) => (c.kind === 'host' ? `out to ${inert(c.to)}` : c.to)
 
 /** The card's question, ending with the answers offered. */
 function cardText(card: NonNullable<State['card']>): string {
@@ -353,7 +359,13 @@ export async function runPlain(
       const note = rest.join(' ')
       const noted = answer === 'no' && state.card.kind !== 'agent' && state.card.kind !== 'confirm'
       if (answer && state.card.options.includes(answer) && (!note || noted)) {
+        const { card } = state
         store.answer(answer, note ? raw.trim().slice(word.length).trim() : undefined, cardSeq)
+        // A no to a card /allow opened starts no turn, whose end would bring the prompt back; a yes starts one at once.
+        if (card.kind !== 'confirm' && card.permit !== undefined)
+          setImmediate(() => {
+            if (!store.get().busy && !store.get().card) prompt()
+          })
       } else write(cardText(state.card))
       return
     }
@@ -361,7 +373,7 @@ export async function runPlain(
       const n = Number(raw.trim())
       const row = Number.isInteger(n) ? state.picker.rows[n - 1] : undefined
       store.pick(row?.id ?? null)
-      if (!store.get().busy) prompt()
+      if (!store.get().busy && !store.get().card) prompt()
       return
     }
     // ctrl+o, then enter: the steps as a numbered list, to print one whole.

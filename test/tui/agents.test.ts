@@ -127,7 +127,10 @@ test('@name sends to the hosted agent and follows its run: text, steps, an inlin
     step: { name: 'search_runs', summary: 'Searched last night' },
   })
   expect(s.items[4]).toMatchObject({ kind: 'text', markdown: 'Sent. The key was ****.' })
-  expect(s.items[5]).toMatchObject({ kind: 'receipt', line: 'scout · 3 steps · 2.1 s · $0.004' })
+  expect(s.items[5]).toMatchObject({
+    kind: 'receipt',
+    line: 'scout · 3 steps · 2.1 s · $0.004 · 1 crossing',
+  })
 })
 
 test('n denies; a note is never taken on an agent card; a card changed in Polytrope is shown again', async () => {
@@ -600,7 +603,7 @@ test('@name on a run that called other agents ends with what the tree was charge
     await waitFor(store, (s) => s.items.some((i) => i.kind === 'receipt'))
     expect(store.get().items.at(-1)).toMatchObject({
       kind: 'receipt',
-      line: "scout · x/model-a · 4 steps · 0 in, 0% cached · 0 out · ~$0.451 · 0 s · cost is an estimate of what this run and the agents it called were charged, markup included (not counted: an agent run's clip markup, tool fees, own-key fees)",
+      line: "scout · x/model-a · 4 steps · 0 in, 0% cached · 0 out · ~$0.451 · 0 s · cost is an estimate of what this run and the agents it called were charged, markup included (not counted: an agent run's clip markup, tool fees, own-key fees) · 1 crossing",
     })
   } finally {
     vi.unstubAllGlobals()

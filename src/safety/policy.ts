@@ -142,7 +142,10 @@ export function namesStellarator(command: string): boolean {
     .some((word) => word === 'stellarator' || word === 'stella')
 }
 
-/** A stable id for one request, so the same question is the same id. */
+/**
+ * A stable id for one request, so the same question is the same id. Long enough that nobody can make two commands
+ * share one: an answer is kept by it.
+ */
 export function requestId(kind: string, subject: string): string {
-  return `${kind}-${createHash('sha256').update(`${kind}\0${subject}`).digest('hex').slice(0, 12)}`
+  return `${kind}-${createHash('sha256').update(`${kind}\0${subject}`).digest('hex').slice(0, 32)}`
 }

@@ -94,7 +94,7 @@ describe('autoAsker', () => {
         title: 'git push -u origin fix-login',
         lines: [
           'It would run outside the sandbox, and nothing you allowed always covers it.',
-          'shift+tab for Ask and it will ask · or run a command yourself with !',
+          '/allow or ctrl+t to allow it · or run a command yourself with !',
         ],
       },
       {
@@ -102,7 +102,7 @@ describe('autoAsker', () => {
         title: 'write ~/.gitconfig',
         lines: [
           'It is outside this folder and the folders you added.',
-          'shift+tab for Ask and it will ask',
+          '/allow or ctrl+t to allow it',
         ],
       },
       {
@@ -130,7 +130,7 @@ describe('autoAsker', () => {
     const [entry] = shown
     expect(entry?.title).toBe(command)
     expect(entry?.lines.at(-1)).toBe(
-      'shift+tab for Ask and it will ask · or run a command yourself with !',
+      '/allow or ctrl+t to allow it · or run a command yourself with !',
     )
     for (const line of entry?.lines ?? []) expect(line).not.toContain('curl')
     const words = asker.refusal?.('c')
@@ -174,7 +174,7 @@ describe('autoAsker', () => {
     )
     expect(shown[0]?.title).toBe('write ~/name/x.txt')
     expect(shown[0]?.lines.at(-1)).toBe(
-      'shift+tab for Ask and it will ask · or add its folder: /add-dir ~/name',
+      '/allow or ctrl+t to allow it · or add its folder: /add-dir ~/name',
     )
   })
 
@@ -233,7 +233,7 @@ describe('autoAsker', () => {
     await ask({ kind: 'git_repo', target: `${home}/p/sub/.git` })
     await ask({ kind: 'mcp_server', title: 'Start the MCP server x.' })
     asker.refused?.('write', `${home}/p/.git/config`, 'a git folder')
-    const ask_ = 'shift+tab for Ask and it will ask'
+    const ask_ = '/allow or ctrl+t to allow it'
     expect(shown).toEqual([
       { ok: true, title: 'read .env', lines: [] },
       {

@@ -126,14 +126,14 @@ export function scripted(answers: (Json[] | Answer)[]) {
   return { send, bodies }
 }
 
-/** Resolves with the first truthy value `check` gives on the store's state, as it changes. */
-export function waitFor<T>(store: Store, check: (s: State) => T): Promise<T> {
+/** Resolves with the first truthy value `check` gives on the store's state, as it changes, within `ms`. */
+export function waitFor<T>(store: Store, check: (s: State) => T, ms = 8000): Promise<T> {
   return new Promise((resolve, reject) => {
     let stop = () => {}
     const timer = setTimeout(() => {
       stop()
       reject(new Error(`timed out waiting for: ${check.toString()}`))
-    }, 8000)
+    }, ms)
     const test = () => {
       const value = check(store.get())
       if (!value) return

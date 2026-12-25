@@ -85,7 +85,8 @@ protect. The first start of the interface asks how to run models, then a model, 
 
 - **Ask**, the default: what would step outside the sandbox shows a card first.
 - **Auto**: nothing asks. Any site is reached and the folder's `.env` files are read; what would step
-  outside the sandbox is refused and shown. `shift+tab` switches between Ask and Auto.
+  outside the sandbox is refused and shown, and `/allow` lets you allow it afterwards. `shift+tab` switches
+  between Ask and Auto.
 - **Full access**: the sandbox is off, and commands run with your rights. Only by name
   (`/permissions full`, `--mode full`), in a folder you trust (with `-p` or piped input, a folder never answered is treated as trusted for that run); never the default, never remembered.
 
@@ -116,7 +117,7 @@ always your own `~/.stellarator/AGENTS.md`.
 
 ## Status
 
-Version 0.1.2.
+Version 0.2.0.
 
 - **macOS is new.** The test suite passes on GitHub's Mac runners with the sandbox required, but
   nobody has used it day to day on a Mac yet. A background process that leaves its process group is

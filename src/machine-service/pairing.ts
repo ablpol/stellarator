@@ -43,7 +43,7 @@ const STOPPED: Record<Why, string> = {
   refused: 'Polytrope refused the pairing.',
   cancelled: 'The pairing was cancelled.',
   not_set_up:
-    'No device of yours can approve this one yet: open Polytrope › Settings › Account › Devices and choose Set up.',
+    'No device of yours can approve this one yet: open Polytrope › Settings › Security › Devices and choose Set up.',
   already_trusted: 'This sign-in is already one of your trusted devices.',
   bad_grant: 'The approving device sent keys that do not prove. Nothing was saved.',
 }
@@ -140,7 +140,7 @@ export async function pairMachine(o: {
   }
   say(`Pairing code: ${code.slice(0, 3)} ${code.slice(3)}`)
   say(
-    'Open Polytrope › Settings › Account › Devices on a device you already use and type this code.',
+    'Open Polytrope › Settings › Security › Devices on a device you already use and type this code.',
   )
 
   /** Every read: stopped by the signal, by this machine's own clock, or by a pairing that failed. */
@@ -261,7 +261,7 @@ export async function pairMachine(o: {
       say(
         removed
           ? 'The keys could not be saved on this machine, so its new row was removed again.'
-          : 'The keys could not be saved on this machine, and its new row could not be removed: remove it in Polytrope › Settings › Account › Devices.',
+          : 'The keys could not be saved on this machine, and its new row could not be removed: remove it in Polytrope › Settings › Security › Devices.',
       )
       throw new PairingStopped('refused', NOTHING, { cause: e })
     }

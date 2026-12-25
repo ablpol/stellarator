@@ -70,7 +70,7 @@ export interface Hands {
  * How many files are held at most. Each is one read-only bind, and bubblewrap's start grows faster than their
  * number: 100 add about 20 ms to a command, 500 add 0.4 s, 2,000 add 5.9 s (measured in the real sandbox).
  */
-const CAP = 500
+export const CAP = 500
 /** File times come from a clock that can lag the wall clock by a tick. */
 const SLACK_MS = 10
 
@@ -696,6 +696,13 @@ interface Window {
   inos: number[]
 }
 
+/** The files held at the last look (`held.json` in `stateDir`). */
+export const heldBefore = (stateDir: string): Promise<string[]> =>
+  readFile(join(stateDir, 'held.json'), 'utf8').then(
+    (text) => JSON.parse(text) as string[],
+    () => [],
+  )
+
 /**
  * `wrote(abs)` gives the agent's file writes at that real path, oldest first. `stateDir` is the session's
  * own folder, out of commands' reach; `home` is Stellarator's, whose files are never the person's work.
@@ -713,10 +720,7 @@ export function hands(o: {
   /** The files held last time (`held.json`). */
   let lastFiles: string[] | undefined
   const lastHeld = async () => {
-    lastFiles ??= await readFile(heldFile, 'utf8').then(
-      (text) => JSON.parse(text) as string[],
-      () => [],
-    )
+    lastFiles ??= await heldBefore(o.stateDir)
     return lastFiles
   }
   /** Path → the file tools' writes, oldest first (`wrote`). */
